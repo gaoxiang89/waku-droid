@@ -1209,12 +1209,29 @@ fn handle_connection(
             }
             last_ping_sent = now;
         }
-        while let Ok(message) = outgoing_rx.try_recv() {
+        const MAX_OUTGOING_BATCH: usize = 32;
+        let mut sent = 0;
+        while sent < MAX_OUTGOING_BATCH
+            && let Ok(message) = outgoing_rx.try_recv()
+        {
             if write_json(&mut socket, &message).is_err() {
                 break 'connection;
             }
+            sent += 1;
         }
-        match socket.read() {
+        // When more outgoing messages remain queued (for example during a large
+        // journal replay), poll `socket.read()` nonblockingly so control frames
+        // such as `ClientMessage::Shutdown` are observed between batches without
+        // inserting a `SOCKET_POLL_INTERVAL` sleep into every batch.
+        let more_outgoing = !outgoing_rx.is_empty();
+        if more_outgoing {
+            let _ = socket.get_mut().set_nonblocking(true);
+        }
+        let read_result = socket.read();
+        if more_outgoing {
+            let _ = socket.get_mut().set_nonblocking(false);
+        }
+        match read_result {
             Ok(message) => {
                 last_inbound = Instant::now();
                 match message {
@@ -5618,6 +5635,128 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_preempts_large_replay_before_draining_entire_journal() {
+        struct HugeReplayBackend;
+
+        impl Backend for HugeReplayBackend {
+            fn handle(
+                &self,
+                request: Request,
+                events: EventSink,
+            ) -> anyhow::Result<ResponsePayload> {
+                match request.command {
+                    Command::Start { .. } => {
+                        let payload = "y".repeat(2048);
+                        for index in 0..1000 {
+                            events.send(WireDriverEvent::new(
+                                "textDelta",
+                                json!(format!("{index}:{payload}")),
+                            ))?;
+                        }
+                        Ok(ResponsePayload::Started {
+                            supports_steer: true,
+                        })
+                    }
+                    _ => Ok(ResponsePayload::Ack),
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = shutdown.clone();
+        let server = std::thread::spawn(move || {
+            serve(
+                listener,
+                "secret".into(),
+                Arc::new(HugeReplayBackend),
+                server_shutdown,
+                ServerOptions {
+                    allow_shutdown: true,
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap();
+        });
+
+        let producer = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        producer
+            .request(
+                session_id,
+                runtime_id,
+                Command::Start {
+                    options: WireDriverStartOptions {
+                        provider: "codex".into(),
+                        binary: PathBuf::from("codex"),
+                        cwd: PathBuf::from("."),
+                        mode: "fullAccess".into(),
+                        model: None,
+                        reasoning_effort: None,
+                        service_tier: None,
+                        context_window: None,
+                        agent_preset: None,
+                        computer_use_enabled: false,
+                        provider_cursor: None,
+                        config_dir: None,
+                    },
+                },
+            )
+            .unwrap();
+        producer.disconnect();
+
+        let (mut socket, _) =
+            tungstenite::connect(format!("ws://{address}/v1")).expect("connect shutdown probe");
+        write_json(
+            &mut socket,
+            &ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                token: "secret".into(),
+                client_id: Uuid::new_v4(),
+                resume_from: Vec::new(),
+                client_kind: ClientKind::Other,
+                client_pid: None,
+            },
+        )
+        .unwrap();
+        let Message::Text(hello_text) = socket.read().unwrap() else {
+            panic!("expected hello reply");
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(hello_text.as_ref()).unwrap(),
+            ServerMessage::Hello { .. }
+        ));
+        write_json(&mut socket, &ClientMessage::Shutdown).unwrap();
+        let _ = socket.flush();
+
+        let mut replayed_before_shutdown = 0usize;
+        let mut saw_shutting_down = false;
+        while let Ok(message) = socket.read() {
+            if let Message::Text(text) = message {
+                match serde_json::from_str::<ServerMessage>(text.as_ref()).unwrap() {
+                    ServerMessage::ShuttingDown => {
+                        saw_shutting_down = true;
+                        break;
+                    }
+                    ServerMessage::Event(_) => {
+                        replayed_before_shutdown += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_shutting_down, "expected ShuttingDown acknowledgement");
+        assert!(
+            replayed_before_shutdown < 500,
+            "server should observe Shutdown between outgoing batches, but replayed {replayed_before_shutdown} events first"
+        );
+        assert!(shutdown.load(Ordering::Acquire));
         server.join().unwrap();
     }
 }

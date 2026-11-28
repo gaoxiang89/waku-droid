@@ -22,6 +22,7 @@ use waku_protocol::{
 };
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const LIVE_WORK_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REBUILD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Upper bound between attempts to reach an unreachable remote host.
 const MAX_REMOTE_BACKOFF: Duration = Duration::from_secs(30);
@@ -171,6 +172,10 @@ pub struct DaemonProcess {
     child: Option<Child>,
     state_file: PathBuf,
     pid: u32,
+    /// True when startup reused a sandboxed or stale-exposure resident daemon
+    /// because it still had active work, so the supervisor should replace it
+    /// once those sessions and terminals end.
+    needs_replacement: bool,
 }
 
 impl DaemonProcess {
@@ -213,26 +218,31 @@ impl DaemonProcess {
                         record.pid
                     );
                 }
-                if let Ok(address) = desktop_client_address(&record.address)
-                    && matches!(
+                let graceful_started = desktop_client_address(&record.address).is_ok_and(|address| {
+                    matches!(
                         crate::client::shutdown_daemon_at(&address, &record.token),
                         crate::client::ShutdownProbeOutcome::ShuttingDown
                     )
-                {
-                    if !wait_for_resident_exit(record.pid, SHUTDOWN_TIMEOUT)
-                        && (!crate::pid::terminate_daemon(record.pid)
-                            || !wait_for_resident_exit(record.pid, SHUTDOWN_TIMEOUT))
-                    {
+                });
+                let exited = if graceful_started {
+                    wait_or_terminate_resident(record.pid, SHUTDOWN_TIMEOUT)
+                } else {
+                    terminate_resident_and_wait(record.pid, SHUTDOWN_TIMEOUT)
+                };
+                if !exited {
+                    if graceful_started {
                         bail!(
                             "an older resident daemon (pid {}) is still exiting; try again in a moment",
                             record.pid
                         );
                     }
-                    let _ = std::fs::remove_file(state_file);
-                } else {
                     bail!(
                         "a resident daemon is still running with different protocol or credentials; end its sessions before replacing it"
                     );
+                }
+                let _ = std::fs::remove_file(state_file);
+                if settings.enabled {
+                    wait_for_port_release(&settings.bind_address(), SHUTDOWN_TIMEOUT);
                 }
             } else if !record.token.trim().is_empty()
                 && let Ok(address) = desktop_client_address(&record.address)
@@ -242,36 +252,67 @@ impl DaemonProcess {
                 let needs_exposure_rebind =
                     record_needs_exposure_rebind(&record, &settings, &token);
                 if tainted || needs_exposure_rebind {
-                    let has_live_work = daemon_has_live_work(&client).unwrap_or(true);
-                    if should_replace_resident_daemon(tainted, needs_exposure_rebind, has_live_work)
-                    {
-                        client.shutdown();
-                        drop(client);
-                        if wait_for_resident_exit(record.pid, SHUTDOWN_TIMEOUT)
-                            || (crate::pid::terminate_daemon(record.pid)
-                                && wait_for_resident_exit(record.pid, SHUTDOWN_TIMEOUT))
+                    match daemon_has_live_work_with_timeout(&client, LIVE_WORK_PROBE_TIMEOUT) {
+                        Ok(has_live_work)
+                            if should_replace_resident_daemon(
+                                tainted,
+                                needs_exposure_rebind,
+                                has_live_work,
+                            ) =>
                         {
-                            let _ = std::fs::remove_file(state_file);
-                        } else if tainted {
-                            bail!(
-                                "a sandboxed resident daemon (pid {}) is still exiting; try again once it releases its port",
-                                record.pid
-                            );
-                        } else {
-                            bail!(
-                                "a resident daemon (pid {}) is still exiting; try again in a moment",
-                                record.pid
-                            );
+                            client.shutdown_and_wait(SHUTDOWN_TIMEOUT);
+                            drop(client);
+                            if wait_or_terminate_resident(record.pid, SHUTDOWN_TIMEOUT) {
+                                let _ = std::fs::remove_file(state_file);
+                                if settings.enabled {
+                                    wait_for_port_release(
+                                        &settings.bind_address(),
+                                        SHUTDOWN_TIMEOUT,
+                                    );
+                                }
+                            } else if tainted {
+                                bail!(
+                                    "a sandboxed resident daemon (pid {}) is still exiting; try again once it releases its port",
+                                    record.pid
+                                );
+                            } else {
+                                bail!(
+                                    "a resident daemon (pid {}) is still exiting; try again in a moment",
+                                    record.pid
+                                );
+                            }
                         }
-                    } else {
-                        return Ok(Self {
-                            client: Mutex::new(client),
-                            address,
-                            token: record.token,
-                            child: None,
-                            state_file: state_file.to_path_buf(),
-                            pid: record.pid,
-                        });
+                        Ok(_) => {
+                            return Ok(Self {
+                                client: Mutex::new(client),
+                                address,
+                                token: record.token,
+                                child: None,
+                                state_file: state_file.to_path_buf(),
+                                pid: record.pid,
+                                needs_replacement: true,
+                            });
+                        }
+                        Err(_) => {
+                            client.disconnect();
+                            drop(client);
+                            if !crate::pid::has_child_processes(record.pid)
+                                && terminate_resident_and_wait(record.pid, SHUTDOWN_TIMEOUT)
+                            {
+                                let _ = std::fs::remove_file(state_file);
+                                if settings.enabled {
+                                    wait_for_port_release(
+                                        &settings.bind_address(),
+                                        SHUTDOWN_TIMEOUT,
+                                    );
+                                }
+                            } else {
+                                bail!(
+                                    "resident daemon (pid {}) is not responding; leaving its sessions intact",
+                                    record.pid
+                                );
+                            }
+                        }
                     }
                 } else {
                     return Ok(Self {
@@ -281,14 +322,16 @@ impl DaemonProcess {
                         child: None,
                         state_file: state_file.to_path_buf(),
                         pid: record.pid,
+                        needs_replacement: false,
                     });
                 }
-            } else if resident_daemon_tainted(record.pid)
-                && !crate::pid::has_child_processes(record.pid)
-                && crate::pid::terminate_daemon(record.pid)
-                && wait_for_resident_exit(record.pid, SHUTDOWN_TIMEOUT)
+            } else if !crate::pid::has_child_processes(record.pid)
+                && terminate_resident_and_wait(record.pid, SHUTDOWN_TIMEOUT)
             {
                 let _ = std::fs::remove_file(state_file);
+                if settings.enabled {
+                    wait_for_port_release(&settings.bind_address(), SHUTDOWN_TIMEOUT);
+                }
             } else {
                 bail!("resident daemon is running but unreachable; leaving its sessions intact");
             }
@@ -441,6 +484,7 @@ impl DaemonProcess {
             child: Some(child),
             state_file: state_file.to_path_buf(),
             pid: ready.pid,
+            needs_replacement: false,
         })
     }
 
@@ -470,14 +514,14 @@ impl DaemonProcess {
         }
     }
 
+    fn needs_replacement(&self) -> bool {
+        self.needs_replacement
+    }
+
     fn stop(&mut self) {
-        self.client.lock().shutdown();
+        self.client.lock().shutdown_and_wait(SHUTDOWN_TIMEOUT);
         let exited = match self.child.as_mut() {
-            None => {
-                wait_for_resident_exit(self.pid, SHUTDOWN_TIMEOUT)
-                    || (crate::pid::terminate_daemon(self.pid)
-                        && wait_for_resident_exit(self.pid, SHUTDOWN_TIMEOUT))
-            }
+            None => wait_or_terminate_resident(self.pid, SHUTDOWN_TIMEOUT),
             Some(child) => {
                 let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
                 let mut clean = false;
@@ -541,14 +585,21 @@ fn address_is_loopback(address: &str) -> bool {
 }
 
 fn daemon_has_live_work(client: &DaemonClient) -> anyhow::Result<bool> {
+    daemon_has_live_work_with_timeout(client, LIVE_WORK_PROBE_TIMEOUT)
+}
+
+fn daemon_has_live_work_with_timeout(
+    client: &DaemonClient,
+    timeout: Duration,
+) -> anyhow::Result<bool> {
     if let ResponsePayload::Terminals { terminals } =
-        client.request(Uuid::nil(), Uuid::nil(), Command::ListTerminals)?
+        client.request_with_timeout(Uuid::nil(), Uuid::nil(), Command::ListTerminals, timeout)?
         && terminals.iter().any(|terminal| !terminal.exited)
     {
         return Ok(true);
     }
     if let ResponsePayload::TaskState { sessions, .. } =
-        client.request(Uuid::nil(), Uuid::nil(), Command::LoadTaskState)?
+        client.request_with_timeout(Uuid::nil(), Uuid::nil(), Command::LoadTaskState, timeout)?
         && sessions.iter().any(|session| session.is_busy())
     {
         return Ok(true);
@@ -968,7 +1019,7 @@ impl DaemonSupervisor {
                 queue_settings_refresh(&self.inner);
                 Ok(())
             }
-            Err(ReplaceError::BeforeStop(error)) => Err(error),
+            Err(ReplaceError::BeforeStop(error) | ReplaceError::Deferred(error)) => Err(error),
             Err(ReplaceError::AfterStop(error)) => {
                 let restore = replace_local_daemon(&self.inner, &executable, &previous);
                 match restore {
@@ -1205,9 +1256,9 @@ fn monitor_daemon(
             }
             _ => {}
         }
-        let process_exited = match &mut *inner.target.lock() {
-            DaemonTarget::Local(process) => process.has_exited(),
-            DaemonTarget::Restarting(_) => true,
+        let (process_exited, pending_replacement) = match &mut *inner.target.lock() {
+            DaemonTarget::Local(process) => (process.has_exited(), process.needs_replacement()),
+            DaemonTarget::Restarting(_) => (true, false),
             DaemonTarget::Remote { .. } => continue,
         };
         let Some(executable) = inner.executable.as_ref() else {
@@ -1216,7 +1267,7 @@ fn monitor_daemon(
         let observed_stamp = ExecutableStamp::read(executable).ok();
         let executable_changed = watch_for_rebuilds
             && observed_stamp.is_some_and(|observed| Some(observed) != active_stamp);
-        if !process_exited && !executable_changed {
+        if !process_exited && !executable_changed && !pending_replacement {
             continue;
         }
         if !process_exited && Instant::now() < next_upgrade_attempt {
@@ -1231,6 +1282,10 @@ fn monitor_daemon(
         };
         match replace_local_daemon(&inner, executable, &exposure) {
             Ok(()) => {}
+            Err(ReplaceError::Deferred(_)) if !process_exited && !executable_changed => {
+                next_upgrade_attempt = Instant::now() + MAX_REMOTE_BACKOFF;
+                continue;
+            }
             Err(error) => {
                 eprintln!("could not restart rebuilt Waku daemon: {error:#}");
                 next_upgrade_attempt = Instant::now() + MAX_REMOTE_BACKOFF;
@@ -1248,13 +1303,16 @@ fn monitor_daemon(
 
 enum ReplaceError {
     BeforeStop(anyhow::Error),
+    Deferred(anyhow::Error),
     AfterStop(anyhow::Error),
 }
 
 impl std::fmt::Display for ReplaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BeforeStop(error) | Self::AfterStop(error) => write!(f, "{error:#}"),
+            Self::BeforeStop(error) | Self::Deferred(error) | Self::AfterStop(error) => {
+                write!(f, "{error:#}")
+            }
         }
     }
 }
@@ -1262,7 +1320,7 @@ impl std::fmt::Display for ReplaceError {
 impl ReplaceError {
     fn into_inner(self) -> anyhow::Error {
         match self {
-            Self::BeforeStop(error) | Self::AfterStop(error) => error,
+            Self::BeforeStop(error) | Self::Deferred(error) | Self::AfterStop(error) => error,
         }
     }
 }
@@ -1288,7 +1346,7 @@ fn replace_local_daemon(
     if !client.is_disconnected() {
         match daemon_has_live_work(&client) {
             Ok(true) => {
-                return Err(ReplaceError::BeforeStop(anyhow::anyhow!(
+                return Err(ReplaceError::Deferred(anyhow::anyhow!(
                     "daemon restart deferred while tasks or terminals are running"
                 )));
             }
@@ -1319,6 +1377,23 @@ fn replace_local_daemon(
         .lock()
         .retain(|subscriber| subscriber.send(client.clone()).is_ok());
     Ok(())
+}
+
+fn wait_or_terminate_resident(pid: u32, timeout: Duration) -> bool {
+    if wait_for_resident_exit(pid, timeout) || !crate::pid::is_alive(pid) {
+        return true;
+    }
+    terminate_resident_and_wait(pid, timeout)
+}
+
+fn terminate_resident_and_wait(pid: u32, timeout: Duration) -> bool {
+    if !crate::pid::is_alive(pid) {
+        return true;
+    }
+    if crate::pid::terminate_daemon(pid) {
+        return wait_for_resident_exit(pid, timeout) || !crate::pid::is_alive(pid);
+    }
+    !crate::pid::is_alive(pid)
 }
 
 fn wait_for_resident_exit(pid: u32, timeout: Duration) -> bool {
@@ -1591,6 +1666,7 @@ mod tests {
             child: Some(child),
             state_file,
             pid: std::process::id(),
+            needs_replacement: false,
         };
         let local_supervisor = DaemonSupervisor::from_target(
             DaemonTarget::Local(process),
@@ -1665,6 +1741,7 @@ mod tests {
             child: None,
             state_file: state_file.clone(),
             pid,
+            needs_replacement: false,
         };
         process.stop();
         // Because the PID belongs to an unrelated executable (not `waku-daemon`),
@@ -1787,6 +1864,7 @@ mod tests {
             state_file: std::env::temp_dir()
                 .join(format!("waku-identity-test-{}.json", Uuid::new_v4())),
             pid: 12345,
+            needs_replacement: false,
         };
         let local = DaemonSupervisor::from_target(
             DaemonTarget::Local(local_process),
@@ -1851,5 +1929,55 @@ mod tests {
         assert!(!should_replace_resident_daemon(false, true, true));
         assert!(should_replace_resident_daemon(true, true, false));
         assert!(!should_replace_resident_daemon(true, true, true));
+    }
+
+    #[test]
+    fn wait_or_terminate_resident_treats_already_exited_pid_as_success_and_protects_unrelated_live_pid()
+    {
+        #[cfg(windows)]
+        let mut exited_child = ProcessCommand::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let mut exited_child = ProcessCommand::new("true").spawn().unwrap();
+        let exited_pid = exited_child.id();
+        let _ = exited_child.wait();
+        assert!(terminate_resident_and_wait(
+            exited_pid,
+            Duration::from_millis(20)
+        ));
+        assert!(wait_or_terminate_resident(
+            exited_pid,
+            Duration::from_millis(20)
+        ));
+
+        #[cfg(windows)]
+        let mut live_child = ProcessCommand::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let mut live_child = ProcessCommand::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let live_pid = live_child.id();
+        assert!(!terminate_resident_and_wait(
+            live_pid,
+            Duration::from_millis(20)
+        ));
+        assert!(crate::pid::is_alive(live_pid));
+        let _ = live_child.kill();
+        let _ = live_child.wait();
     }
 }

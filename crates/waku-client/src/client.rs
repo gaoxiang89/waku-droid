@@ -41,7 +41,7 @@ const SHUTDOWN_DRAIN_MAX_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Outgoing {
     Message(ClientMessage),
-    Shutdown,
+    Shutdown(Option<Sender<()>>),
     Disconnect,
 }
 
@@ -307,6 +307,16 @@ impl DaemonClient {
         runtime_id: Uuid,
         command: Command,
     ) -> anyhow::Result<ResponsePayload> {
+        self.request_with_timeout(session_id, runtime_id, command, REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn request_with_timeout(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        command: Command,
+        timeout: Duration,
+    ) -> anyhow::Result<ResponsePayload> {
         if self.inner.disconnected.load(Ordering::Acquire) {
             bail!("Waku daemon is disconnected");
         }
@@ -328,7 +338,7 @@ impl DaemonClient {
             self.inner.pending.lock().remove(&request_id);
             bail!("Waku daemon connection is closed");
         }
-        match response_rx.recv_timeout(REQUEST_TIMEOUT) {
+        match response_rx.recv_timeout(timeout) {
             Ok(Ok(payload)) => Ok(payload),
             Ok(Err(error)) => Err(anyhow::Error::new(DaemonRpcError(error.message))),
             Err(error) => {
@@ -376,7 +386,25 @@ impl DaemonClient {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.inner.outgoing.send(Outgoing::Shutdown);
+        let _ = self.inner.outgoing.send(Outgoing::Shutdown(None));
+    }
+
+    /// Send `ClientMessage::Shutdown` and wait until the transport thread has
+    /// finished sending it and draining the daemon's shutdown acknowledgement
+    /// (or the connection closes), bounded by `timeout`.
+    pub(crate) fn shutdown_and_wait(&self, timeout: Duration) {
+        if self.inner.disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        let (done_tx, done_rx) = bounded(1);
+        if self
+            .inner
+            .outgoing
+            .send(Outgoing::Shutdown(Some(done_tx)))
+            .is_ok()
+        {
+            let _ = done_rx.recv_timeout(timeout);
+        }
     }
 
     /// Close only this transport. Resident terminals remain on the daemon.
@@ -496,6 +524,19 @@ enum ShutdownWaitOutcome {
     TimedOut,
 }
 
+fn parse_shutdown_reply(text: &str) -> Option<ShutdownWaitOutcome> {
+    // Fast-path skip for replayed journal events and unrelated responses so
+    // draining a long journal does not deserialize full event payloads.
+    if !text.contains("\"shuttingDown\"") && !text.contains("\"rejected\"") {
+        return None;
+    }
+    match serde_json::from_str::<ServerMessage>(text) {
+        Ok(ServerMessage::ShuttingDown) => Some(ShutdownWaitOutcome::ShuttingDown),
+        Ok(ServerMessage::Rejected { message }) => Some(ShutdownWaitOutcome::Rejected(message)),
+        _ => None,
+    }
+}
+
 fn await_shutdown_response(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
 ) -> ShutdownWaitOutcome {
@@ -512,13 +553,13 @@ fn await_shutdown_response(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 last_progress = Instant::now();
-                match serde_json::from_str::<ServerMessage>(text.as_ref()) {
-                    Ok(ServerMessage::ShuttingDown) => {
+                match parse_shutdown_reply(text.as_ref()) {
+                    Some(ShutdownWaitOutcome::ShuttingDown) => {
                         let _ = socket.close(None);
                         let _ = socket.flush();
                         return ShutdownWaitOutcome::ShuttingDown;
                     }
-                    Ok(ServerMessage::Rejected { message }) => {
+                    Some(ShutdownWaitOutcome::Rejected(message)) => {
                         let _ = socket.close(None);
                         let _ = socket.flush();
                         return ShutdownWaitOutcome::Rejected(message);
@@ -667,10 +708,13 @@ fn run_client(
                     close_reason = "the client detached".into();
                     break 'connection;
                 }
-                Outgoing::Shutdown => {
+                Outgoing::Shutdown(done) => {
                     if write_json(&mut socket, &ClientMessage::Shutdown).is_ok() {
                         let _ = socket.flush();
                         let _ = await_shutdown_response(&mut socket);
+                    }
+                    if let Some(done) = done {
+                        let _ = done.send(());
                     }
                     close_reason = "the desktop shut the daemon connection down".into();
                     break 'connection;
@@ -1187,6 +1231,99 @@ mod tests {
         shutdown_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("server should receive Shutdown cleanly without TCP RST");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_and_wait_blocks_for_ack_and_ignores_event_payload_keywords() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read().unwrap();
+            write_json(
+                &mut ws,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: "test".into(),
+                },
+            )
+            .unwrap();
+            while let Ok(msg) = ws.read() {
+                if let Message::Text(text) = msg
+                    && let Ok(ClientMessage::Shutdown) = serde_json::from_str(text.as_ref())
+                {
+                    let decoy = SequencedEvent {
+                        session_id: Uuid::new_v4(),
+                        runtime_id: Uuid::new_v4(),
+                        epoch: Uuid::new_v4(),
+                        sequence: 1,
+                        event: waku_protocol::WireDriverEvent::new(
+                            "textDelta",
+                            serde_json::Value::String(
+                                "literal \"shuttingDown\" and \"rejected\" inside event".into(),
+                            ),
+                        ),
+                    };
+                    write_json(&mut ws, &ServerMessage::Event(decoy)).unwrap();
+                    std::thread::sleep(Duration::from_millis(120));
+                    write_json(&mut ws, &ServerMessage::ShuttingDown).unwrap();
+                    let _ = ws.flush();
+                    break;
+                }
+            }
+        });
+
+        let client = DaemonClient::connect(&addr, "tok".into()).unwrap();
+        let started = Instant::now();
+        client.shutdown_and_wait(Duration::from_secs(5));
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "shutdown_and_wait returned before daemon acknowledged shutdown (elapsed={:?})",
+            started.elapsed()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_with_timeout_returns_promptly_when_daemon_stalls() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read().unwrap();
+            write_json(
+                &mut ws,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: "test".into(),
+                },
+            )
+            .unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let client = DaemonClient::connect(&addr, "tok".into()).unwrap();
+        let started = Instant::now();
+        let result = client.request_with_timeout(
+            Uuid::nil(),
+            Uuid::nil(),
+            Command::ListTerminals,
+            Duration::from_millis(120),
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "short timeout probe stalled for {:?}",
+            started.elapsed()
+        );
+        client.disconnect();
+        let _ = done_tx.send(());
         server.join().unwrap();
     }
 }
