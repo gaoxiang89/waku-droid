@@ -1496,11 +1496,16 @@ impl Backend for WakuBackend {
                 .sessions
                 .iter()
                 .any(AgentSession::is_busy)
-            || self
-                .terminals
-                .lock()
-                .values()
-                .any(|(_, _, terminal)| !terminal.exited())
+    }
+
+    fn has_busy_terminals(&self) -> bool {
+        let shell_pids: Vec<u32> = self
+            .terminals
+            .lock()
+            .values()
+            .filter_map(|(_, _, terminal)| terminal.shell_pid())
+            .collect();
+        crate::terminal::any_shell_has_children(&shell_pids)
     }
 
     fn reap_idle_runtimes(&self, max_idle: Duration) -> Vec<(Uuid, Uuid)> {
@@ -4853,6 +4858,96 @@ mod tests {
                     command: Command::CloseTerminal,
                 },
                 EventSink::test_sink(term_id, rt2),
+            )
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_busy_check_ignores_idle_shell_and_detects_running_child() {
+        let dir = std::env::temp_dir().join(format!("waku-daemon-term-busy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = WakuBackend::new(
+            DaemonSettingsStore::open(dir.join("settings.json")).unwrap(),
+            StateStore::daemon(dir.join("state.db")),
+        )
+        .unwrap();
+        let term_id = Uuid::new_v4();
+        let rt_id = Uuid::new_v4();
+
+        backend
+            .handle(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id: term_id,
+                    runtime_id: rt_id,
+                    command: Command::OpenTerminal {
+                        cwd: dir.clone(),
+                        cols: 80,
+                        rows: 24,
+                    },
+                },
+                EventSink::test_sink(term_id, rt_id),
+            )
+            .unwrap();
+        assert!(!backend.has_live_work());
+
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while backend.has_busy_terminals() {
+            assert!(
+                std::time::Instant::now() < settle_deadline,
+                "idle shell kept reporting busy child processes"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let run_cmd = if cfg!(windows) {
+            b"ping -n 3 127.0.0.1 >nul\r\n".as_slice()
+        } else {
+            b"sleep 1.5\r".as_slice()
+        };
+        backend
+            .handle(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id: term_id,
+                    runtime_id: rt_id,
+                    command: Command::WriteTerminal {
+                        data: run_cmd.to_vec(),
+                    },
+                },
+                EventSink::test_sink(term_id, rt_id),
+            )
+            .unwrap();
+
+        let busy_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !backend.has_busy_terminals() {
+            assert!(
+                std::time::Instant::now() < busy_deadline,
+                "terminal running child command never reported busy"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!backend.has_live_work());
+
+        let finish_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while backend.has_busy_terminals() {
+            assert!(
+                std::time::Instant::now() < finish_deadline,
+                "terminal stayed busy after child command completed"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        backend
+            .handle(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id: term_id,
+                    runtime_id: rt_id,
+                    command: Command::CloseTerminal,
+                },
+                EventSink::test_sink(term_id, rt_id),
             )
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);

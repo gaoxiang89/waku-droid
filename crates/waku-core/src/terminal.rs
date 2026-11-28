@@ -36,6 +36,7 @@ mod platform {
     pub struct DaemonTerminal {
         output: crate::terminal_state::TerminalEvents,
         pty: Arc<Mutex<tty::Pty>>,
+        shell_pid: u32,
         stopped: Arc<AtomicBool>,
         reader_poller: Arc<Poller>,
         writer_poller: Arc<Poller>,
@@ -177,6 +178,7 @@ mod platform {
             let size = window_size(cols, rows);
             let pty = tty::new(&options, size, 0)
                 .with_context(|| format!("spawn terminal in {}", cwd.display()))?;
+            let shell_pid = pty.child().id();
             let pty = Arc::new(Mutex::new(pty));
             let stopped = Arc::new(AtomicBool::new(false));
 
@@ -365,6 +367,7 @@ mod platform {
             Ok(Self {
                 output: events,
                 pty,
+                shell_pid,
                 stopped,
                 reader_poller,
                 writer_poller,
@@ -390,6 +393,10 @@ mod platform {
         }
         pub fn exited(&self) -> bool {
             self.output.state.lock().exited()
+        }
+
+        pub fn shell_pid(&self) -> Option<u32> {
+            (!self.exited()).then_some(self.shell_pid)
         }
 
         pub fn resize(&self, cols: u16, rows: u16) {
@@ -577,6 +584,183 @@ mod windows;
 #[cfg(not(unix))]
 pub use windows::DaemonTerminal;
 
+pub(crate) fn any_shell_has_children(shell_pids: &[u32]) -> bool {
+    if shell_pids.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        windows_any_shell_has_children(shell_pids)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_any_shell_has_children(shell_pids)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        unix_any_shell_has_children(shell_pids)
+    }
+}
+
+#[cfg(windows)]
+fn windows_any_shell_has_children(shell_pids: &[u32]) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    fn win32_pid_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                return std::io::Error::last_os_error().raw_os_error()
+                    == Some(ERROR_ACCESS_DENIED as i32);
+            }
+            let wait = WaitForSingleObject(handle, 0);
+            CloseHandle(handle);
+            wait != WAIT_OBJECT_0
+        }
+    }
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snapshot, &raw mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID != 0
+                    && entry.th32ProcessID != entry.th32ParentProcessID
+                    && shell_pids.contains(&entry.th32ParentProcessID)
+                    && win32_pid_is_alive(entry.th32ProcessID)
+                {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &raw mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        found
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_any_shell_has_children(shell_pids: &[u32]) -> bool {
+    fn proc_stat_state_and_ppid(pid: u32) -> Option<(char, u32)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = stat.rfind(')')?;
+        let mut fields = stat.get(close + 1..)?.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let ppid = fields.next()?.parse::<u32>().ok()?;
+        Some((state, ppid))
+    }
+
+    fn is_live_state(state: char) -> bool {
+        !matches!(state, 'Z' | 'X')
+    }
+
+    let mut fast_path_complete = true;
+    for &pid in shell_pids {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            fast_path_complete = false;
+            continue;
+        };
+        let mut saw_children_file = false;
+        for task in tasks.flatten() {
+            let children_path = task.path().join("children");
+            let Ok(text) = std::fs::read_to_string(&children_path) else {
+                continue;
+            };
+            saw_children_file = true;
+            for token in text.split_whitespace() {
+                let Ok(child_pid) = token.parse::<u32>() else {
+                    continue;
+                };
+                if child_pid != pid
+                    && proc_stat_state_and_ppid(child_pid)
+                        .is_some_and(|(state, _)| is_live_state(state))
+                {
+                    return true;
+                }
+            }
+        }
+        if !saw_children_file {
+            fast_path_complete = false;
+        }
+    }
+    if fast_path_complete {
+        return false;
+    }
+
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some((state, ppid)) = proc_stat_state_and_ppid(pid)
+            && pid != ppid
+            && is_live_state(state)
+            && shell_pids.contains(&ppid)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_any_shell_has_children(shell_pids: &[u32]) -> bool {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid=,stat="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+            return false;
+        };
+        let Some(ppid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+            return false;
+        };
+        let Some(stat) = parts.next() else {
+            return false;
+        };
+        pid != ppid && !stat.starts_with('Z') && shell_pids.contains(&ppid)
+    })
+}
+
 pub(crate) fn prepend_path_dir(
     existing: Option<&std::ffi::OsStr>,
     dir: &std::path::Path,
@@ -635,5 +819,51 @@ mod path_tests {
         let alone = prepend_path_dir(None, dir);
         let alone_parts: Vec<PathBuf> = std::env::split_paths(&alone).collect();
         assert_eq!(alone_parts, vec![dir.to_path_buf()]);
+    }
+
+    #[test]
+    fn any_shell_has_children_tracks_live_descendant_and_ignores_idle_parent() {
+        assert!(!super::any_shell_has_children(&[]));
+
+        // Use a dedicated parent process instead of `std::process::id()` so
+        // concurrent tests spawning their own children never pollute the check.
+        #[cfg(windows)]
+        let mut parent = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "ping -n 2 127.0.0.1 >nul & set /p _="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let mut parent = std::process::Command::new("sh")
+            .args(["-c", "sleep 0.3; read _"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let parent_pid = parent.id();
+        let busy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !super::any_shell_has_children(&[parent_pid]) {
+            assert!(
+                std::time::Instant::now() < busy_deadline,
+                "parent shell running child command never reported children"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let idle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while super::any_shell_has_children(&[parent_pid]) {
+            assert!(
+                std::time::Instant::now() < idle_deadline,
+                "parent shell kept reporting children after child exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let _ = parent.kill();
+        let _ = parent.wait();
     }
 }

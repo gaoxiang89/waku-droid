@@ -71,6 +71,14 @@ pub struct ServerOptions {
     /// live work for this long. Bridge-managed daemons on WSL or SSH hosts
     /// use it so an abandoned host does not keep a daemon forever.
     pub idle_exit: Option<Duration>,
+    /// Maximum time an unattended daemon (`total_connections == 0`) stays up
+    /// solely because a terminal shell has live child processes. `None`
+    /// defaults to 2 hours (`max(idle_exit)`). Busy agent sessions still
+    /// postpone `idle_exit` indefinitely.
+    pub unattended_terminal_cap: Option<Duration>,
+    /// Optional daemon state file (`resident-daemon.json` or `daemon.json`)
+    /// unlinked immediately before tearing down on exit if it still names this PID.
+    pub state_file: Option<std::path::PathBuf>,
     /// Optional directory containing the `waku` CLI shim, prepended to `PATH`
     /// in daemon-owned PTYs for bridge-managed remote daemons.
     pub cli_bin_dir: Option<std::path::PathBuf>,
@@ -90,8 +98,15 @@ pub trait Backend: Send + Sync + 'static {
     fn shutdown(&self) {}
 
     /// Whether the backend still owns work that must outlive its clients,
-    /// such as a busy provider turn or live terminal. Idle exit waits for none.
+    /// such as a busy provider turn. Idle exit waits indefinitely for this.
     fn has_live_work(&self) -> bool {
+        false
+    }
+
+    /// Whether any daemon-owned terminal shell currently has live child
+    /// processes. Idle shells at a prompt return `false`; busy terminals
+    /// postpone `idle_exit` up to `ServerOptions::unattended_terminal_cap`.
+    fn has_busy_terminals(&self) -> bool {
         false
     }
 
@@ -1019,6 +1034,18 @@ fn is_loopback_addr(address: std::net::SocketAddr) -> bool {
     }
 }
 
+fn remove_state_file_if_owned(state_file: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(state_file) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<waku_protocol::bridge::BridgeState>(&bytes) else {
+        return;
+    };
+    if record.pid == std::process::id() {
+        let _ = std::fs::remove_file(state_file);
+    }
+}
+
 pub fn serve(
     listener: TcpListener,
     token: String,
@@ -1028,6 +1055,7 @@ pub fn serve(
 ) -> anyhow::Result<()> {
     const IDLE_RUNTIME_REAP_AFTER: Duration = Duration::from_secs(5 * 60);
     const IDLE_RUNTIME_REAP_POLL: Duration = Duration::from_secs(30);
+    const DEFAULT_UNATTENDED_TERMINAL_CAP: Duration = Duration::from_secs(2 * 60 * 60);
 
     listener
         .set_nonblocking(true)
@@ -1038,6 +1066,10 @@ pub fn serve(
     let loopback_connections = Arc::new(AtomicUsize::new(0));
     let remote_connections = Arc::new(AtomicUsize::new(0));
     let mut idle_since = Instant::now();
+    let mut unattended_since = Instant::now();
+    let mut last_busy_terminal_at: Option<Instant> = None;
+    let mut cached_busy_terminals = false;
+    let mut last_terminal_probe: Option<Instant> = None;
     let mut last_reap = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
         let total_connections =
@@ -1049,10 +1081,44 @@ pub fn serve(
             }
         }
         if let Some(idle_exit) = options.idle_exit {
-            if total_connections > 0 || backend.has_live_work() {
+            if total_connections > 0 {
                 idle_since = Instant::now();
-            } else if idle_since.elapsed() >= idle_exit {
-                break;
+                unattended_since = Instant::now();
+                last_busy_terminal_at = None;
+                cached_busy_terminals = false;
+                last_terminal_probe = None;
+            } else {
+                let terminal_cap = options
+                    .unattended_terminal_cap
+                    .unwrap_or_else(|| idle_exit.max(DEFAULT_UNATTENDED_TERMINAL_CAP));
+                let probe_interval =
+                    (idle_exit / 4).clamp(Duration::from_millis(20), Duration::from_secs(5));
+                let live_agent_work = backend.has_live_work();
+                if live_agent_work {
+                    idle_since = Instant::now();
+                }
+                if unattended_since.elapsed() < terminal_cap {
+                    if last_terminal_probe.is_none_or(|t| t.elapsed() >= probe_interval) {
+                        cached_busy_terminals = backend.has_busy_terminals();
+                        last_terminal_probe = Some(Instant::now());
+                    }
+                    if cached_busy_terminals {
+                        last_busy_terminal_at = Some(Instant::now());
+                    }
+                }
+                let within_base_idle = live_agent_work || idle_since.elapsed() < idle_exit;
+                let within_terminal_hold = unattended_since.elapsed() < terminal_cap
+                    && (cached_busy_terminals
+                        || last_busy_terminal_at.is_some_and(|t| t.elapsed() < idle_exit));
+                if !within_base_idle && !within_terminal_hold {
+                    if unattended_since.elapsed() < terminal_cap && backend.has_busy_terminals() {
+                        cached_busy_terminals = true;
+                        last_terminal_probe = Some(Instant::now());
+                        last_busy_terminal_at = Some(Instant::now());
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         match listener.accept() {
@@ -1101,6 +1167,10 @@ pub fn serve(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error).context("Waku daemon listener failed"),
         }
+    }
+    drop(listener);
+    if let Some(state_file) = options.state_file.as_deref() {
+        remove_state_file_if_owned(state_file);
     }
     backend.shutdown();
     Ok(())
@@ -2219,6 +2289,165 @@ mod tests {
         assert!(done_rx.recv_timeout(Duration::from_millis(400)).is_err());
         backend.0.store(false, Ordering::Release);
         assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn idle_exit_ignores_idle_terminals_and_unlinks_owned_state_file() {
+        struct TerminalCapBackend {
+            busy_terminals: AtomicBool,
+            live_work: AtomicBool,
+        }
+
+        impl Backend for TerminalCapBackend {
+            fn handle(
+                &self,
+                _request: Request,
+                _events: EventSink,
+            ) -> anyhow::Result<ResponsePayload> {
+                Ok(ResponsePayload::Ack)
+            }
+
+            fn has_live_work(&self) -> bool {
+                self.live_work.load(Ordering::Acquire)
+            }
+
+            fn has_busy_terminals(&self) -> bool {
+                self.busy_terminals.load(Ordering::Acquire)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("waku-idle-state-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let owned_state = dir.join("owned.json");
+        let foreign_state = dir.join("foreign.json");
+        let write_state_file = |path: &std::path::Path, pid: u32| {
+            let state = waku_protocol::bridge::BridgeState {
+                address: "127.0.0.1:1".into(),
+                token: "secret".into(),
+                pid,
+                protocol_version: PROTOCOL_VERSION,
+                fingerprint: "fp".into(),
+                allowed_origins: None,
+            };
+            std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        };
+        write_state_file(&owned_state, std::process::id());
+        write_state_file(&foreign_state, std::process::id().wrapping_add(1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = Arc::new(TerminalCapBackend {
+            busy_terminals: AtomicBool::new(false),
+            live_work: AtomicBool::new(false),
+        });
+        let (done_tx, done_rx) = bounded(1);
+        let owned_for_server = owned_state.clone();
+        std::thread::spawn(move || {
+            serve(
+                listener,
+                "secret".into(),
+                backend,
+                Arc::new(AtomicBool::new(false)),
+                ServerOptions {
+                    idle_exit: Some(Duration::from_millis(80)),
+                    unattended_terminal_cap: Some(Duration::from_secs(10)),
+                    state_file: Some(owned_for_server),
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap();
+            let _ = done_tx.send(());
+        });
+
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(!owned_state.exists(), "owned state file should be unlinked on exit");
+        remove_state_file_if_owned(&foreign_state);
+        assert!(
+            foreign_state.exists(),
+            "state file owned by another PID must not be unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_exit_postpones_for_busy_terminals_until_finish_or_cap() {
+        struct TerminalCapBackend {
+            busy_terminals: AtomicBool,
+            live_work: AtomicBool,
+        }
+
+        impl Backend for TerminalCapBackend {
+            fn handle(
+                &self,
+                _request: Request,
+                _events: EventSink,
+            ) -> anyhow::Result<ResponsePayload> {
+                Ok(ResponsePayload::Ack)
+            }
+
+            fn has_live_work(&self) -> bool {
+                self.live_work.load(Ordering::Acquire)
+            }
+
+            fn has_busy_terminals(&self) -> bool {
+                self.busy_terminals.load(Ordering::Acquire)
+            }
+        }
+
+        // 1) Busy terminal postpones exit until child finishes, then exits after idle_exit.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = Arc::new(TerminalCapBackend {
+            busy_terminals: AtomicBool::new(true),
+            live_work: AtomicBool::new(false),
+        });
+        let server_backend = backend.clone();
+        let (done_tx, done_rx) = bounded(1);
+        std::thread::spawn(move || {
+            serve(
+                listener,
+                "secret".into(),
+                server_backend,
+                Arc::new(AtomicBool::new(false)),
+                ServerOptions {
+                    idle_exit: Some(Duration::from_millis(80)),
+                    unattended_terminal_cap: Some(Duration::from_secs(5)),
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap();
+            let _ = done_tx.send(());
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(250)).is_err());
+        backend.busy_terminals.store(false, Ordering::Release);
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        // 2) Busy terminal hits unattended_terminal_cap, while live agent work still stays alive.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend2 = Arc::new(TerminalCapBackend {
+            busy_terminals: AtomicBool::new(true),
+            live_work: AtomicBool::new(true),
+        });
+        let server_backend2 = backend2.clone();
+        let (done_tx2, done_rx2) = bounded(1);
+        std::thread::spawn(move || {
+            serve(
+                listener2,
+                "secret".into(),
+                server_backend2,
+                Arc::new(AtomicBool::new(false)),
+                ServerOptions {
+                    idle_exit: Some(Duration::from_millis(80)),
+                    unattended_terminal_cap: Some(Duration::from_millis(200)),
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap();
+            let _ = done_tx2.send(());
+        });
+        // Even past the 200ms terminal cap, live agent work keeps the daemon alive.
+        assert!(done_rx2.recv_timeout(Duration::from_millis(350)).is_err());
+        // Once the agent finishes, even a still-busy terminal does not override the expired cap.
+        backend2.live_work.store(false, Ordering::Release);
+        assert!(done_rx2.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     /// A request the daemon cannot parse — a desktop newer than the daemon

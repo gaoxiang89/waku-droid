@@ -296,7 +296,20 @@ impl DaemonProcess {
                         Err(_) => {
                             client.disconnect();
                             drop(client);
-                            if !crate::pid::has_child_processes(record.pid)
+                            if !state_file_claims_pid(state_file, record.pid)
+                                || wait_for_resident_exit(record.pid, Duration::from_secs(1))
+                            {
+                                let _ = wait_for_resident_exit(record.pid, SHUTDOWN_TIMEOUT);
+                                if state_file_claims_pid(state_file, record.pid) {
+                                    let _ = std::fs::remove_file(state_file);
+                                }
+                                if settings.enabled {
+                                    wait_for_port_release(
+                                        &settings.bind_address(),
+                                        SHUTDOWN_TIMEOUT,
+                                    );
+                                }
+                            } else if !crate::pid::has_child_processes(record.pid)
                                 && terminate_resident_and_wait(record.pid, SHUTDOWN_TIMEOUT)
                             {
                                 let _ = std::fs::remove_file(state_file);
@@ -324,6 +337,16 @@ impl DaemonProcess {
                         pid: record.pid,
                         needs_replacement: false,
                     });
+                }
+            } else if !state_file_claims_pid(state_file, record.pid)
+                || wait_for_resident_exit(record.pid, Duration::from_secs(1))
+            {
+                let _ = wait_for_resident_exit(record.pid, SHUTDOWN_TIMEOUT);
+                if state_file_claims_pid(state_file, record.pid) {
+                    let _ = std::fs::remove_file(state_file);
+                }
+                if settings.enabled {
+                    wait_for_port_release(&settings.bind_address(), SHUTDOWN_TIMEOUT);
                 }
             } else if !crate::pid::has_child_processes(record.pid)
                 && terminate_resident_and_wait(record.pid, SHUTDOWN_TIMEOUT)
@@ -1394,6 +1417,16 @@ fn terminate_resident_and_wait(pid: u32, timeout: Duration) -> bool {
         return wait_for_resident_exit(pid, timeout) || !crate::pid::is_alive(pid);
     }
     !crate::pid::is_alive(pid)
+}
+
+fn state_file_claims_pid(state_file: &Path, pid: u32) -> bool {
+    let Ok(bytes) = std::fs::read(state_file) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<waku_protocol::bridge::BridgeState>(&bytes) else {
+        return false;
+    };
+    record.pid == pid
 }
 
 fn wait_for_resident_exit(pid: u32, timeout: Duration) -> bool {

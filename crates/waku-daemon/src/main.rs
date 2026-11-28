@@ -107,6 +107,8 @@ fn main() -> anyhow::Result<()> {
             allowed_origins: arguments.allowed_origins.into_iter().collect(),
             allow_shutdown: arguments.parent_pid.is_some() || arguments.allow_shutdown,
             idle_exit: arguments.idle_exit,
+            unattended_terminal_cap: None,
+            state_file: arguments.state_file,
             cli_bin_dir: arguments.cli_bin_dir,
         },
     )

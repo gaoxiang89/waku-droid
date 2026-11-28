@@ -408,6 +408,27 @@ fn loopback_connect_address(address: &str) -> anyhow::Result<std::net::SocketAdd
     Ok(std::net::SocketAddr::new(ip, parsed.port()))
 }
 
+fn state_file_claims_pid(path: &Path, pid: u32) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(state) = serde_json::from_str::<BridgeState>(&text) else {
+        return false;
+    };
+    state.pid == pid
+}
+
+fn wait_for_pid_exit(is_alive: &impl Fn(u32) -> bool, pid: u32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while is_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    true
+}
+
 fn reusable_resident_daemon(
     resident_path: &Path,
     state_dir: &Path,
@@ -425,7 +446,7 @@ fn reusable_resident_daemon_with(
     resident_path: &Path,
     state_dir: &Path,
     replace_incompatible: bool,
-    is_daemon_pid: impl FnOnce(u32) -> bool,
+    is_daemon_pid: impl Fn(u32) -> bool,
 ) -> anyhow::Result<Option<(BridgeState, TcpStream)>> {
     let Ok(text) = fs::read_to_string(resident_path) else {
         return Ok(None);
@@ -446,10 +467,21 @@ fn reusable_resident_daemon_with(
         return Ok(None);
     }
     let address = loopback_connect_address(&state.address)?;
-    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .context("resident daemon is unreachable; leaving its sessions intact")?;
-    let _ = write_state(&state_dir.join(STATE_FILE), &state);
-    Ok(Some((state, stream)))
+    match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+        Ok(stream) => {
+            let _ = write_state(&state_dir.join(STATE_FILE), &state);
+            Ok(Some((state, stream)))
+        }
+        Err(error) => {
+            if !state_file_claims_pid(resident_path, state.pid)
+                || wait_for_pid_exit(&is_daemon_pid, state.pid, Duration::from_secs(2))
+            {
+                let _ = fs::remove_file(state_dir.join(STATE_FILE));
+                return Ok(None);
+            }
+            Err(error).context("resident daemon is unreachable; leaving its sessions intact")
+        }
+    }
 }
 
 /// The running daemon from this build, already connected. The probe socket
@@ -463,9 +495,21 @@ fn reusable_daemon(
         return Ok(None);
     };
     let address = loopback_connect_address(&state.address)?;
-    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .context("resident daemon is unreachable; leaving its sessions intact")?;
-    Ok(Some((state, stream)))
+    match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+        Ok(stream) => Ok(Some((state, stream))),
+        Err(error) => {
+            let state_path = state_dir.join(STATE_FILE);
+            if !state_file_claims_pid(&state_path, state.pid)
+                || wait_for_pid_exit(&waku_client::pid::is_alive, state.pid, Duration::from_secs(2))
+            {
+                if state_file_claims_pid(&state_path, state.pid) {
+                    let _ = fs::remove_file(&state_path);
+                }
+                return Ok(None);
+            }
+            Err(error).context("resident daemon is unreachable; leaving its sessions intact")
+        }
+    }
 }
 
 /// A running daemon that speaks another protocol, left intact.

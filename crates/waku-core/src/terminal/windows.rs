@@ -23,6 +23,7 @@ type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
 pub struct DaemonTerminal {
     job: Option<crate::process_tree::KillOnCloseJob>,
+    shell_pid: Option<u32>,
     /// Shared with the child watcher so natural exit can close the ConPTY and
     /// unblock output. `Option` makes that close exactly once across watcher,
     /// reader, and `Drop`, while the mutex serializes close with resize.
@@ -107,9 +108,8 @@ impl DaemonTerminal {
         // Nested job containers (Windows Sandbox, AppX, some enterprise hosts)
         // may deny job assignment; keep the terminal working and rely on
         // direct `child.kill()` in `Drop`.
-        let job = child
-            .process_id()
-            .and_then(|pid| crate::process_tree::KillOnCloseJob::adopt(pid).ok());
+        let shell_pid = child.process_id();
+        let job = shell_pid.and_then(|pid| crate::process_tree::KillOnCloseJob::adopt(pid).ok());
         let child = Arc::new(Mutex::new(child));
         drop(pair.slave);
         let output = TerminalEvents::new(events, cols, rows);
@@ -119,6 +119,7 @@ impl DaemonTerminal {
         let exit_reported = Arc::new(AtomicBool::new(false));
         let terminal = Self {
             job,
+            shell_pid,
             master: Some(master.clone()),
             child,
             input: Some(input.clone()),
@@ -240,6 +241,9 @@ impl DaemonTerminal {
     }
     pub fn exited(&self) -> bool {
         self.output.state.lock().exited()
+    }
+    pub fn shell_pid(&self) -> Option<u32> {
+        (!self.exited()).then_some(self.shell_pid).flatten()
     }
 }
 impl Drop for DaemonTerminal {
