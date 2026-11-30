@@ -3191,7 +3191,11 @@ impl Waku {
                                         this.disconnect_host(&key, cx);
                                         continue;
                                     }
-                                    this.refresh_host_catalog(key, None, true);
+                                    if !this.is_terminal_first_mode()
+                                        || this.settings_page == Some(SettingsPage::Providers)
+                                    {
+                                        this.refresh_host_catalog(key, None, true);
+                                    }
                                 }
                                 cx.notify();
                             }
@@ -3377,7 +3381,13 @@ impl Waku {
             cx.spawn(async move |this, cx| {
                 loop {
                     if this
-                        .update(cx, |this, cx| this.maybe_refresh_plan_usage(cx))
+                        .update(cx, |this, cx| {
+                            if !this.is_terminal_first_mode()
+                                || this.settings_page == Some(SettingsPage::Usage)
+                            {
+                                this.maybe_refresh_plan_usage(cx);
+                            }
+                        })
                         .is_err()
                     {
                         break;
@@ -3889,20 +3899,26 @@ impl Waku {
                 this.start_runtime_attachment(session_id, cx);
             }
             this.start_pending_checkpoint_captures(cx);
-            // The autocomplete indexes prefetch alongside, so typing `/` or
-            // `@` into the very first prompt already has data to draw.
-            this.refresh_composer_sources(cx);
             this.refresh_workspace_surfaces(cx);
             this.start_workspace_watch(cx);
-            this.refresh_selected_antigravity_swarm_if_relevant(cx);
-            // Re-detect providers after resolving the user's login-shell
-            // environment off-thread. Detection then starts model and version
-            // discovery for every CLI it finds, including nvm/fnm-managed
-            // installs.
-            this.refresh_provider_detection(None);
-            // The skill library too: the Skills settings page must open onto
-            // data, not a scan.
-            this.ensure_skills_catalog(false, cx);
+            if this.is_terminal_first_mode() {
+                if this.is_terminal_primary_active() {
+                    this.bottom_panel_pending_terminal_focus = true;
+                }
+            } else {
+                // The autocomplete indexes prefetch alongside, so typing `/` or
+                // `@` into the very first prompt already has data to draw.
+                this.refresh_composer_sources(cx);
+                this.refresh_selected_antigravity_swarm_if_relevant(cx);
+                // Re-detect providers after resolving the user's login-shell
+                // environment off-thread. Detection then starts model and version
+                // discovery for every CLI it finds, including nvm/fnm-managed
+                // installs.
+                this.refresh_provider_detection(None);
+                // The skill library too: the Skills settings page must open onto
+                // data, not a scan.
+                this.ensure_skills_catalog(false, cx);
+            }
             // And the header's "open project in app" targets, so its menu
             // lists installed apps and icons without ever probing on a frame.
             this.detect_open_in_apps(cx);

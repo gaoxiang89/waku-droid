@@ -48,6 +48,24 @@ impl Waku {
         // Each page starts at its own top; a scroll position carried over
         // from the previous page would land mid-content.
         self.settings_scroll.set_offset(gpui::Point::default());
+        if page == SettingsPage::Providers {
+            if self.provider_settings_host == waku_client::hosts::HostKey::Local {
+                if self.provider_detection_checked_at.is_none()
+                    && self.provider_detection_remaining == 0
+                {
+                    self.refresh_provider_detection(None);
+                }
+            } else {
+                let host = self.provider_settings_host.clone();
+                let needs_probe = self
+                    .host_catalogs
+                    .get(&host)
+                    .is_none_or(|catalog| catalog.checked_at.is_none() && catalog.pending.is_empty());
+                if needs_probe {
+                    self.refresh_host_catalog(host, None, false);
+                }
+            }
+        }
         if page == SettingsPage::Usage {
             self.ensure_usage_history(false, cx);
             let host = self.effective_usage_host();

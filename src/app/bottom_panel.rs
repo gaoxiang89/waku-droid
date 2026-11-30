@@ -16,9 +16,12 @@ impl Waku {
     /// the mouse way both in and out.
     pub(super) fn render_bottom_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        let active = self.bottom_panel_visible;
+        let terminal_primary = self.is_terminal_primary_active();
+        let active = self.bottom_panel_visible || terminal_primary;
         let needs_attention = !active && self.bottom_panel_needs_attention(cx);
-        let tooltip_label = if needs_attention {
+        let tooltip_label = if terminal_primary {
+            tr!("settings.switch_to_chat_mode")
+        } else if needs_attention {
             format!(
                 "{} · {}",
                 tr!("bottom_panel.toggle"),
@@ -82,13 +85,21 @@ impl Waku {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.set_bottom_panel_visible(!this.bottom_panel_visible, cx);
+                if this.is_terminal_primary_active() {
+                    this.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
+                } else {
+                    this.set_bottom_panel_visible(!this.bottom_panel_visible, cx);
+                }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if !event.keystroke.modifiers.modified()
                     && matches!(event.keystroke.key.as_str(), "enter" | "space")
                 {
-                    this.set_bottom_panel_visible(!this.bottom_panel_visible, cx);
+                    if this.is_terminal_primary_active() {
+                        this.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
+                    } else {
+                        this.set_bottom_panel_visible(!this.bottom_panel_visible, cx);
+                    }
                     cx.stop_propagation();
                 }
             }))
@@ -160,6 +171,7 @@ impl Waku {
                 .into_any_element(),
         };
         let maximized = self.is_bottom_panel_maximized();
+        let fills_center = maximized || self.is_terminal_primary_active();
         div()
             .id("bottom-panel")
             .key_context(crate::terminal::BOTTOM_PANEL_TERMINAL_CONTEXT)
@@ -168,7 +180,7 @@ impl Waku {
             .flex_none()
             .flex()
             .flex_col()
-            .when(!maximized, |element| {
+            .when(!fills_center, |element| {
                 element
                     .border_t_1()
                     .border_color(Theme::current(cx).border_strong)
@@ -176,7 +188,7 @@ impl Waku {
             .bg(Theme::current(cx).surface)
             .relative()
             .child(body)
-            .when(!maximized, |element| {
+            .when(!fills_center, |element| {
                 element.child(self.render_bottom_panel_resize_handle(cx))
             })
     }
@@ -588,6 +600,9 @@ impl Waku {
         let split_down_weak = cx.entity().downgrade();
         let split_pane = self.active_bottom_panel_terminal();
         let maximized = self.is_bottom_panel_maximized();
+        let terminal_primary = self.is_terminal_primary_active();
+        let switch_to_chat_focus =
+            self.transcript_control_focus("switch-to-chat-mode-from-terminal", cx);
         let maximize_focus = self.transcript_control_focus("maximize-bottom-panel-terminal", cx);
         div()
             .id("bottom-panel-tab-strip")
@@ -697,6 +712,36 @@ impl Waku {
                                 }),
                             )
                     })
+                    .when(terminal_primary, |actions| {
+                        actions.child(
+                            div()
+                                .id("switch-to-chat-mode-from-terminal")
+                                .track_focus(&switch_to_chat_focus)
+                                .tab_index(0)
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_default()
+                                .focus_visible(|style| {
+                                    style
+                                        .bg(theme.overlay)
+                                        .border_1()
+                                        .border_color(theme.accent)
+                                })
+                                .hover(|element| element.bg(theme.overlay))
+                                .active(|element| element.bg(theme.overlay_strong))
+                                .child(icon("icons/compose.svg", 13.0, theme.text_tertiary))
+                                .tooltip(Tooltip::text(tr!("settings.switch_to_chat_mode")))
+                                .on_activation(cx, |this, _, cx| {
+                                    this.set_workspace_mode(
+                                        waku_client::persistence::WorkspaceMode::Chat,
+                                        cx,
+                                    );
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("maximize-bottom-panel-terminal")
@@ -801,7 +846,7 @@ impl Waku {
 
     pub(super) fn is_bottom_panel_maximized(&self) -> bool {
         self.selected_project().is_some()
-            && self.bottom_panel_visible
+            && (self.bottom_panel_visible || self.is_terminal_primary_active())
             && self.bottom_panel_maximized
     }
 

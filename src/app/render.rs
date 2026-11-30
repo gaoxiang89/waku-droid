@@ -153,7 +153,7 @@ impl Waku {
             },
         );
         let bottom_panel_content = self.effective_bottom_panel_height(window);
-        if self.is_bottom_panel_maximized() {
+        if self.is_bottom_panel_maximized() || self.is_terminal_primary_active() {
             self.bottom_panel_slide = None;
         }
         let bottom_panel = slide_width(
@@ -413,6 +413,12 @@ impl Waku {
         (width, height)
     }
 
+    fn primary_terminal_height(&self, window: &Window) -> f32 {
+        // Matches `render_workspace_footer`: pt(4) + h(28) + pb(8) = 40 px.
+        const WORKSPACE_FOOTER_HEIGHT: f32 = 40.0;
+        (self.maximized_bottom_panel_size(window).1 - WORKSPACE_FOOTER_HEIGHT).max(0.0)
+    }
+
     pub(super) fn bottom_panel_pane_content(
         &mut self,
         window: &mut Window,
@@ -420,6 +426,11 @@ impl Waku {
     ) -> AnyElement {
         let (width, height) = if self.is_bottom_panel_maximized() {
             self.maximized_bottom_panel_size(window)
+        } else if self.is_terminal_primary_active() {
+            (
+                self.chat_viewport_width(window),
+                self.primary_terminal_height(window),
+            )
         } else {
             (
                 self.chat_viewport_width(window),
@@ -447,8 +458,12 @@ impl Waku {
 impl Render for Waku {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.composer_focus_pending) {
-            let focus = self.composer_focus(cx);
-            window.focus(&focus, cx);
+            if self.is_terminal_primary_active() {
+                self.bottom_panel_pending_terminal_focus = true;
+            } else {
+                let focus = self.composer_focus(cx);
+                window.focus(&focus, cx);
+            }
         }
         // Panel geometry first: the browser sync right below reads whether a
         // panel is mid-slide, and settling here rather than at the point of
@@ -513,8 +528,10 @@ impl Render for Waku {
 
         self.reconcile_chat_split();
         let theme = Theme::current(cx);
+        let terminal_primary = self.is_terminal_primary_active();
         let split_focus = self.chat_split.as_ref().map(|split| split.focused_side);
-        let chat_area = match (split_focus, self.chat_split_layout(window)) {
+        let chat_area = (!terminal_primary).then(|| {
+            match (split_focus, self.chat_split_layout(window)) {
             (Some(_), Some((left_width, _))) => div()
                 .relative()
                 .flex_1()
@@ -642,7 +659,8 @@ impl Render for Waku {
             (None, _) => {
                 self.render_chat_pane(chat_split::ChatPaneSide::Left, None, false, window, cx)
             }
-        };
+        }
+        });
         let computer_use = self.render_computer_use_overlay(window, cx);
         let command_palette = self.render_command_palette(window, cx);
         let commit_dialog = self.render_commit_dialog(cx);
@@ -773,7 +791,23 @@ impl Render for Waku {
                             .when(panels.sidebar > 0.0, |element| {
                                 element.border_l_1().border_color(theme.sidebar_border)
                             })
-                            .child(chat_area)
+                            .children(chat_area)
+                            .when(terminal_primary, |element| {
+                                element.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .relative()
+                                        .when(!bottom_panel_maximized, |container| {
+                                            container.child(
+                                                self.bottom_panel_pane.clone().cached(
+                                                    StyleRefinement::default().size_full(),
+                                                ),
+                                            )
+                                        }),
+                                )
+                            })
                             .when(self.selected_project().is_some(), |element| {
                                 element
                                     // The bottom panel sits between the composer and
@@ -782,7 +816,9 @@ impl Render for Waku {
                                     // flipped: the content stays pinned to the column's
                                     // bottom edge and only the clip moves.
                                     .when(
-                                        !bottom_panel_maximized && panels.bottom_panel > 0.0,
+                                        !terminal_primary
+                                            && !bottom_panel_maximized
+                                            && panels.bottom_panel > 0.0,
                                         |element| {
                                             element.child(
                                             div()

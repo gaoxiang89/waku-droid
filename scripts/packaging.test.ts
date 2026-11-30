@@ -22,6 +22,17 @@ test("Windows installer redirects an occupied default without overwriting Waku",
   expect(installer).toContain("if IsWakuInstallDir(WizardDirValue) then");
 });
 
+test("Windows packaging keeps Computer Use opt-in and cleans stale artifacts", () => {
+  const bundler = read("scripts/bundle-windows.ts");
+  const installer = read("resources/windows/narel.iss");
+  expect(bundler).toContain('process.env.WAKU_BUNDLE_COMPUTER_USE === "1"');
+  expect(bundler).toContain('/DHasComputerUse=${includeComputerUse ? 1 : 0}');
+  expect(installer).toContain("#if Int(HasComputerUse, 0) != 0");
+  expect(installer).toContain("#if Int(HasComputerUse, 0) == 0");
+  expect(installer).toContain('Name: "{app}\\cua_driver_sdk.dll"');
+  expect(installer).toContain('Name: "{app}\\cua-driver-uia.exe"');
+});
+
 test("Linux installer rejects unpublished downloads and accepts a local bundle", () => {
   const shell = process.platform === "win32"
     ? "C:/Program Files/Git/bin/bash.exe"

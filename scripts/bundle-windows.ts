@@ -14,6 +14,8 @@
 //   WAKU_REMOTE_DAEMONS_DIR       directory with narel-daemon-linux-{x86_64,aarch64}
 //                                 for WSL and SSH hosts (release CI sets it)
 //   WAKU_REQUIRE_REMOTE_DAEMONS   set to "1" to fail if Linux daemons are missing
+//   WAKU_BUNDLE_COMPUTER_USE      set to "1" to build and bundle Computer Use /
+//                                 JS REPL binaries (omitted by default)
 import { $ } from "bun";
 import { bundleComputerUse } from "./cua-driver";
 import { existsSync, readdirSync, statSync } from "node:fs";
@@ -207,7 +209,13 @@ const installer = join(
   `Narel-${version}-${architecture}-Setup.exe`,
 );
 
-await $`cargo build --locked --release --package waku --bin narel --bin narel_cli --bin narel_js_repl --package waku-daemon --bin narel-daemon --package waku-computer-use --bin narel_computer_use`;
+const includeComputerUse = process.env.WAKU_BUNDLE_COMPUTER_USE === "1";
+
+if (includeComputerUse) {
+  await $`cargo build --locked --release --package waku --bin narel --bin narel_cli --bin narel_js_repl --package waku-daemon --bin narel-daemon --package waku-computer-use --bin narel_computer_use`;
+} else {
+  await $`cargo build --locked --release --package waku --bin narel --bin narel_cli --package waku-daemon --bin narel-daemon`;
+}
 
 const staging = await mkdtemp(join(tmpdir(), "narel-bundle-"));
 try {
@@ -215,11 +223,13 @@ try {
   // itself, so the layout is what makes an extracted zip runnable in place.
   const packageDirectory = join(staging, packageDirectoryName);
   await mkdir(packageDirectory, { recursive: true });
-  await bundleComputerUse(
-    packageDirectory,
-    join(packageDirectory, "resources"),
-    "release",
-  );
+  if (includeComputerUse) {
+    await bundleComputerUse(
+      packageDirectory,
+      join(packageDirectory, "resources"),
+      "release",
+    );
+  }
   for (const file of ["narel.exe", "narel-daemon.exe"]) {
     await copyFile(join(releaseDirectory, file), join(packageDirectory, file));
   }
@@ -256,10 +266,14 @@ try {
       join(packageDirectory, "narel.exe"),
       join(packageDirectory, "bin", "narel.exe"),
       join(packageDirectory, "narel-daemon.exe"),
-      join(packageDirectory, "narel_js_repl.exe"),
-      join(packageDirectory, "narel_computer_use.exe"),
-      join(packageDirectory, "cua_driver_sdk.dll"),
-      join(packageDirectory, "cua-driver-uia.exe"),
+      ...(includeComputerUse
+        ? [
+            join(packageDirectory, "narel_js_repl.exe"),
+            join(packageDirectory, "narel_computer_use.exe"),
+            join(packageDirectory, "cua_driver_sdk.dll"),
+            join(packageDirectory, "cua-driver-uia.exe"),
+          ]
+        : []),
       ...stagedRemoteWindowsDaemons,
     ]);
   } else {
@@ -277,7 +291,7 @@ try {
   // The installer is what the in-app updater downloads and re-runs, so it
   // ships from the same signed staging directory as the zip.
   await rm(installer, { force: true });
-  await $`${findInnoSetupCompiler()} ${`/DAppVersion=${version}`} ${`/DArch=${architecture}`} ${`/DStageDir=${packageDirectory}`} ${`/DOutputDir=${releaseDirectory}`} ${`/DHasRemoteDaemons=${hasRemoteDaemons ? 1 : 0}`} ${join(projectRoot, "resources", "windows", "narel.iss")}`;
+  await $`${findInnoSetupCompiler()} ${`/DAppVersion=${version}`} ${`/DArch=${architecture}`} ${`/DStageDir=${packageDirectory}`} ${`/DOutputDir=${releaseDirectory}`} ${`/DHasRemoteDaemons=${hasRemoteDaemons ? 1 : 0}`} ${`/DHasComputerUse=${includeComputerUse ? 1 : 0}`} ${join(projectRoot, "resources", "windows", "narel.iss")}`;
   if (!existsSync(installer)) {
     throw new Error(`ISCC did not produce ${installer}`);
   }

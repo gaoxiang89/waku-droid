@@ -18,6 +18,15 @@ impl AccountFormMode {
 
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
 
+fn workspace_mode_label(mode: waku_client::persistence::WorkspaceMode) -> String {
+    match mode {
+        waku_client::persistence::WorkspaceMode::Chat => tr!("settings.workspace_mode_chat"),
+        waku_client::persistence::WorkspaceMode::TerminalFirst => {
+            tr!("settings.workspace_mode_terminal_first")
+        }
+    }
+}
+
 /// The Usage page is a dashboard, not a form; it mirrors T3 Code's wide
 /// two-column layout and needs the extra room for the chart.
 const SETTINGS_USAGE_MAX_WIDTH: f32 = 1024.0;
@@ -228,8 +237,12 @@ impl Waku {
                         .child(tr!("settings.back"))
                         .on_activation(cx, |this, window, cx| {
                             this.settings_page = None;
-                            let focus_handle = this.composer_focus(cx);
-                            window.focus(&focus_handle, cx);
+                            if this.is_terminal_primary_active() {
+                                this.bottom_panel_pending_terminal_focus = true;
+                            } else {
+                                let focus_handle = this.composer_focus(cx);
+                                window.focus(&focus_handle, cx);
+                            }
                             cx.notify();
                         }),
                 ),
@@ -456,7 +469,69 @@ impl Waku {
     fn render_general_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
         let updater_available = self.updater_available;
+        let selected_workspace_mode = self.state.workspace_mode;
+        let weak = cx.entity().downgrade();
+        let workspace_mode_handle = self.menu_handle("workspace-mode-selector", cx);
+        let workspace_mode_selector = dropdown_menu(
+            MenuChip::new("workspace-mode-selector")
+                .label(workspace_mode_label(selected_workspace_mode))
+                .outlined()
+                .selected(workspace_mode_handle.is_open())
+                .w(px(148.0))
+                .justify_between(),
+            "workspace-mode-selector-menu",
+            &workspace_mode_handle,
+            MenuAlign::BelowRight,
+            move |_| {
+                waku_client::persistence::WorkspaceMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        let weak = weak.clone();
+                        MenuItem::new(workspace_mode_label(mode), move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.set_workspace_mode(mode, cx);
+                            });
+                        })
+                        .selected(mode == selected_workspace_mode)
+                    })
+                    .collect()
+            },
+        );
         div()
+            .child(
+                div()
+                    .mt(px(15.0))
+                    .w_full()
+                    .min_h(px(60.0))
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .rounded(px(13.0))
+                    .bg(theme.raised)
+                    .flex()
+                    .items_center()
+                    .gap(px(24.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(sp(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(tr!("settings.workspace_mode")),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(5.0))
+                                    .text_size(sp(12.5))
+                                    .line_height(sp(18.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(tr!("settings.workspace_mode_description")),
+                            ),
+                    )
+                    .child(workspace_mode_selector),
+            )
             .child(
                 div()
                     .mt(px(15.0))
@@ -1655,6 +1730,77 @@ impl Waku {
                     .child(code_font_size_selector),
             )
             .into_any_element()
+    }
+
+    pub(super) fn is_terminal_first_mode(&self) -> bool {
+        self.state.workspace_mode == waku_client::persistence::WorkspaceMode::TerminalFirst
+    }
+
+    pub(super) fn is_terminal_primary_active(&self) -> bool {
+        self.is_terminal_first_mode() && self.selected_project().is_some()
+    }
+
+    pub(super) fn set_workspace_mode(
+        &mut self,
+        mode: waku_client::persistence::WorkspaceMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.workspace_mode == mode {
+            return;
+        }
+        self.state.workspace_mode = mode;
+        match mode {
+            waku_client::persistence::WorkspaceMode::TerminalFirst => {
+                self.bottom_panel_slide = None;
+                if self.selected_project().is_some() {
+                    self.ensure_bottom_panel_terminal(cx);
+                    self.bottom_panel_pending_terminal_focus = true;
+                }
+            }
+            waku_client::persistence::WorkspaceMode::Chat => {
+                self.warm_chat_background_probes(cx);
+                if self.settings_page.is_none() {
+                    self.composer_focus_pending = true;
+                }
+            }
+        }
+        self.save();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_workspace_mode(&mut self, cx: &mut Context<Self>) {
+        let next = if self.is_terminal_first_mode() {
+            waku_client::persistence::WorkspaceMode::Chat
+        } else {
+            waku_client::persistence::WorkspaceMode::TerminalFirst
+        };
+        self.set_workspace_mode(next, cx);
+    }
+
+    pub(super) fn warm_chat_background_probes(&mut self, cx: &mut Context<Self>) {
+        if self.provider_detection_checked_at.is_none() && self.provider_detection_remaining == 0 {
+            self.refresh_provider_detection(None);
+        }
+        let remote_hosts = self
+            .hosts
+            .hosts
+            .iter()
+            .filter(|host| host.key != waku_client::hosts::HostKey::Local)
+            .filter(|host| !self.host_disconnected.contains(&host.key))
+            .filter(|host| {
+                self.host_catalogs
+                    .get(&host.key)
+                    .is_none_or(|catalog| catalog.checked_at.is_none() && catalog.pending.is_empty())
+            })
+            .map(|host| host.key.clone())
+            .collect::<Vec<_>>();
+        for host in remote_hosts {
+            self.refresh_host_catalog(host, None, false);
+        }
+        self.refresh_composer_sources(cx);
+        self.ensure_skills_catalog(false, cx);
+        self.refresh_selected_antigravity_swarm_if_relevant(cx);
+        self.maybe_refresh_plan_usage(cx);
     }
 
     fn set_render_math(&mut self, enabled: bool, cx: &mut Context<Self>) {

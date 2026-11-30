@@ -106,7 +106,7 @@ settings.providers: プロバイダー
 settings.usage: 使用状況
 settings.daemon: デーモン
 settings.computer_use: コンピュータ操作
-settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー アップデート 自動 バージョン 数学 数式 math latex
+settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー アップデート 自動 バージョン 数学 数式 math latex ワークスペース モード ターミナル 優先 terminal mode chat
 settings.appearance_keywords: 外観 テーマ システム ライト ダーク 言語 英語 中国語 簡体字 日本語 フォント サイズ 文字 エディタ
 settings.providers_keywords: プロバイダー エージェント モデル CLI バージョン インストール 検出 antigravity agy gemini claude codex cursor opencode amp grok pi kimi droid factory
 settings.skills: スキル
@@ -189,6 +189,12 @@ settings.code_font_size: コードのフォントサイズ
 settings.code_font_size_description: ファイルエディタ、差分表示、コードブロック、ツール出力の文字サイズ
 settings.render_math: 数式を描画
 settings.render_math_description: Markdown の数式を整形して表示します。オフにすると LaTeX ソースを表示します。
+settings.workspace_mode: ワークスペースモード
+settings.workspace_mode_description: ワークスペースを直接ターミナルで開き、未使用のプロバイダーや使用量のバックグラウンド探索を遅延します
+settings.workspace_mode_chat: チャット（デフォルト）
+settings.workspace_mode_terminal_first: ターミナル優先
+settings.switch_to_chat_mode: チャットモードに切り替え
+settings.switch_to_terminal_first_mode: ターミナル優先モードに切り替え
 settings.theme_system: システム
 settings.theme_light: ライト
 settings.theme_dark: ダーク
@@ -1216,6 +1222,9 @@ terminal.transport_failed: ターミナル転送に失敗しました
 terminal.no_workspace_description: ターミナルを開く前にタスクを選択してください。
 terminal.needs_attention: ターミナルが対応を待っています
 terminal.process_exited: プロセスが終了しました
+terminal.command_finished: コマンドが完了しました
+terminal.command_failed: コマンドが失敗しました（終了コード %{code}）
+terminal.exit_code: 終了コード %{code}
 
 browser.back: 戻る（%{shortcut}）
 browser.forward: 進む（%{shortcut}）

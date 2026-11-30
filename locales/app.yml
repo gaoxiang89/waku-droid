@@ -209,7 +209,7 @@ settings.daemon:
 settings.computer_use:
   en: Computer Use
 settings.general_keywords:
-  en: general local projects conversations privacy updates automatic sparkle version math latex formula expression
+  en: general local projects conversations privacy updates automatic sparkle version math latex formula expression workspace mode terminal first chat
 settings.appearance_keywords:
   en: appearance theme system light dark language english chinese simplified font size text editor
 settings.providers_keywords:
@@ -374,6 +374,18 @@ settings.render_math:
   en: Render math expressions
 settings.render_math_description:
   en: Show formatted math in Markdown. Turn off to show LaTeX source.
+settings.workspace_mode:
+  en: Workspace mode
+settings.workspace_mode_description:
+  en: Open workspaces directly into the terminal and defer unused chat provider and billing probes
+settings.workspace_mode_chat:
+  en: Chat (Default)
+settings.workspace_mode_terminal_first:
+  en: Terminal-first
+settings.switch_to_chat_mode:
+  en: Switch to Chat mode
+settings.switch_to_terminal_first_mode:
+  en: Switch to Terminal-first mode
 settings.theme_system:
   en: System
 settings.theme_light:
@@ -2388,6 +2400,12 @@ terminal.needs_attention:
   en: Terminal needs your attention
 terminal.process_exited:
   en: Process exited
+terminal.command_finished:
+  en: Command finished
+terminal.command_failed:
+  en: Command failed (exit %{code})
+terminal.exit_code:
+  en: exit %{code}
 
 browser.back:
   en: Back (%{shortcut})

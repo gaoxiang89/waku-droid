@@ -576,6 +576,9 @@ impl Waku {
             self.ensure_right_panel_terminals(cx);
         }
         self.restore_persistent_terminals(cx);
+        if self.is_terminal_primary_active() {
+            self.bottom_panel_pending_terminal_focus = true;
+        }
         if !preserve {
             self.reset_visible_state();
         }
@@ -584,11 +587,15 @@ impl Waku {
             // finished while another session was selected could otherwise
             // retain the clean snapshot captured before its agent made edits.
             self.refresh_selected_branch_snapshot(cx);
-            self.on_session_activated_for_swarm(session_id, cx);
-        } else {
+            if !self.is_terminal_first_mode() {
+                self.on_session_activated_for_swarm(session_id, cx);
+            }
+        } else if !self.is_terminal_first_mode() {
             self.sync_antigravity_swarm_polling(cx);
         }
-        self.refresh_composer_sources(cx);
+        if !self.is_terminal_first_mode() {
+            self.refresh_composer_sources(cx);
+        }
         if !preserve {
             self.reset_transcript_rows(self.transcript_row_count());
         }
@@ -874,7 +881,10 @@ impl Waku {
             .is_some_and(|updater| updater.automatically_checks_for_updates());
         // Warm the Usage page's transcript scan while the user is still on
         // General, so clicking Usage lands on data instead of a spinner.
-        self.ensure_usage_history(false, cx);
+        // Terminal-first mode defers this scan until the user opens Usage.
+        if !self.is_terminal_first_mode() {
+            self.ensure_usage_history(false, cx);
+        }
         window.focus(&self.settings_focus, cx);
         cx.notify();
     }
@@ -917,7 +927,11 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_bottom_panel_visible(!self.bottom_panel_visible, cx);
+        if self.is_terminal_primary_active() {
+            self.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
+        } else {
+            self.set_bottom_panel_visible(!self.bottom_panel_visible, cx);
+        }
     }
 
     pub(super) fn toggle_files_surface_action(
@@ -1336,6 +1350,9 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
+        if self.is_terminal_first_mode() {
+            self.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
+        }
         self.set_bottom_panel_maximized(false, cx);
         let focus_handle = self.composer_focus(cx);
         window.focus(&focus_handle, cx);
@@ -1356,8 +1373,12 @@ impl Waku {
             return;
         }
         if self.settings_page.take().is_some() {
-            let focus_handle = self.composer_focus(cx);
-            window.focus(&focus_handle, cx);
+            if self.is_terminal_primary_active() {
+                self.bottom_panel_pending_terminal_focus = true;
+            } else {
+                let focus_handle = self.composer_focus(cx);
+                window.focus(&focus_handle, cx);
+            }
             cx.notify();
             return;
         }

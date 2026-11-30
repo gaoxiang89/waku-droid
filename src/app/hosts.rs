@@ -124,6 +124,20 @@ impl Waku {
         self.provider_settings_host = key.clone();
         if key != HostKey::Local {
             self.sync_host_provider_settings(&key);
+            if self.settings_page == Some(SettingsPage::Providers) {
+                let needs_probe = self
+                    .host_catalogs
+                    .get(&key)
+                    .is_none_or(|catalog| catalog.checked_at.is_none() && catalog.pending.is_empty());
+                if needs_probe {
+                    self.refresh_host_catalog(key.clone(), None, false);
+                }
+            }
+        } else if self.settings_page == Some(SettingsPage::Providers)
+            && self.provider_detection_checked_at.is_none()
+            && self.provider_detection_remaining == 0
+        {
+            self.refresh_provider_detection(None);
         }
         if self.expanded_provider_settings.is_some() {
             self.reload_provider_path_input_for_current_host(cx);
@@ -1029,7 +1043,9 @@ impl Waku {
         {
             self.select_project(project_id, cx);
         }
-        self.refresh_host_catalog(new_key.clone(), None, true);
+        if !self.is_terminal_first_mode() || self.settings_page == Some(SettingsPage::Providers) {
+            self.refresh_host_catalog(new_key.clone(), None, true);
+        }
         self.start_host_task_state_sync(new_key);
         self.process_pending_open_requests(cx);
     }

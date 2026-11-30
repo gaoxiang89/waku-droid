@@ -318,14 +318,17 @@ async function build(target: BuildTarget): Promise<boolean> {
     );
     return false;
   }
+  const includeComputerUse = process.env.WAKU_BUNDLE_COMPUTER_USE === "1";
   const result = isMacOS
     ? await $`${join(root, "scripts/bundle.sh")} debug`.nothrow()
-    : await $`cargo build --package waku --bin narel --bin narel_js_repl --package waku-computer-use --bin narel_computer_use`.nothrow();
+    : includeComputerUse
+      ? await $`cargo build --package waku --bin narel --bin narel_js_repl --package waku-computer-use --bin narel_computer_use`.nothrow()
+      : await $`cargo build --package waku --bin narel`.nothrow();
   if (result.exitCode !== 0) {
     console.error("[waku-dev] Build failed; keeping the current app open.");
     return false;
   }
-  if (!isMacOS) {
+  if (!isMacOS && includeComputerUse) {
     try {
       await bundleComputerUse(
         join(targetDir, "debug"),

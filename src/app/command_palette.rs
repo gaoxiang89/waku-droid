@@ -168,6 +168,7 @@ enum PaletteAction {
     ToggleRightPanel,
     ToggleBottomPanel,
     ToggleBottomPanelMaximize,
+    ToggleWorkspaceMode,
     ToggleChatSplit,
     FocusOtherChatPane,
     SwapChatPanes,
@@ -899,6 +900,23 @@ impl Waku {
                 Some(crate::platform::primary_shortcut("⇧Esc", "Shift+Esc")),
                 PaletteAction::ToggleBottomPanelMaximize,
                 "maximize minimize restore zoom expand bottom panel terminal shell console 最大化 还原 终端",
+                next(),
+            ),
+            CommandPaletteItem::command(
+                PaletteSection::Commands,
+                tr!(if self.is_terminal_first_mode() {
+                    "settings.switch_to_chat_mode"
+                } else {
+                    "settings.switch_to_terminal_first_mode"
+                }),
+                if self.is_terminal_first_mode() {
+                    "icons/compose.svg"
+                } else {
+                    "icons/terminal-square.svg"
+                },
+                None,
+                PaletteAction::ToggleWorkspaceMode,
+                "workspace mode terminal first chat switch layout 终端 优先 模式 对话 工作区",
                 next(),
             ),
             CommandPaletteItem::command(
@@ -1971,6 +1989,10 @@ impl Waku {
             }
             PaletteAction::ToggleBottomPanelMaximize => {
                 self.toggle_bottom_panel_maximize_action(&ToggleBottomPanelMaximize, window, cx)
+            }
+            PaletteAction::ToggleWorkspaceMode => {
+                self.settings_page = None;
+                self.toggle_workspace_mode(cx);
             }
             PaletteAction::ToggleChatSplit => {
                 self.toggle_chat_split_action(&ToggleChatSplit, window, cx)
