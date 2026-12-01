@@ -1,17 +1,21 @@
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::input::{InputEvent, TextInput};
 use crate::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use crate::ui::text_field::TextField;
+use crate::ui::tooltip::Tooltip;
+use crate::ui::{ActivationExt, icon, icon_button};
+use alacritty_terminal::event::{Event, EventListener, VoidListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, Scroll};
+use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point as TerminalPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
@@ -161,6 +165,15 @@ const TERMINAL_LINK_REGEX: &str = "((ipfs:|ipns:|magnet:|mailto:|gemini://|gophe
                                    ([A-Za-z]:[\\\\/]|/|~/|\\./|\\.\\./|\\.\\\\|\\.\\.\\\\|[A-Za-z0-9._@%+~-]+[/\\\\])\
                                    [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`]+)";
 const MAX_TERMINAL_LINK_SEARCH_LINES: i32 = 100;
+/// A command that ran at least this long notifies when it finishes while the
+/// terminal is not focused; shorter ones finished while the user watched.
+const LONG_COMMAND_ATTENTION: Duration = Duration::from_secs(10);
+/// Visible find highlights per frame; a screen of one-letter matches is
+/// already unreadable past this.
+const MAX_VISIBLE_SEARCH_MATCHES: usize = 2_000;
+/// Give the renderer and PTY a chance to acquire the grid between search batches.
+const TERMINAL_SEARCH_BATCH_CELLS: usize = 4_096;
+const TERMINAL_SEARCH_RETRY_DELAY: Duration = Duration::from_millis(120);
 
 /// Icon glyphs (nerd-font private-use codepoints) resolve through CoreText's
 /// cascade rather than run splitting: JetBrains Mono itself keeps the
@@ -209,6 +222,10 @@ enum TerminalUiEvent {
     ClipboardStore(String),
     /// BEL, or an OSC 9 / OSC 777 desktop notification (`None` for BEL).
     Alert(Option<TerminalAlert>),
+    /// An OSC 133 (or VS Code OSC 633) shell-integration mark.
+    ShellMark(ShellMark),
+    /// ConPTY asked for (`CSI ? 9001 h`) or released win32-input-mode.
+    Win32InputMode(bool),
     Exited,
     Failed(String),
 }
@@ -221,12 +238,33 @@ struct TerminalAlert {
     body: String,
 }
 
-/// Finds OSC 9 (iTerm2) and OSC 777 (rxvt `notify`) notifications in PTY
-/// output. Alacritty's parser drops both, so the bytes are scanned before
-/// they reach it; state carries across reads so a split sequence still
-/// matches.
+/// FinalTerm shell-integration marks (OSC 133, mirrored by VS Code's OSC
+/// 633) that delimit a prompt, the typed command, and its output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellMark {
+    PromptStart,
+    CommandStart,
+    CommandExecuted,
+    /// The exit status, when the shell reported one.
+    CommandFinished(Option<i32>),
+}
+
+/// What [`PtyOutputScanner`] found in a chunk of PTY output.
+#[derive(Debug, PartialEq, Eq)]
+enum PtyScanEvent {
+    Alert(TerminalAlert),
+    WorkingDirectory(PathBuf),
+    ShellMark(ShellMark),
+    Win32InputMode(bool),
+}
+
+/// Finds what Alacritty's parser drops or keeps private in PTY output: OSC 9
+/// (iTerm2) and OSC 777 (rxvt `notify`) notifications, OSC 7 / OSC 9;9
+/// working directories, OSC 133 / 633 shell-integration marks, and ConPTY's
+/// win32-input-mode request. The bytes are scanned before they reach the
+/// parser; state carries across reads so a split sequence still matches.
 #[derive(Default)]
-struct OscAlertScanner {
+struct PtyOutputScanner {
     state: OscScanState,
     payload: Vec<u8>,
 }
@@ -240,17 +278,15 @@ enum OscScanState {
     OscEscape,
     /// An OSC longer than any notification; skip to its terminator.
     Overflow,
+    /// Inside a CSI; only short private-mode sequences are kept.
+    Csi,
 }
 
-impl OscAlertScanner {
+impl PtyOutputScanner {
     const MAX_PAYLOAD: usize = 4096;
+    const MAX_CSI: usize = 32;
 
-    fn feed(
-        &mut self,
-        bytes: &[u8],
-        mut alert: impl FnMut(TerminalAlert),
-        mut cwd: impl FnMut(PathBuf),
-    ) {
+    fn feed(&mut self, bytes: &[u8], mut found: impl FnMut(PtyScanEvent)) {
         for &byte in bytes {
             self.state = match (self.state, byte) {
                 (OscScanState::Ground, 0x1b) => OscScanState::Escape,
@@ -259,14 +295,35 @@ impl OscAlertScanner {
                     self.payload.clear();
                     OscScanState::Osc
                 }
+                (OscScanState::Escape, b'[') => {
+                    self.payload.clear();
+                    OscScanState::Csi
+                }
                 (OscScanState::Escape, 0x1b) => OscScanState::Escape,
                 (OscScanState::Escape, _) => OscScanState::Ground,
+                (OscScanState::Csi, 0x30..=0x3f | 0x20..=0x2f) => {
+                    if self.payload.len() < Self::MAX_CSI {
+                        self.payload.push(byte);
+                    }
+                    OscScanState::Csi
+                }
+                (OscScanState::Csi, b'h' | b'l') => {
+                    if win32_input_mode_params(&self.payload) {
+                        found(PtyScanEvent::Win32InputMode(byte == b'h'));
+                    }
+                    OscScanState::Ground
+                }
+                (OscScanState::Csi, 0x1b) => OscScanState::Escape,
+                // Any other final byte, or a control byte that aborts the CSI.
+                (OscScanState::Csi, _) => OscScanState::Ground,
                 (OscScanState::Osc | OscScanState::OscEscape, 0x07)
                 | (OscScanState::OscEscape, b'\\') => {
-                    if let Some(found) = osc_alert(&self.payload) {
-                        alert(found);
+                    if let Some(alert) = osc_alert(&self.payload) {
+                        found(PtyScanEvent::Alert(alert));
+                    } else if let Some(mark) = osc_shell_mark(&self.payload) {
+                        found(PtyScanEvent::ShellMark(mark));
                     } else if let Some(path) = osc_working_directory(&self.payload) {
-                        cwd(path);
+                        found(PtyScanEvent::WorkingDirectory(path));
                     }
                     OscScanState::Ground
                 }
@@ -290,6 +347,36 @@ impl OscAlertScanner {
             };
         }
     }
+}
+
+/// Whether CSI parameters set or reset DEC private mode 9001, which ConPTY
+/// uses to ask the terminal for win32-input-mode key sequences.
+fn win32_input_mode_params(params: &[u8]) -> bool {
+    params.strip_prefix(b"?").is_some_and(|modes| {
+        modes
+            .split(|&byte| byte == b';')
+            .any(|mode| mode == b"9001")
+    })
+}
+
+fn osc_shell_mark(payload: &[u8]) -> Option<ShellMark> {
+    let rest = payload
+        .strip_prefix(b"133;")
+        .or_else(|| payload.strip_prefix(b"633;"))?;
+    let mut fields = rest.split(|&byte| byte == b';');
+    let mark = match fields.next()? {
+        b"A" => ShellMark::PromptStart,
+        b"B" => ShellMark::CommandStart,
+        b"C" => ShellMark::CommandExecuted,
+        b"D" => ShellMark::CommandFinished(
+            fields
+                .next()
+                .and_then(|code| std::str::from_utf8(code).ok())
+                .and_then(|code| code.trim().parse().ok()),
+        ),
+        _ => return None,
+    };
+    Some(mark)
 }
 
 fn osc_alert(payload: &[u8]) -> Option<TerminalAlert> {
@@ -375,11 +462,11 @@ fn decode_percent_path(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The local PTY with its output passed through an [`OscAlertScanner`] on the
+/// The local PTY with its output passed through a [`PtyOutputScanner`] on the
 /// way to Alacritty's event loop.
 struct AlertScanningPty {
     pty: tty::Pty,
-    scanner: OscAlertScanner,
+    scanner: PtyOutputScanner,
     ui_events: Sender<TerminalUiEvent>,
     wake: smol::channel::Sender<()>,
 }
@@ -390,18 +477,22 @@ impl std::io::Read for AlertScanningPty {
         let read = self.pty.reader().read(buf)?;
         let ui_events = &self.ui_events;
         let wake = &self.wake;
-        self.scanner.feed(
-            &buf[..read],
-            |alert| {
-                let _ = ui_events.send(TerminalUiEvent::Alert(Some(alert)));
-                let _ = wake.try_send(());
-            },
-            |cwd| {
-                let _ = ui_events.send(TerminalUiEvent::WorkingDirectory(cwd));
-                let _ = wake.try_send(());
-            },
-        );
+        self.scanner.feed(&buf[..read], |found| {
+            let _ = ui_events.send(found.into());
+            let _ = wake.try_send(());
+        });
         Ok(read)
+    }
+}
+
+impl From<PtyScanEvent> for TerminalUiEvent {
+    fn from(found: PtyScanEvent) -> Self {
+        match found {
+            PtyScanEvent::Alert(alert) => Self::Alert(Some(alert)),
+            PtyScanEvent::WorkingDirectory(cwd) => Self::WorkingDirectory(cwd),
+            PtyScanEvent::ShellMark(mark) => Self::ShellMark(mark),
+            PtyScanEvent::Win32InputMode(enabled) => Self::Win32InputMode(enabled),
+        }
     }
 }
 
@@ -635,7 +726,7 @@ impl RemoteTerminal {
         fallback_cwd: Option<PathBuf>,
         size: WindowSize,
         term: Arc<FairMutex<Term<TerminalEventProxy>>>,
-        dirty: Arc<AtomicBool>,
+        dirty: Arc<TerminalDamage>,
         ui_events: Sender<TerminalUiEvent>,
         wake: smol::channel::Sender<()>,
         sender_slot: Arc<OnceLock<PtyInput>>,
@@ -702,7 +793,7 @@ impl RemoteTerminal {
         mut client: waku_client::DaemonClient,
         mut events: Receiver<waku_client::SequencedEvent>,
         term: Arc<FairMutex<Term<TerminalEventProxy>>>,
-        dirty: Arc<AtomicBool>,
+        dirty: Arc<TerminalDamage>,
         ui_events: Sender<TerminalUiEvent>,
         wake: smol::channel::Sender<()>,
         replaying: Arc<AtomicBool>,
@@ -711,7 +802,7 @@ impl RemoteTerminal {
         use base64::Engine as _;
         let mut parser: alacritty_terminal::vte::ansi::Processor =
             alacritty_terminal::vte::ansi::Processor::new();
-        let mut alerts = OscAlertScanner::default();
+        let mut alerts = PtyOutputScanner::default();
         let mut offset = 0;
         let mut needs_snapshot = !create;
         // A restored or reconnected pane restarts a dead/vanished shell at
@@ -721,12 +812,12 @@ impl RemoteTerminal {
         let mut reconnected = false;
         let exited = |ui_events: &Sender<TerminalUiEvent>| {
             let _ = ui_events.send(TerminalUiEvent::Exited);
-            dirty.store(true, Ordering::Release);
+            dirty.mark_redraw();
             let _ = wake.try_send(());
         };
         let failed = |ui_events: &Sender<TerminalUiEvent>, message: String| {
             let _ = ui_events.send(TerminalUiEvent::Failed(message));
-            dirty.store(true, Ordering::Release);
+            dirty.mark_redraw();
             let _ = wake.try_send(());
         };
         loop {
@@ -753,15 +844,22 @@ impl RemoteTerminal {
                                 columns: snapshot.cols as usize,
                                 rows: snapshot.rows as usize,
                             });
+                            // A reconstructed screen re-sends ConPTY's
+                            // win32-input-mode request when it still holds.
+                            let _ = ui_events.send(TerminalUiEvent::Win32InputMode(false));
                         }
-                        alerts.feed(
-                            &snapshot.data,
-                            |_| {},
-                            |cwd| {
+                        // Replayed bytes restore modes and the cwd, but alerts
+                        // and shell marks already happened.
+                        alerts.feed(&snapshot.data, |found| match found {
+                            PtyScanEvent::WorkingDirectory(cwd) => {
                                 *self.current_cwd.lock() = cwd.clone();
                                 let _ = ui_events.send(TerminalUiEvent::WorkingDirectory(cwd));
-                            },
-                        );
+                            }
+                            PtyScanEvent::Win32InputMode(enabled) => {
+                                let _ = ui_events.send(TerminalUiEvent::Win32InputMode(enabled));
+                            }
+                            PtyScanEvent::Alert(_) | PtyScanEvent::ShellMark(_) => {}
+                        });
                         parser.advance(&mut *grid, &snapshot.data);
                         replaying.store(false, Ordering::Release);
                         let size_changed = snapshot.cols as usize != desired.0
@@ -772,6 +870,7 @@ impl RemoteTerminal {
                                 rows: desired.1,
                             });
                         }
+                        dirty.mark_grid_changed();
                         drop(grid);
                         if (snapshot.reset && size_changed) || reconnected {
                             self.resize(desired.0 as u16, desired.1 as u16);
@@ -779,7 +878,6 @@ impl RemoteTerminal {
                         offset = snapshot.offset;
                         needs_snapshot = false;
                         reconnected = false;
-                        dirty.store(true, Ordering::Release);
                         let _ = wake.try_send(());
                         if snapshot.exited {
                             if initial_attach && !respawned {
@@ -807,7 +905,9 @@ impl RemoteTerminal {
                                         if !self.closed.load(Ordering::Acquire) {
                                             failed(
                                                 &ui_events,
-                                                format!("could not restart remote terminal: {error:#}"),
+                                                format!(
+                                                    "could not restart remote terminal: {error:#}"
+                                                ),
                                             );
                                         }
                                         return;
@@ -843,13 +943,8 @@ impl RemoteTerminal {
                             (term.columns() as u16, term.screen_lines() as u16)
                         };
                         respawned = true;
-                        match self.open_on_daemon(
-                            &mut client,
-                            &mut events,
-                            cols,
-                            rows,
-                            &ui_events,
-                        ) {
+                        match self.open_on_daemon(&mut client, &mut events, cols, rows, &ui_events)
+                        {
                             Ok(()) => {
                                 // Same as above: the record vanished, so any
                                 // queued events belonged to the old terminal.
@@ -916,18 +1011,16 @@ impl RemoteTerminal {
                         }
                         let bytes = &bytes[(offset - start) as usize..];
                         offset = end;
-                        alerts.feed(
-                            bytes,
-                            |alert| {
-                                let _ = ui_events.send(TerminalUiEvent::Alert(Some(alert)));
-                            },
-                            |cwd| {
+                        alerts.feed(bytes, |found| {
+                            if let PtyScanEvent::WorkingDirectory(cwd) = &found {
                                 *self.current_cwd.lock() = cwd.clone();
-                                let _ = ui_events.send(TerminalUiEvent::WorkingDirectory(cwd));
-                            },
-                        );
-                        parser.advance(&mut *term.lock(), bytes);
-                        dirty.store(true, Ordering::Release);
+                            }
+                            let _ = ui_events.send(found.into());
+                        });
+                        let mut grid = term.lock();
+                        parser.advance(&mut *grid, bytes);
+                        dirty.mark_grid_changed();
+                        drop(grid);
                         let _ = wake.try_send(());
                     }
                     "terminalExited" => {
@@ -995,7 +1088,7 @@ impl RemoteTerminal {
 #[derive(Clone)]
 struct TerminalEventProxy {
     replaying: Arc<AtomicBool>,
-    dirty: Arc<AtomicBool>,
+    dirty: Arc<TerminalDamage>,
     sender: Arc<OnceLock<PtyInput>>,
     ui_events: Sender<TerminalUiEvent>,
     wake: Option<smol::channel::Sender<()>>,
@@ -1003,6 +1096,41 @@ struct TerminalEventProxy {
     /// Palette OSC replies run on the PTY thread; `snapshot` refreshes them
     /// so they track the active theme.
     reply_colors: TerminalReplyColors,
+}
+
+struct TerminalDamage {
+    redraw: AtomicBool,
+    revision: AtomicU64,
+}
+
+impl TerminalDamage {
+    fn new(redraw: bool) -> Self {
+        Self {
+            redraw: AtomicBool::new(redraw),
+            revision: AtomicU64::new(0),
+        }
+    }
+
+    fn needs_redraw(&self) -> bool {
+        self.redraw.load(Ordering::Acquire)
+    }
+
+    fn take_redraw(&self) -> bool {
+        self.redraw.swap(false, Ordering::AcqRel)
+    }
+
+    fn mark_redraw(&self) {
+        self.redraw.store(true, Ordering::Release);
+    }
+
+    fn mark_grid_changed(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+        self.mark_redraw();
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
 }
 
 /// The dynamic colors a program can query with OSC 10/11/12. Some TUIs pick
@@ -1092,7 +1220,11 @@ impl EventListener for TerminalEventProxy {
         }
         match event {
             Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
-                self.dirty.store(true, Ordering::Release);
+                if matches!(event, Event::Wakeup) {
+                    self.dirty.mark_grid_changed();
+                } else {
+                    self.dirty.mark_redraw();
+                }
                 if let Some(wake) = &self.wake {
                     let _ = wake.try_send(());
                 }
@@ -1135,7 +1267,7 @@ impl EventListener for TerminalEventProxy {
             }
             Event::Exit | Event::ChildExit(_) => {
                 let _ = self.ui_events.send(TerminalUiEvent::Exited);
-                self.dirty.store(true, Ordering::Release);
+                self.dirty.mark_redraw();
                 if let Some(wake) = &self.wake {
                     let _ = wake.try_send(());
                 }
@@ -1166,7 +1298,7 @@ impl Dimensions for TerminalDimensions {
 struct TerminalSession {
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
     sender: PtyInput,
-    dirty: Arc<AtomicBool>,
+    dirty: Arc<TerminalDamage>,
     /// Latched by [`Self::take_dirty`] so the next [`Self::snapshot`] rebuilds
     /// even after [`TerminalView::poll`] has cleared `dirty`.
     snapshot_dirty: AtomicBool,
@@ -1200,7 +1332,7 @@ impl TerminalSession {
             cell_height: TERMINAL_CELL_HEIGHT.round() as u16,
         };
         let shared_window_size = Arc::new(Mutex::new(window_size));
-        let dirty = Arc::new(AtomicBool::new(true));
+        let dirty = Arc::new(TerminalDamage::new(true));
         let sender_slot = Arc::new(OnceLock::new());
         let (ui_event_tx, ui_events) = unbounded();
         let url_regex = RegexSearch::new(TERMINAL_LINK_REGEX)
@@ -1284,7 +1416,7 @@ impl TerminalSession {
         let pty = AlertScanningPty {
             pty: tty::new(&options, window_size, 0)
                 .with_context(|| format!("spawn terminal in {}", working_directory.display()))?,
-            scanner: OscAlertScanner::default(),
+            scanner: PtyOutputScanner::default(),
             ui_events: ui_event_tx,
             wake,
         };
@@ -1326,7 +1458,11 @@ impl TerminalSession {
 
         self.grid_size = (columns, rows);
         let dimensions = TerminalDimensions { columns, rows };
-        self.term.lock_unfair().resize(dimensions);
+        {
+            let mut term = self.term.lock_unfair();
+            term.resize(dimensions);
+            self.dirty.mark_grid_changed();
+        }
         let size = WindowSize {
             num_lines: rows.min(u16::MAX as usize) as u16,
             num_cols: columns.min(u16::MAX as usize) as u16,
@@ -1335,7 +1471,6 @@ impl TerminalSession {
         };
         *self.window_size.lock() = size;
         self.sender.resize(size);
-        self.dirty.store(true, Ordering::Release);
     }
 
     fn mode(&self) -> TermMode {
@@ -1347,12 +1482,12 @@ impl TerminalSession {
             return;
         }
         self.term.lock_unfair().scroll_display(Scroll::Delta(lines));
-        self.dirty.store(true, Ordering::Release);
+        self.dirty.mark_redraw();
     }
 
     fn scroll_display(&self, scroll: Scroll) {
         self.term.lock_unfair().scroll_display(scroll);
-        self.dirty.store(true, Ordering::Release);
+        self.dirty.mark_redraw();
     }
 
     fn prepare_for_user_input(&self) {
@@ -1363,12 +1498,12 @@ impl TerminalSession {
             changed = true;
         }
         if changed {
-            self.dirty.store(true, Ordering::Release);
+            self.dirty.mark_redraw();
         }
     }
 
     fn take_dirty(&self) -> bool {
-        let dirty = self.dirty.swap(false, Ordering::AcqRel);
+        let dirty = self.dirty.take_redraw();
         if dirty {
             self.snapshot_dirty.store(true, Ordering::Release);
         }
@@ -1391,10 +1526,12 @@ impl TerminalSession {
         selection_color: Hsla,
         cursor_style: TerminalCursorStyle,
         hovered_link: Option<&Match>,
+        search: Option<&mut TerminalSearch>,
     ) -> Arc<TerminalSnapshot> {
         self.reply_colors.store(&theme);
         let columns = self.grid_size.0;
         let rows = self.grid_size.1;
+        let search_generation = search.as_ref().map(|search| search.generation);
         let key = TerminalSnapshotKey {
             columns,
             rows,
@@ -1404,9 +1541,9 @@ impl TerminalSession {
             selection_color: pack_hsla(selection_color),
             cursor_style,
             hovered_link: hovered_link.cloned(),
+            search_generation,
         };
-        let dirty =
-            self.dirty.load(Ordering::Acquire) || self.snapshot_dirty.swap(false, Ordering::AcqRel);
+        let dirty = self.dirty.needs_redraw() || self.snapshot_dirty.swap(false, Ordering::AcqRel);
         if !dirty
             && let Some((cached_key, cached_snapshot)) = self.cached_snapshot.lock().as_ref()
             && *cached_key == key
@@ -1415,6 +1552,42 @@ impl TerminalSession {
         }
 
         let term = self.term.lock_unfair();
+        // Matches on screen, in grid order, so the cell walk below can advance
+        // through them with one cursor instead of testing every match.
+        let mut search_matches: Vec<Match> = Vec::new();
+        let mut current_match: Option<Match> = None;
+        if let Some(search) = search {
+            if search.revision == Some(self.dirty.revision()) {
+                current_match = search.current.clone();
+            }
+            if search.match_cells <= TERMINAL_SEARCH_BATCH_CELLS
+                && let Some(regex) = search.regex.as_mut()
+            {
+                let offset = term.grid().display_offset() as i32;
+                let top = TerminalPoint::new(Line(-offset), Column(0));
+                let bottom = TerminalPoint::new(
+                    Line(term.screen_lines() as i32 - 1 - offset),
+                    term.last_column(),
+                );
+                // A literal only needs its own span beyond either end of the
+                // viewport, even when one wrapped line fills the scrollback.
+                let start = top.sub(&*term, Boundary::Grid, search.match_cells);
+                let end = term
+                    .expand_wide(
+                        bottom.add(&*term, Boundary::Grid, search.match_cells),
+                        Direction::Right,
+                    )
+                    .grid_clamp(&*term, Boundary::Grid);
+                search_matches = RegexIter::new(start, end, Direction::Right, &term, regex)
+                    .take_while(|found| *found.start() <= bottom)
+                    .filter(|found| *found.end() >= top)
+                    .take(MAX_VISIBLE_SEARCH_MATCHES)
+                    .collect();
+            }
+        }
+        let mut next_search_match = 0;
+        let match_color = theme.warning.opacity(0.32);
+        let current_match_color = theme.accent.opacity(0.55);
         let content = term.renderable_content();
         let selection = content.selection;
         let cursor_row = content.cursor.point.line.0 + content.display_offset as i32;
@@ -1480,6 +1653,26 @@ impl TerminalSession {
             if selection.is_some_and(|selection| selection.contains(indexed.point)) {
                 background = selection_color;
                 foreground = theme.text;
+            } else if current_match
+                .as_ref()
+                .is_some_and(|found| found.contains(&indexed.point))
+            {
+                background = current_match_color;
+                foreground = theme.text;
+            } else if !search_matches.is_empty() {
+                while search_matches
+                    .get(next_search_match)
+                    .is_some_and(|found| *found.end() < indexed.point)
+                {
+                    next_search_match += 1;
+                }
+                if search_matches
+                    .get(next_search_match)
+                    .is_some_and(|found| found.contains(&indexed.point))
+                {
+                    background = match_color;
+                    foreground = theme.text;
+                }
             }
             let under_solid_block_cursor = cursor_style == TerminalCursorStyle::Solid
                 && matches!(
@@ -1667,7 +1860,7 @@ impl Drop for TerminalSession {
 #[derive(Clone)]
 struct TerminalScrollbarTarget {
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
-    dirty: Arc<AtomicBool>,
+    dirty: Arc<TerminalDamage>,
     viewport_rows: usize,
 }
 
@@ -1696,7 +1889,7 @@ impl scrollbar::Scrollable for TerminalScrollbarTarget {
         let delta = target_offset as i32 - term.grid().display_offset() as i32;
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));
-            self.dirty.store(true, Ordering::Release);
+            self.dirty.mark_redraw();
         }
     }
 }
@@ -1779,6 +1972,9 @@ struct TerminalSnapshotKey {
     selection_color: u32,
     cursor_style: TerminalCursorStyle,
     hovered_link: Option<Match>,
+    /// The find bar's generation while it is open; it changes with the query
+    /// and the current match.
+    search_generation: Option<u64>,
 }
 
 struct TerminalComposition {
@@ -2134,6 +2330,9 @@ pub struct TerminalAttention {
     pub body: String,
 }
 
+pub(crate) struct TerminalCommandStatusChanged;
+impl EventEmitter<TerminalCommandStatusChanged> for TerminalView {}
+
 impl EventEmitter<TerminalAttention> for TerminalView {}
 
 /// A file path link clicked in the terminal; the app opens workspace files
@@ -2218,7 +2417,213 @@ pub struct TerminalView {
     /// the shell.
     bottom_panel_tabs: bool,
     can_split: bool,
+    /// ConPTY asked for win32-input-mode (`CSI ? 9001 h`), so keys it would
+    /// otherwise lose (Shift+Enter, Ctrl+Enter) go as full console key events.
+    win32_input: bool,
+    win32_pressed_keys: HashMap<String, Keystroke>,
+    /// When the shell reported (OSC 133 C) that the running command started.
+    command_started: Option<Instant>,
+    /// The last command's non-zero exit status, until the next one runs.
+    failed_exit_code: Option<i32>,
+    /// The open find bar; `None` while closed.
+    search: Option<TerminalSearch>,
+    /// The last query, restored when the find bar reopens.
+    last_search_query: String,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Find-in-terminal over the screen and scrollback.
+///
+/// A worker finds the current match in scrollback. Rendering highlights a
+/// bounded viewport range using the compiled query returned by that worker.
+struct TerminalSearch {
+    query: gpui::Entity<TextInput>,
+    text: String,
+    regex: Option<RegexSearch>,
+    match_cells: usize,
+    current: Option<Match>,
+    revision: Option<u64>,
+    pending: Option<Task<()>>,
+    generation: u64,
+    previous_focus: FocusHandle,
+    next_focus: FocusHandle,
+    close_focus: FocusHandle,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalSearchAction {
+    Query,
+    Next,
+    Previous,
+    Refresh,
+}
+
+struct TerminalSearchResult {
+    revision: u64,
+    regex: Option<RegexSearch>,
+    match_cells: usize,
+    current: Option<Match>,
+}
+
+async fn search_terminal_grid(
+    term: Arc<FairMutex<Term<TerminalEventProxy>>>,
+    dirty: Arc<TerminalDamage>,
+    text: String,
+    current: Option<Match>,
+    searched_revision: Option<u64>,
+    action: TerminalSearchAction,
+) -> Option<TerminalSearchResult> {
+    // Match the terminal emulator's smart-case and wide-cell behavior. The
+    // query is literal, so only its own cell span can straddle a batch edge.
+    let mut result = TerminalSearchResult {
+        revision: dirty.revision(),
+        regex: RegexSearch::new(&regex::escape(&text)).ok(),
+        match_cells: text.len().saturating_mul(3),
+        current: None,
+    };
+    let Some(regex) = result.regex.as_mut() else {
+        return Some(result);
+    };
+    let overlap = result.match_cells;
+    let (top, columns, cells, viewport_end, current) = {
+        let grid = term.lock();
+        result.revision = dirty.revision();
+        let top = grid.topmost_line();
+        let columns = grid.columns();
+        let cells = grid.total_lines() * columns;
+        let viewport_end = cells - grid.grid().display_offset() * columns - 1;
+        let current = current.filter(|found| {
+            let valid_point = |point: &TerminalPoint| {
+                (top..=grid.bottommost_line()).contains(&point.line) && point.column.0 < columns
+            };
+            valid_point(found.start())
+                && valid_point(found.end())
+                && (searched_revision == Some(result.revision)
+                    || (overlap <= TERMINAL_SEARCH_BATCH_CELLS
+                        && grid
+                            .regex_search_right(regex, *found.start(), *found.end())
+                            .as_ref()
+                            == Some(found)))
+        });
+        (top, columns, cells, viewport_end, current)
+    };
+    if action == TerminalSearchAction::Refresh && current.is_some() {
+        result.current = current;
+        return Some(result);
+    }
+    let index = |point: TerminalPoint| (point.line.0 - top.0) as usize * columns + point.column.0;
+    let (direction, ranges) = match (action, current) {
+        (TerminalSearchAction::Next, Some(found)) => {
+            let origin = (index(*found.end()) + 1) % cells;
+            (Direction::Right, [origin..cells, 0..origin])
+        }
+        (TerminalSearchAction::Previous, Some(found)) => {
+            let end = (index(*found.start()) + cells - 1) % cells + 1;
+            (Direction::Left, [0..end, end..cells])
+        }
+        _ => (
+            Direction::Left,
+            [0..viewport_end + 1, viewport_end + 1..cells],
+        ),
+    };
+    // Unusually long literals can span more than a batch. Copy the grid in
+    // short reads so matching such a literal still leaves the live grid free.
+    let copied = if overlap > TERMINAL_SEARCH_BATCH_CELLS {
+        let rows = cells / columns;
+        let mut copy = Term::new(
+            Config::default(),
+            &TerminalDimensions { columns, rows: 2 },
+            VoidListener,
+        );
+        *copy.grid_mut() = Grid::new(rows, columns, 0);
+        let batch_rows = (TERMINAL_SEARCH_BATCH_CELLS / columns).max(1);
+        for first in (0..rows).step_by(batch_rows) {
+            {
+                let grid = term.lock();
+                if dirty.revision() != result.revision {
+                    return None;
+                }
+                for row in first..(first + batch_rows).min(rows) {
+                    copy.grid_mut()[Line(row as i32)].clone_from(&grid.grid()[top + row]);
+                }
+            }
+            smol::future::yield_now().await;
+        }
+        Some(copy)
+    } else {
+        None
+    };
+    for mut range in ranges {
+        while !range.is_empty() {
+            let (first, last) = match direction {
+                Direction::Right => {
+                    let start = range.start;
+                    range.start = (start + TERMINAL_SEARCH_BATCH_CELLS).min(range.end);
+                    (start, range.start - 1)
+                }
+                Direction::Left => {
+                    let end = range.end;
+                    range.end = end
+                        .saturating_sub(TERMINAL_SEARCH_BATCH_CELLS)
+                        .max(range.start);
+                    (range.end, end - 1)
+                }
+            };
+            let found = if let Some(copy) = &copied {
+                terminal_search_batch(copy, regex, direction, first..=last, overlap).map(|found| {
+                    let translate = |point: &TerminalPoint| {
+                        TerminalPoint::new(point.line + top.0, point.column)
+                    };
+                    translate(found.start())..=translate(found.end())
+                })
+            } else {
+                let grid = term.lock();
+                if dirty.revision() != result.revision {
+                    return None;
+                }
+                terminal_search_batch(&grid, regex, direction, first..=last, overlap)
+            };
+            if found.is_some() {
+                result.current = found;
+                return Some(result);
+            }
+            smol::future::yield_now().await;
+        }
+    }
+    Some(result)
+}
+
+fn terminal_search_batch<T>(
+    grid: &Term<T>,
+    regex: &mut RegexSearch,
+    direction: Direction,
+    range: std::ops::RangeInclusive<usize>,
+    overlap: usize,
+) -> Option<Match> {
+    let columns = grid.columns();
+    let top = grid.topmost_line();
+    let cells = grid.total_lines() * columns;
+    let point = |index: usize| TerminalPoint::new(top + index / columns, Column(index % columns));
+    // The matcher jumps over wide-cell spacers. Put the end beyond the
+    // whole glyph so the scan can stop at the batch boundary.
+    let endpoint = |index| {
+        grid.expand_wide(point(index), direction)
+            .grid_clamp(grid, Boundary::Grid)
+    };
+    let (first, last) = range.into_inner();
+    match direction {
+        Direction::Right => grid
+            .regex_search_right(
+                regex,
+                point(first),
+                endpoint(last.saturating_add(overlap).min(cells - 1)),
+            )
+            .filter(|found| *found.start() <= point(last)),
+        Direction::Left => grid
+            .regex_search_left(regex, point(last), endpoint(first.saturating_sub(overlap)))
+            .filter(|found| *found.end() >= point(first)),
+    }
 }
 
 impl Drop for TerminalView {
@@ -2289,6 +2694,15 @@ impl TerminalView {
         self.exited = false;
         self.reconnecting = false;
         self.needs_attention = false;
+        self.win32_input = false;
+        self.win32_pressed_keys.clear();
+        self.command_started = None;
+        self.set_failed_exit_code(None, cx);
+        if let Some(search) = self.search.as_mut() {
+            search.pending = None;
+            search.current = None;
+            search.revision = None;
+        }
         self.spawn_session(true, cx);
         cx.notify();
     }
@@ -2449,6 +2863,12 @@ impl TerminalView {
             context_menu,
             bottom_panel_tabs: false,
             can_split: false,
+            win32_input: false,
+            win32_pressed_keys: HashMap::new(),
+            command_started: None,
+            failed_exit_code: None,
+            search: None,
+            last_search_query: String::new(),
             _subscriptions: subscriptions,
         };
         view.spawn_session(create, cx);
@@ -2459,7 +2879,12 @@ impl TerminalView {
     /// this module that need terminals without a live PTY.
     #[cfg(test)]
     pub(crate) fn inert_test_view_entity(cx: &mut App) -> gpui::Entity<Self> {
-        cx.new(|cx| Self {
+        cx.new(Self::inert_test_view_entity_state)
+    }
+
+    #[cfg(test)]
+    fn inert_test_view_entity_state(cx: &mut Context<Self>) -> Self {
+        Self {
             session: None,
             launcher: TerminalLauncher::Local,
             remote_closed: Arc::new(AtomicBool::new(false)),
@@ -2492,8 +2917,14 @@ impl TerminalView {
             context_menu: ContextMenuHandle::new(cx),
             bottom_panel_tabs: true,
             can_split: true,
+            win32_input: false,
+            win32_pressed_keys: HashMap::new(),
+            command_started: None,
+            failed_exit_code: None,
+            search: None,
+            last_search_query: String::new(),
             _subscriptions: Vec::new(),
-        })
+        }
     }
 
     /// Enable splitting actions and chords for this terminal.
@@ -2537,6 +2968,29 @@ impl TerminalView {
         self.panel_height = Some(height);
     }
 
+    pub(crate) fn failed_exit_code(&self) -> Option<i32> {
+        self.failed_exit_code.filter(|_| !self.exited)
+    }
+
+    fn set_failed_exit_code(&mut self, code: Option<i32>, cx: &mut Context<Self>) {
+        if self.failed_exit_code != code {
+            self.failed_exit_code = code;
+            cx.emit(TerminalCommandStatusChanged);
+        }
+    }
+
+    fn release_win32_keys(&mut self) {
+        if let Some(session) = &self.session {
+            for (_, pressed) in self.win32_pressed_keys.drain() {
+                if let Some(bytes) = win32_input_key_bytes(&pressed, Some(Modifiers::default())) {
+                    session.write(bytes);
+                }
+            }
+        } else {
+            self.win32_pressed_keys.clear();
+        }
+    }
+
     pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
         if !self.custom_title {
             self.title = tr!("right_panel.terminal");
@@ -2552,7 +3006,11 @@ impl TerminalView {
             matches!(&self.launcher, TerminalLauncher::Daemon(daemon) if daemon.is_disconnected());
         let mut changed = session.take_dirty() || reconnecting != self.reconnecting;
         self.reconnecting = reconnecting;
-        while let Ok(event) = session.ui_events.try_recv() {
+        while let Some(event) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.ui_events.try_recv().ok())
+        {
             changed = true;
             match event {
                 TerminalUiEvent::Title(title) => {
@@ -2583,17 +3041,58 @@ impl TerminalView {
                         body: alert.body,
                     });
                 }
-                TerminalUiEvent::Exited => self.exited = true,
+                TerminalUiEvent::Win32InputMode(enabled) => {
+                    if !enabled {
+                        self.release_win32_keys();
+                    }
+                    self.win32_input = enabled;
+                }
+                TerminalUiEvent::ShellMark(mark) => match mark {
+                    ShellMark::CommandExecuted => {
+                        self.command_started = Some(Instant::now());
+                        self.set_failed_exit_code(None, cx);
+                    }
+                    ShellMark::CommandFinished(exit_code) => {
+                        // A finish without a start is a prompt redraw.
+                        let Some(started) = self.command_started.take() else {
+                            continue;
+                        };
+                        self.set_failed_exit_code(exit_code.filter(|code| *code != 0), cx);
+                        if self.focused || started.elapsed() < LONG_COMMAND_ATTENTION {
+                            continue;
+                        }
+                        self.needs_attention = true;
+                        cx.emit(TerminalAttention {
+                            title: self.title.clone(),
+                            body: match self.failed_exit_code {
+                                Some(code) => tr!("terminal.command_failed", code = code),
+                                None => tr!("terminal.command_finished"),
+                            },
+                        });
+                    }
+                    ShellMark::PromptStart | ShellMark::CommandStart => {}
+                },
+                TerminalUiEvent::Exited => {
+                    self.set_failed_exit_code(None, cx);
+                    self.exited = true;
+                }
                 TerminalUiEvent::Failed(message) => {
+                    self.set_failed_exit_code(None, cx);
                     self.error = Some(message);
                     self.exited = true;
                 }
             }
         }
+        self.refresh_search_for_grid(cx);
         changed
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed into the find bar bubble through this element too; only
+        // the grid itself owns the shell's input.
+        if self.search_has_focus(window, cx) {
+            return;
+        }
         self.pause_cursor_blink(cx);
         let keystroke = &event.keystroke;
 
@@ -2610,10 +3109,10 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        let all_keys_as_escapes = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.mode().contains(TermMode::REPORT_ALL_KEYS_AS_ESC));
+        let conpty = self.is_windows_target();
+        let all_keys_as_escapes = self.session.as_ref().is_some_and(|session| {
+            key_encoding_mode(session.mode(), conpty).contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+        });
         if terminal_uses_text_input(event) && !all_keys_as_escapes {
             return;
         }
@@ -2672,7 +3171,7 @@ impl TerminalView {
             {
                 if let Some(session) = &self.session {
                     session.term.lock_unfair().selection = None;
-                    session.dirty.store(true, Ordering::Release);
+                    session.dirty.mark_redraw();
                     cx.notify();
                 }
             }
@@ -2729,7 +3228,21 @@ impl TerminalView {
                 return;
             }
         }
-        if let Some(bytes) = kitty_key_bytes(keystroke, event.is_held, mode) {
+        if conpty
+            && self.win32_input
+            && let Some(bytes) = win32_input_key_bytes(keystroke, None)
+        {
+            self.win32_pressed_keys
+                .insert(keystroke.key.to_ascii_lowercase(), keystroke.clone());
+            session.prepare_for_user_input();
+            session.write(bytes);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(bytes) =
+            kitty_key_bytes(keystroke, event.is_held, key_encoding_mode(mode, conpty))
+        {
             self.kitty_reported_keys.insert(keystroke.key.clone());
             session.prepare_for_user_input();
             session.write(bytes);
@@ -2746,19 +3259,312 @@ impl TerminalView {
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composition.is_some() {
+        if !self.win32_pressed_keys.is_empty()
+            && let Some(pressed) = self
+                .win32_pressed_keys
+                .remove(&event.keystroke.key.to_ascii_lowercase())
+        {
+            if let Some(session) = &self.session
+                && let Some(bytes) =
+                    win32_input_key_bytes(&pressed, Some(event.keystroke.modifiers))
+            {
+                session.write(bytes);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
+        if self.composition.is_some() || self.search_has_focus(window, cx) {
+            return;
+        }
+        let conpty = self.is_windows_target();
         let Some(session) = &self.session else {
             return;
         };
+        let mode = key_encoding_mode(session.mode(), conpty);
         if self.kitty_reported_keys.remove(&event.keystroke.key)
-            && let Some(bytes) = kitty_key_release_bytes(&event.keystroke, session.mode())
+            && let Some(bytes) = kitty_key_release_bytes(&event.keystroke, mode)
         {
             session.write(bytes);
             window.prevent_default();
             cx.stop_propagation();
         }
+    }
+
+    fn search_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.search.as_ref().is_some_and(|search| {
+            search.query.read(cx).focus().is_focused(window)
+                || search.previous_focus.is_focused(window)
+                || search.next_focus.is_focused(window)
+                || search.close_focus.is_focused(window)
+        })
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        let seed = self
+            .selected_text()
+            .filter(|text| !text.trim().is_empty() && !text.contains('\n'));
+        let query = match &self.search {
+            Some(search) => search.query.clone(),
+            None => {
+                let query = cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("input.find")));
+                let restored = std::mem::take(&mut self.last_search_query);
+                if seed.is_none() && !restored.is_empty() {
+                    query.update(cx, |query, cx| query.set_content(restored, cx));
+                }
+                let subscription =
+                    cx.subscribe(&query, |this, _, event: &InputEvent, cx| match event {
+                        InputEvent::Edited => this.refresh_search(cx),
+                        InputEvent::Submit(_) => this.navigate_search(false, cx),
+                        InputEvent::Focus | InputEvent::BackspaceOnEmpty => {}
+                    });
+                self.search = Some(TerminalSearch {
+                    query: query.clone(),
+                    text: String::new(),
+                    regex: None,
+                    match_cells: 0,
+                    current: None,
+                    revision: None,
+                    pending: None,
+                    generation: 0,
+                    previous_focus: cx.focus_handle(),
+                    next_focus: cx.focus_handle(),
+                    close_focus: cx.focus_handle(),
+                    _subscription: subscription,
+                });
+                query
+            }
+        };
+        if let Some(seed) = seed {
+            query.update(cx, |query, cx| query.set_content(seed, cx));
+        }
+        query.update(cx, |query, cx| query.select_all_text(cx));
+        window.focus(&query.read(cx).focus(), cx);
+        self.refresh_search(cx);
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = self.search.take() else {
+            return;
+        };
+        self.last_search_query = search.query.read(cx).content().to_owned();
+        if let Some(session) = &self.session {
+            session.snapshot_dirty.store(true, Ordering::Release);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Rebuild the query and jump to the newest match at or above the bottom
+    /// of the viewport, where the user is most likely looking.
+    fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let text = search.query.read(cx).content();
+        if text == search.text {
+            return;
+        }
+        search.text = text.to_owned();
+        search.pending = None;
+        search.current = None;
+        search.regex = None;
+        search.revision = None;
+        self.finish_search_update(cx);
+        self.step_search(TerminalSearchAction::Query, cx);
+    }
+
+    /// Next is toward newer output (down), previous toward older (up), and
+    /// both wrap around the scrollback.
+    fn navigate_search(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let action = if backwards {
+            TerminalSearchAction::Previous
+        } else {
+            TerminalSearchAction::Next
+        };
+        self.step_search(action, cx);
+    }
+
+    fn refresh_search_for_grid(&mut self, cx: &mut Context<Self>) {
+        if let (Some(session), Some(search)) = (&self.session, &self.search)
+            && search.pending.is_none()
+            && search.revision != Some(session.dirty.revision())
+        {
+            self.step_search(TerminalSearchAction::Refresh, cx);
+        }
+    }
+
+    fn step_search(&mut self, action: TerminalSearchAction, cx: &mut Context<Self>) {
+        let (Some(session), Some(search)) = (&self.session, self.search.as_mut()) else {
+            return;
+        };
+        if search.text.is_empty() {
+            return;
+        }
+        let term = session.term.clone();
+        let dirty = session.dirty.clone();
+        let text = search.text.clone();
+        let current = search.current.clone();
+        let searched_revision = search.revision;
+        search.generation = search.generation.wrapping_add(1);
+        let generation = search.generation;
+        search.pending = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let result = cx
+                    .background_executor()
+                    .spawn(search_terminal_grid(
+                        term.clone(),
+                        dirty.clone(),
+                        text.clone(),
+                        current.clone(),
+                        searched_revision,
+                        action,
+                    ))
+                    .await;
+                let retry = this.update(cx, |this, cx| {
+                    let (Some(session), Some(search)) = (&this.session, this.search.as_mut())
+                    else {
+                        return false;
+                    };
+                    if search.generation != generation || !Arc::ptr_eq(&session.term, &term) {
+                        return false;
+                    }
+                    let Some(result) = result else { return true };
+                    let mut grid = term.lock_unfair();
+                    if session.dirty.revision() != result.revision {
+                        return true;
+                    }
+                    if action != TerminalSearchAction::Refresh
+                        && let Some(found) = &result.current
+                    {
+                        grid.scroll_to_point(*found.start());
+                    }
+                    drop(grid);
+                    search.pending = None;
+                    search.current = result.current;
+                    search.regex = result.regex;
+                    search.match_cells = result.match_cells;
+                    search.revision = Some(result.revision);
+                    this.finish_search_update(cx);
+                    false
+                });
+                if retry.ok() != Some(true) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(TERMINAL_SEARCH_RETRY_DELAY)
+                    .await;
+            }
+        }));
+    }
+
+    fn finish_search_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(search) = self.search.as_mut() {
+            search.generation = search.generation.wrapping_add(1);
+        }
+        if let Some(session) = &self.session {
+            session.snapshot_dirty.store(true, Ordering::Release);
+        }
+        cx.notify();
+    }
+
+    fn render_search_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let search = self.search.as_ref()?;
+        let theme = Theme::current(cx);
+        let has_match = search.current.is_some();
+        let no_results = !search.text.is_empty()
+            && search.current.is_none()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| search.revision == Some(session.dirty.revision()));
+        let bar_width = (self.panel_width - 24.0).clamp(220.0, 400.0);
+        let input_width = (bar_width - 150.0).max(96.0);
+        let nav_button = |id: &'static str,
+                          path: &'static str,
+                          focus: &FocusHandle,
+                          tooltip: String,
+                          backwards: bool,
+                          cx: &mut Context<Self>| {
+            icon_button(id, path, theme)
+                .track_focus(focus)
+                .tab_index(0)
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .opacity(if has_match { 1.0 } else { 0.45 })
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .when(has_match, |button| {
+                    button.on_activation(cx, move |this, _, cx| this.navigate_search(backwards, cx))
+                })
+        };
+        let previous = nav_button(
+            "terminal-find-previous",
+            "icons/arrow-up.svg",
+            &search.previous_focus,
+            tr!("find.previous_match"),
+            true,
+            cx,
+        );
+        let next = nav_button(
+            "terminal-find-next",
+            "icons/arrow-down.svg",
+            &search.next_focus,
+            tr!("find.next_match"),
+            false,
+            cx,
+        );
+        let close = icon_button("terminal-find-close", "icons/x.svg", theme)
+            .track_focus(&search.close_focus)
+            .tab_index(0)
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .tooltip(|window, cx| Tooltip::new(tr!("find.close")).build(window, cx))
+            .on_activation(cx, |this, window, cx| this.close_search(window, cx));
+        Some(
+            div()
+                .id("terminal-search-bar")
+                .key_context("FindBar")
+                .absolute()
+                .top(px(6.0))
+                .right(px(12.0))
+                .w(px(bar_width))
+                .max_w_full()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.raised)
+                .shadow_xs()
+                .p(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_default()
+                .font_family(".SystemUIFont")
+                // Clicks inside the bar must not reach the grid, which would
+                // start a selection and take focus from the query.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(
+                    TextField::new("terminal-find-query", search.query.clone())
+                        .w(px(input_width))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(sp(12.0))
+                        .text_color(theme.danger)
+                        .when(no_results, |label| label.child(tr!("find.no_results"))),
+                )
+                .child(previous)
+                .child(next)
+                .child(close)
+                .into_any_element(),
+        )
     }
 
     fn cell_width(&self) -> f32 {
@@ -2906,7 +3712,7 @@ impl TerminalView {
 
         self.selecting = true;
         self.mouse_reported_cell = None;
-        session.dirty.store(true, Ordering::Release);
+        session.dirty.mark_redraw();
         cx.stop_propagation();
         cx.notify();
     }
@@ -2988,7 +3794,7 @@ impl TerminalView {
 
         if let Some(selection) = session.term.lock_unfair().selection.as_mut() {
             selection.update(point, side);
-            session.dirty.store(true, Ordering::Release);
+            session.dirty.mark_redraw();
             cx.stop_propagation();
             cx.notify();
         } else if hover_changed {
@@ -3209,7 +4015,7 @@ impl TerminalView {
         selection.update(end, Side::Right);
         term.selection = Some(selection);
         drop(term);
-        session.dirty.store(true, Ordering::Release);
+        session.dirty.mark_redraw();
         cx.notify();
     }
 
@@ -3268,6 +4074,9 @@ impl TerminalView {
         let focused = window.is_window_active() && self.focus_handle.is_focused(window);
         if focused != self.focused {
             self.focused = focused;
+            if !focused {
+                self.release_win32_keys();
+            }
             if focused {
                 cx.emit(TerminalFocused);
             }
@@ -3467,6 +4276,7 @@ impl Render for TerminalView {
         if let Some(session) = self.session.as_mut() {
             session.resize(columns, rows, cell_width);
         }
+        self.refresh_search_for_grid(cx);
         if self.selecting {
             self.set_hovered_link(None);
         }
@@ -3474,9 +4284,15 @@ impl Render for TerminalView {
         let snapshot = if self.error.is_some() {
             None
         } else {
-            self.session
-                .as_ref()
-                .map(|session| session.snapshot(theme, selection_color, cursor_style, hovered_link))
+            self.session.as_ref().map(|session| {
+                session.snapshot(
+                    theme,
+                    selection_color,
+                    cursor_style,
+                    hovered_link,
+                    self.search.as_mut(),
+                )
+            })
         };
         self.cursor_position = snapshot
             .as_ref()
@@ -3733,9 +4549,12 @@ impl Render for TerminalView {
                 items.push(MenuItem::Separator);
                 if can_restart {
                     let restart_terminal = context_terminal.clone();
-                    items.push(MenuItem::new(tr!("terminal.restart_session"), move |_, cx| {
-                        restart_terminal.update(cx, |terminal, cx| terminal.restart(cx));
-                    }));
+                    items.push(MenuItem::new(
+                        tr!("terminal.restart_session"),
+                        move |_, cx| {
+                            restart_terminal.update(cx, |terminal, cx| terminal.restart(cx));
+                        },
+                    ));
                 }
                 items.push(MenuItem::new(tr!("terminal.end_session"), move |_, cx| {
                     end_terminal.update(cx, |terminal, cx| terminal.terminate(cx));
@@ -3755,6 +4574,7 @@ impl Render for TerminalView {
             )
         });
 
+        let search_bar = self.render_search_bar(cx);
         let grid = div()
             .flex_1()
             .min_h_0()
@@ -3767,7 +4587,8 @@ impl Render for TerminalView {
             .flex_col()
             .relative()
             .child(screen)
-            .children(scrollbar);
+            .children(scrollbar)
+            .children(search_bar);
 
         div()
             .id("alacritty-terminal")
@@ -3838,6 +4659,25 @@ impl Render for TerminalView {
                                 .text_color(theme.text_secondary)
                                 .child(SharedString::from(title.to_owned())),
                         )
+                        .when_some(self.failed_exit_code(), |toolbar, code| {
+                            // Icon and text, not color alone.
+                            toolbar.child(
+                                div()
+                                    .id("terminal-toolbar-exit-code")
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(sp(12.0))
+                                    .text_color(theme.danger)
+                                    .child(icon("icons/alert.svg", 11.0, theme.danger))
+                                    .child(tr!("terminal.exit_code", code = code))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tr!("terminal.command_failed", code = code))
+                                            .build(window, cx)
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -3875,6 +4715,30 @@ impl Render for TerminalView {
                 cx.listener(|this, _: &crate::input::Paste, _, cx| this.paste_from_clipboard(cx)),
             )
             .on_action(cx.listener(|this, _: &crate::input::SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &crate::FindInTerminal, window, cx| {
+                this.open_search(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::CloseFind, window, cx| {
+                if this.search.is_some() {
+                    this.close_search(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::FindNext, _, cx| {
+                if this.search.is_some() {
+                    this.navigate_search(false, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::FindPrevious, _, cx| {
+                if this.search.is_some() {
+                    this.navigate_search(true, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
@@ -4641,6 +5505,148 @@ fn terminal_claims_keystroke(keystroke: &Keystroke) -> bool {
     terminal_key_bytes(keystroke, TermMode::empty()).is_some()
 }
 
+/// The terminal mode that decides how keys are encoded for the PTY.
+///
+/// A Windows host runs its shell behind ConPTY, which passes a program's
+/// kitty keyboard push (`CSI > flags u`) through to the terminal but parses
+/// the terminal's input itself into console key events. ConPTY does not
+/// understand `CSI code u`, so a kitty-encoded key such as Escape (`CSI 27 u`)
+/// never reaches the program (Kiro CLI pushes the protocol, and Escape could
+/// not leave its `/usage` view). Keys sent to ConPTY therefore always use the
+/// legacy encoding, which ConPTY translates faithfully.
+fn key_encoding_mode(mode: TermMode, conpty: bool) -> TermMode {
+    if conpty {
+        mode - TermMode::KITTY_KEYBOARD_PROTOCOL
+    } else {
+        mode
+    }
+}
+
+/// US-layout set-1 scan codes for the letter and digit rows, indexed from
+/// `a` and `0`. Console programs mostly read the virtual key; the scan code
+/// is filled in for the few that check it.
+const WIN32_LETTER_SCAN_CODES: [u16; 26] = [
+    0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19,
+    0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+];
+const WIN32_DIGIT_SCAN_CODES: [u16; 10] =
+    [0x0b, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a];
+
+/// ConPTY's win32-input-mode encoding of a key press,
+/// `CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`, which ConPTY turns back into the
+/// exact console key event. Legacy VT bytes lose modifiers ConPTY cannot
+/// recover: Shift+Enter and Ctrl+Enter both arrive as plain Enter.
+///
+/// Only keys with a layout-independent virtual key are encoded. Anything else
+/// (punctuation, dead keys, non-US letters) returns `None` and keeps the
+/// legacy path, which ConPTY also understands.
+fn win32_input_key_bytes(
+    keystroke: &Keystroke,
+    released_with: Option<Modifiers>,
+) -> Option<Vec<u8>> {
+    const SHIFT: u32 = 0x0010;
+    const LEFT_CTRL: u32 = 0x0008;
+    const LEFT_ALT: u32 = 0x0002;
+    const ENHANCED_KEY: u32 = 0x0100;
+
+    let modifiers = keystroke.modifiers;
+    if modifiers.platform || modifiers.function {
+        return None;
+    }
+    let key = keystroke.key.as_str();
+    let (virtual_key, scan_code, enhanced, character): (u16, u16, bool, u32) = match key {
+        "escape" => (0x1b, 0x01, false, 0x1b),
+        "enter" | "return" => (0x0d, 0x1c, false, 0x0d),
+        "tab" => (0x09, 0x0f, false, 0x09),
+        "backspace" => (
+            0x08,
+            0x0e,
+            false,
+            if modifiers.control { 0x7f } else { 0x08 },
+        ),
+        "space" => (0x20, 0x39, false, if modifiers.control { 0 } else { 0x20 }),
+        "up" => (0x26, 0x48, true, 0),
+        "down" => (0x28, 0x50, true, 0),
+        "left" => (0x25, 0x4b, true, 0),
+        "right" => (0x27, 0x4d, true, 0),
+        "home" => (0x24, 0x47, true, 0),
+        "end" => (0x23, 0x4f, true, 0),
+        "pageup" => (0x21, 0x49, true, 0),
+        "pagedown" => (0x22, 0x51, true, 0),
+        "insert" => (0x2d, 0x52, true, 0),
+        "delete" | "forwarddelete" => (0x2e, 0x53, true, 0),
+        _ => {
+            if let Some(number) = key.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
+                && (1..=12).contains(&number)
+            {
+                let scan_code = match number {
+                    11 => 0x57,
+                    12 => 0x58,
+                    _ => 0x3a + number,
+                };
+                (0x6f + number, scan_code, false, 0)
+            } else {
+                let mut chars = key.chars();
+                let (Some(base), None) = (chars.next(), chars.next()) else {
+                    return None;
+                };
+                let base = base.to_ascii_lowercase();
+                let typed = keystroke.key_char.as_deref().and_then(|text| {
+                    let mut chars = text.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Some(u32::from(ch)),
+                        _ => None,
+                    }
+                });
+                if base.is_ascii_lowercase() {
+                    let index = (base as u8 - b'a') as usize;
+                    let character = if modifiers.control {
+                        // Ctrl+letter types its C0 control code.
+                        u32::from(base as u8 - b'a' + 1)
+                    } else if let Some(typed) = typed {
+                        typed
+                    } else if modifiers.shift {
+                        u32::from(base.to_ascii_uppercase())
+                    } else {
+                        u32::from(base)
+                    };
+                    (
+                        u16::from(base.to_ascii_uppercase() as u8),
+                        WIN32_LETTER_SCAN_CODES[index],
+                        false,
+                        character,
+                    )
+                } else if base.is_ascii_digit() {
+                    let index = (base as u8 - b'0') as usize;
+                    let character = if modifiers.control {
+                        0
+                    } else {
+                        typed.unwrap_or(u32::from(base))
+                    };
+                    (
+                        u16::from(base as u8),
+                        WIN32_DIGIT_SCAN_CODES[index],
+                        false,
+                        character,
+                    )
+                } else {
+                    return None;
+                }
+            }
+        }
+    };
+    let modifiers = released_with.unwrap_or(modifiers);
+    let control_state = u32::from(modifiers.shift) * SHIFT
+        + u32::from(modifiers.control) * LEFT_CTRL
+        + u32::from(modifiers.alt) * LEFT_ALT
+        + u32::from(enhanced) * ENHANCED_KEY;
+    let key_down = u8::from(released_with.is_none());
+    Some(
+        format!("\x1b[{virtual_key};{scan_code};{character};{key_down};{control_state};1_")
+            .into_bytes(),
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KittyKeyEvent {
     Press,
@@ -5342,7 +6348,7 @@ mod tests {
         let reply_colors = TerminalReplyColors::new(Theme::dark());
         let proxy = TerminalEventProxy {
             replaying: Arc::new(AtomicBool::new(false)),
-            dirty: Arc::new(AtomicBool::new(false)),
+            dirty: Arc::new(TerminalDamage::new(false)),
             sender: sender_slot,
             ui_events: ui_tx,
             wake: None,
@@ -5451,7 +6457,7 @@ mod tests {
         let cx = cx.add_empty_window();
         cx.update(|window, cx| {
             let (sender, written) = unbounded();
-            let dirty = Arc::new(AtomicBool::new(false));
+            let dirty = Arc::new(TerminalDamage::new(false));
             let (ui_tx, ui_events) = unbounded();
             let window_size = Arc::new(Mutex::new(WindowSize {
                 num_cols: 40,
@@ -5523,6 +6529,12 @@ mod tests {
                 context_menu: ContextMenuHandle::new(cx),
                 bottom_panel_tabs: true,
                 can_split: true,
+                win32_input: false,
+                win32_pressed_keys: HashMap::new(),
+                command_started: None,
+                failed_exit_code: None,
+                search: None,
+                last_search_query: String::new(),
                 _subscriptions: Vec::new(),
             });
             view.update(cx, |view, cx| {
@@ -5646,7 +6658,7 @@ mod tests {
         let cx = cx.add_empty_window();
         cx.update(|window, cx| {
             let (sender, written) = unbounded();
-            let dirty = Arc::new(AtomicBool::new(false));
+            let dirty = Arc::new(TerminalDamage::new(false));
             let (ui_tx, ui_events) = unbounded();
             let window_size = Arc::new(Mutex::new(WindowSize {
                 num_cols: 40,
@@ -5721,6 +6733,12 @@ mod tests {
                 context_menu: ContextMenuHandle::new(cx),
                 bottom_panel_tabs: false,
                 can_split: false,
+                win32_input: false,
+                win32_pressed_keys: HashMap::new(),
+                command_started: None,
+                failed_exit_code: None,
+                search: None,
+                last_search_query: String::new(),
                 _subscriptions: Vec::new(),
             });
             view.update(cx, |view, cx| {
@@ -5773,8 +6791,6 @@ mod tests {
                     window,
                     cx,
                 );
-                assert_eq!(written.try_recv().unwrap(), b"\x1b[97u");
-                assert!(view.kitty_reported_keys.contains("a"));
                 assert!(
                     view.session
                         .as_ref()
@@ -5782,8 +6798,32 @@ mod tests {
                         .mode()
                         .contains(TermMode::REPORT_EVENT_TYPES)
                 );
-                view.on_key_up(&KeyUpEvent { keystroke: plain_a }, window, cx);
-                assert_eq!(written.try_recv().unwrap(), b"\x1b[97;1:3u");
+                if cfg!(windows) {
+                    // A local Windows shell sits behind ConPTY, which cannot
+                    // parse kitty input: text stays text and has no release.
+                    assert!(written.is_empty());
+                    assert!(!view.kitty_reported_keys.contains("a"));
+                    view.on_key_up(&KeyUpEvent { keystroke: plain_a }, window, cx);
+                    assert!(written.is_empty());
+                    let escape = key("escape", None, Modifiers::default());
+                    view.on_key_down(
+                        &KeyDownEvent {
+                            keystroke: escape.clone(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        window,
+                        cx,
+                    );
+                    assert_eq!(written.try_recv().unwrap(), b"\x1b");
+                    view.on_key_up(&KeyUpEvent { keystroke: escape }, window, cx);
+                    assert!(written.is_empty());
+                } else {
+                    assert_eq!(written.try_recv().unwrap(), b"\x1b[97u");
+                    assert!(view.kitty_reported_keys.contains("a"));
+                    view.on_key_up(&KeyUpEvent { keystroke: plain_a }, window, cx);
+                    assert_eq!(written.try_recv().unwrap(), b"\x1b[97;1:3u");
+                }
 
                 let copy_modifiers = if cfg!(target_os = "macos") {
                     Modifiers {
@@ -6124,6 +7164,402 @@ mod tests {
         assert_eq!(bytes("space", control, none), Some(vec![0]));
     }
 
+    /// A view over a test PTY: bytes the view writes land in the receiver.
+    fn test_view_with_session(
+        cx: &mut gpui::App,
+        columns: usize,
+        rows: usize,
+    ) -> (
+        gpui::Entity<TerminalView>,
+        crossbeam_channel::Receiver<Vec<u8>>,
+    ) {
+        let (sender, written) = unbounded();
+        let dirty = Arc::new(TerminalDamage::new(false));
+        let (ui_tx, ui_events) = unbounded();
+        let window_size = Arc::new(Mutex::new(WindowSize {
+            num_cols: columns as u16,
+            num_lines: rows as u16,
+            cell_width: 8,
+            cell_height: 18,
+        }));
+        let reply_colors = TerminalReplyColors::new(Theme::dark());
+        let proxy = TerminalEventProxy {
+            replaying: Arc::new(AtomicBool::new(false)),
+            dirty: dirty.clone(),
+            sender: Arc::new(OnceLock::new()),
+            ui_events: ui_tx,
+            wake: None,
+            window_size: window_size.clone(),
+            reply_colors: reply_colors.clone(),
+        };
+        let view = cx.new(|cx| {
+            let mut view = TerminalView::inert_test_view_entity_state(cx);
+            view.session = Some(TerminalSession {
+                term: Arc::new(FairMutex::new(Term::new(
+                    Config {
+                        kitty_keyboard: true,
+                        ..Default::default()
+                    },
+                    &TerminalDimensions { columns, rows },
+                    proxy,
+                ))),
+                sender: PtyInput::Test(sender),
+                dirty,
+                snapshot_dirty: AtomicBool::new(true),
+                cached_snapshot: Mutex::new(None),
+                ui_events,
+                window_size,
+                grid_size: (columns, rows),
+                reply_colors,
+                url_regex: RegexSearch::new(TERMINAL_LINK_REGEX).unwrap(),
+            });
+            view
+        });
+        (view, written)
+    }
+
+    fn feed_view(view: &TerminalView, bytes: &[u8]) {
+        let session = view.session.as_ref().unwrap();
+        let mut term = session.term.lock();
+        let mut parser: alacritty_terminal::vte::ansi::Processor =
+            alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(&mut *term, bytes);
+        session.dirty.mark_grid_changed();
+    }
+
+    fn current_search_text(view: &TerminalView) -> Option<String> {
+        let found = view.search.as_ref()?.current.clone()?;
+        let term = view.session.as_ref()?.term.lock();
+        Some(term.bounds_to_string(*found.start(), *found.end()))
+    }
+
+    #[gpui::test]
+    fn conpty_win32_input_mode_and_shell_marks_reach_the_view(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let (view, written) = test_view_with_session(cx, 30, 4);
+            view.update(cx, |view, cx| {
+                let ui = {
+                    let (tx, rx) = unbounded();
+                    view.session.as_mut().unwrap().ui_events = rx;
+                    tx
+                };
+                ui.send(TerminalUiEvent::Win32InputMode(true)).unwrap();
+                ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandExecuted))
+                    .unwrap();
+                ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandFinished(
+                    Some(3),
+                )))
+                .unwrap();
+                view.poll(cx);
+                assert!(view.win32_input);
+                assert_eq!(view.failed_exit_code, Some(3));
+                // The next command clears the failure; a bare finish without
+                // a start is a prompt redraw and changes nothing.
+                ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandExecuted))
+                    .unwrap();
+                ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandFinished(
+                    Some(0),
+                )))
+                .unwrap();
+                ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandFinished(
+                    Some(9),
+                )))
+                .unwrap();
+                view.poll(cx);
+                assert_eq!(view.failed_exit_code, None);
+
+                let shift_enter = key(
+                    "enter",
+                    None,
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+                view.on_key_down(
+                    &KeyDownEvent {
+                        keystroke: shift_enter.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                // Local test terminals sit behind ConPTY only on Windows.
+                let expected: &[u8] = if cfg!(windows) {
+                    b"\x1b[13;28;13;1;16;1_"
+                } else {
+                    b"\n"
+                };
+                assert_eq!(written.try_recv().unwrap(), expected);
+                view.on_key_up(
+                    &KeyUpEvent {
+                        keystroke: shift_enter,
+                    },
+                    window,
+                    cx,
+                );
+                if cfg!(windows) {
+                    assert_eq!(written.try_recv().unwrap(), b"\x1b[13;28;13;0;16;1_");
+                }
+                assert!(written.is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_find_walks_scrollback_and_highlights_the_current_match(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let view = cx.update(|window, cx| {
+            let (view, _written) = test_view_with_session(cx, 30, 3);
+            view.update(cx, |view, cx| {
+                // Five lines on a three-row screen: the first match is in
+                // the scrollback.
+                feed_view(
+                    view,
+                    b"needle one\r\nalpha\r\nbeta\r\nNeedle two\r\nprompt$ ",
+                );
+                view.open_search(window, cx);
+                let query = view.search.as_ref().unwrap().query.clone();
+                query.update(cx, |query, cx| query.set_content("needle", cx));
+                view.refresh_search(cx);
+            });
+            view
+        });
+        // Lowercase is case-insensitive and navigation wraps in both directions.
+        for (found, next) in [
+            ("Needle", Some(true)),
+            ("needle", Some(true)),
+            ("Needle", Some(false)),
+            ("needle", None),
+        ] {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    assert_eq!(current_search_text(view).as_deref(), Some(found));
+                    if let Some(backwards) = next {
+                        view.navigate_search(backwards, cx);
+                    }
+                });
+            });
+        }
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(
+                    view.session
+                        .as_ref()
+                        .unwrap()
+                        .term
+                        .lock()
+                        .grid()
+                        .display_offset()
+                        > 0
+                );
+                let theme = Theme::dark();
+                let snapshot = view.session.as_ref().unwrap().snapshot(
+                    theme,
+                    theme.selection,
+                    TerminalCursorStyle::Outline,
+                    None,
+                    view.search.as_mut(),
+                );
+                let current = snapshot
+                    .bg_rects
+                    .iter()
+                    .filter(|rect| rect.color == theme.accent.opacity(0.55))
+                    .map(|rect| (rect.row, rect.start_col, rect.end_col))
+                    .collect::<Vec<_>>();
+                assert_eq!(current, vec![(0, 0, 6)]);
+
+                let query = view.search.as_ref().unwrap().query.clone();
+                query.update(cx, |query, cx| query.set_content("missing", cx));
+                view.refresh_search(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.search.as_ref().unwrap().revision.is_some());
+                assert_eq!(current_search_text(view), None);
+                view.close_search(window, cx);
+                assert!(view.search.is_none());
+                assert_eq!(view.last_search_query, "missing");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_find_updates_matches_as_output_scrolls(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let view = cx.update(|window, cx| {
+            let (view, _) = test_view_with_session(cx, 30, 3);
+            view.update(cx, |view, cx| {
+                feed_view(view, b"one\r\ntwo\r\nthree");
+                view.open_search(window, cx);
+                let query = view.search.as_ref().unwrap().query.clone();
+                query.update(cx, |query, cx| query.set_content("needle", cx));
+                view.refresh_search(cx);
+            });
+            view
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let search = view.read(cx).search.as_ref().unwrap();
+            assert!(search.revision.is_some());
+            assert!(search.current.is_none());
+        });
+        for (output, expected_row) in [(b"\r\nneedle".as_slice(), 2), (b"\r\nmore", 1)] {
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    feed_view(view, output);
+                    view.poll(cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let view = view.read(cx);
+                let search = view.search.as_ref().unwrap();
+                assert_eq!(
+                    search.current.as_ref().unwrap().start().line.0,
+                    expected_row
+                );
+                assert_eq!(current_search_text(view).as_deref(), Some("needle"));
+                assert_eq!(
+                    view.session
+                        .as_ref()
+                        .unwrap()
+                        .term
+                        .lock()
+                        .grid()
+                        .display_offset(),
+                    0
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn terminal_find_matches_across_wrapped_batch_boundaries() {
+        let columns = 32;
+        let rows = 150;
+        let boundary = columns * rows - TERMINAL_SEARCH_BATCH_CELLS;
+        let mut term = Term::new(
+            Config::default(),
+            &TerminalDimensions { columns, rows },
+            VoidListener,
+        );
+        let mut data = vec![b'x'; columns * rows];
+        data[boundary - 3..boundary + 3].copy_from_slice(b"needle");
+        let mut parser: alacritty_terminal::vte::ansi::Processor =
+            alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(&mut term, &data);
+        let expected = TerminalPoint::new(Line((boundary / columns - 1) as i32), Column(29))
+            ..=TerminalPoint::new(Line((boundary / columns) as i32), Column(2));
+        let mut regex = RegexSearch::new("needle").unwrap();
+        for (direction, range) in [
+            (Direction::Left, boundary..=columns * rows - 1),
+            (Direction::Right, 0..=boundary - 1),
+        ] {
+            assert_eq!(
+                terminal_search_batch(&term, &mut regex, direction, range, 6),
+                Some(expected.clone()),
+            );
+        }
+    }
+
+    #[test]
+    fn win32_input_mode_encodes_full_console_key_events() {
+        let bytes = |name: &str, key_char: Option<&str>, modifiers: Modifiers| {
+            win32_input_key_bytes(&key(name, key_char, modifiers), None)
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+        };
+        let plain = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let control = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            bytes("escape", None, plain).as_deref(),
+            Some("\x1b[27;1;27;1;0;1_")
+        );
+        // The chords legacy bytes cannot carry through ConPTY.
+        assert_eq!(
+            bytes("enter", None, shift).as_deref(),
+            Some("\x1b[13;28;13;1;16;1_")
+        );
+        assert_eq!(
+            bytes("enter", None, control).as_deref(),
+            Some("\x1b[13;28;13;1;8;1_")
+        );
+        assert_eq!(
+            bytes("c", None, control).as_deref(),
+            Some("\x1b[67;46;3;1;8;1_")
+        );
+        assert_eq!(
+            bytes("x", Some("x"), alt).as_deref(),
+            Some("\x1b[88;45;120;1;2;1_")
+        );
+        assert_eq!(
+            bytes("up", None, plain).as_deref(),
+            Some("\x1b[38;72;0;1;256;1_")
+        );
+        assert_eq!(
+            bytes("f5", None, plain).as_deref(),
+            Some("\x1b[116;63;0;1;0;1_")
+        );
+        assert_eq!(
+            bytes("1", Some("!"), shift).as_deref(),
+            Some("\x1b[49;2;33;1;16;1_")
+        );
+        // Layout-dependent keys and platform chords keep the legacy path.
+        assert_eq!(bytes("/", Some("/"), control), None);
+        assert_eq!(
+            bytes(
+                "c",
+                None,
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn conpty_targets_receive_legacy_keys_after_a_kitty_push() {
+        let pushed = TermMode::DISAMBIGUATE_ESC_CODES
+            | TermMode::REPORT_EVENT_TYPES
+            | TermMode::REPORT_ALL_KEYS_AS_ESC
+            | TermMode::ALT_SCREEN;
+        let escape = key("escape", None, Modifiers::default());
+        // Unix hosts keep the kitty encoding the program asked for.
+        assert_eq!(
+            kitty_key_bytes(&escape, false, key_encoding_mode(pushed, false)),
+            Some(b"\x1b[27u".to_vec())
+        );
+        // ConPTY cannot parse CSI u, so Escape falls back to the legacy byte
+        // and other modes survive.
+        let conpty = key_encoding_mode(pushed, true);
+        assert!(!conpty.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+        assert!(conpty.contains(TermMode::ALT_SCREEN));
+        assert_eq!(kitty_key_bytes(&escape, false, conpty), None);
+        assert_eq!(kitty_key_release_bytes(&escape, conpty), None);
+        assert_eq!(terminal_key_bytes(&escape, conpty), Some(b"\x1b".to_vec()));
+    }
+
     #[test]
     fn kitty_protocol_disambiguates_only_ambiguous_keys() {
         let bytes = |name: &str, modifiers: Modifiers, mode: TermMode| {
@@ -6205,7 +7641,7 @@ mod tests {
 
     #[test]
     fn scans_osc_notifications_across_reads_and_skips_conemu() {
-        let mut scanner = OscAlertScanner::default();
+        let mut scanner = PtyOutputScanner::default();
         let mut found = Vec::new();
         let mut cwds = Vec::new();
         for chunk in [
@@ -6213,7 +7649,11 @@ mod tests {
             b"plete\x07\x1b]9;4;3;0\x07\x1b]9;9;C:\\\x1b\\",
             b"\x1b]777;notify;Codex;Approval needed\x1b\\\x1b]0;title\x07",
         ] {
-            scanner.feed(chunk, |alert| found.push(alert), |cwd| cwds.push(cwd));
+            scanner.feed(chunk, |event| match event {
+                PtyScanEvent::Alert(alert) => found.push(alert),
+                PtyScanEvent::WorkingDirectory(cwd) => cwds.push(cwd),
+                other => panic!("unexpected {other:?}"),
+            });
         }
         assert_eq!(cwds, vec![PathBuf::from("C:\\")]);
         assert_eq!(
@@ -6227,6 +7667,35 @@ mod tests {
                     title: Some("Codex".to_owned()),
                     body: "Approval needed".to_owned(),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn scans_shell_marks_and_win32_input_mode_across_reads() {
+        let mut scanner = PtyOutputScanner::default();
+        let mut found = Vec::new();
+        for chunk in [
+            // ConPTY's startup request, split mid-parameter.
+            &b"\x1b[?90"[..],
+            b"01h\x1b[?1004h\x1b]133;A\x07$ ",
+            b"\x1b]133;B\x07ls\r\n\x1b]633;C\x07out\x1b]133;D;2\x1b\\",
+            b"\x1b]133;D\x07\x1b]133;A;aid=1\x07\x1b[?1004;9001l\x1b[9001h",
+        ] {
+            scanner.feed(chunk, |event| found.push(event));
+        }
+        assert_eq!(
+            found,
+            vec![
+                PtyScanEvent::Win32InputMode(true),
+                PtyScanEvent::ShellMark(ShellMark::PromptStart),
+                PtyScanEvent::ShellMark(ShellMark::CommandStart),
+                PtyScanEvent::ShellMark(ShellMark::CommandExecuted),
+                PtyScanEvent::ShellMark(ShellMark::CommandFinished(Some(2))),
+                PtyScanEvent::ShellMark(ShellMark::CommandFinished(None)),
+                PtyScanEvent::ShellMark(ShellMark::PromptStart),
+                // A private-mode list still matches; a non-private 9001 does not.
+                PtyScanEvent::Win32InputMode(false),
             ]
         );
     }
@@ -6488,7 +7957,7 @@ mod tests {
     #[test]
     fn snapshot_cache_reuses_clean_frames_and_invalidates_on_dirty_or_style_change() {
         let (sender, _written) = unbounded();
-        let dirty = Arc::new(AtomicBool::new(true));
+        let dirty = Arc::new(TerminalDamage::new(true));
         let (ui_tx, ui_events) = unbounded();
         let window_size = Arc::new(Mutex::new(WindowSize {
             num_cols: 20,
@@ -6528,17 +7997,41 @@ mod tests {
         let theme = Theme::dark();
         assert!(session.take_dirty());
 
-        let first = session.snapshot(theme, theme.selection, TerminalCursorStyle::Outline, None);
-        let second = session.snapshot(theme, theme.selection, TerminalCursorStyle::Outline, None);
+        let first = session.snapshot(
+            theme,
+            theme.selection,
+            TerminalCursorStyle::Outline,
+            None,
+            None,
+        );
+        let second = session.snapshot(
+            theme,
+            theme.selection,
+            TerminalCursorStyle::Outline,
+            None,
+            None,
+        );
         assert!(Arc::ptr_eq(&first, &second));
 
         // Cursor style or dirty flag invalidates the cached snapshot.
-        let solid = session.snapshot(theme, theme.selection, TerminalCursorStyle::Solid, None);
+        let solid = session.snapshot(
+            theme,
+            theme.selection,
+            TerminalCursorStyle::Solid,
+            None,
+            None,
+        );
         assert!(!Arc::ptr_eq(&first, &solid));
 
-        session.dirty.store(true, Ordering::Release);
+        session.dirty.mark_redraw();
         assert!(session.take_dirty());
-        let rebuilt = session.snapshot(theme, theme.selection, TerminalCursorStyle::Solid, None);
+        let rebuilt = session.snapshot(
+            theme,
+            theme.selection,
+            TerminalCursorStyle::Solid,
+            None,
+            None,
+        );
         assert!(!Arc::ptr_eq(&solid, &rebuilt));
     }
 
@@ -6946,7 +8439,7 @@ mod tests {
     #[test]
     fn wide_characters_do_not_emit_trailing_spacer_spaces_in_snapshot() {
         let (sender, _written) = unbounded();
-        let dirty = Arc::new(AtomicBool::new(true));
+        let dirty = Arc::new(TerminalDamage::new(true));
         let (ui_tx, ui_events) = unbounded();
         let window_size = Arc::new(Mutex::new(WindowSize {
             num_cols: 10,
@@ -6989,7 +8482,13 @@ mod tests {
             processor.advance(&mut *term, "中文ok".as_bytes());
         }
         let theme = Theme::dark();
-        let snapshot = session.snapshot(theme, theme.selection, TerminalCursorStyle::Outline, None);
+        let snapshot = session.snapshot(
+            theme,
+            theme.selection,
+            TerminalCursorStyle::Outline,
+            None,
+            None,
+        );
         // "中文" occupies columns 0..4, "ok" columns 4..6. Each wide character
         // is its own run so the renderer can advance it by two cells, "ok"
         // shares one run, and the four trailing blank columns emit no text.
@@ -7003,16 +8502,15 @@ mod tests {
 
     #[test]
     fn osc_scanner_recovers_when_unclosed_osc_is_followed_by_another_osc() {
-        let mut scanner = OscAlertScanner::default();
+        let mut scanner = PtyOutputScanner::default();
         let mut found = Vec::new();
         let mut cwds = Vec::new();
         scanner.feed(
             b"\x1b]0;unclosed\x1b]9;Recovered alert\x07\x1b]7;file://localhost/tmp/work\x1b\\",
-            |alert| {
-                found.push(alert);
-            },
-            |cwd| {
-                cwds.push(cwd);
+            |event| match event {
+                PtyScanEvent::Alert(alert) => found.push(alert),
+                PtyScanEvent::WorkingDirectory(cwd) => cwds.push(cwd),
+                other => panic!("unexpected {other:?}"),
             },
         );
         assert_eq!(
@@ -7073,13 +8571,15 @@ mod tests {
     }
 
     #[gpui::test]
-    fn terminal_paste_chunks_large_payloads_and_rejects_oversized_text(cx: &mut gpui::TestAppContext) {
+    fn terminal_paste_chunks_large_payloads_and_rejects_oversized_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let notices: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
         let sink = notices.clone();
         let cx = cx.add_empty_window();
         let (view, written) = cx.update(|_, cx| {
             let (sender, written) = unbounded();
-            let dirty = Arc::new(AtomicBool::new(false));
+            let dirty = Arc::new(TerminalDamage::new(false));
             let (ui_tx, ui_events) = unbounded();
             let window_size = Arc::new(Mutex::new(WindowSize {
                 num_cols: 40,
@@ -7148,6 +8648,12 @@ mod tests {
                 context_menu: ContextMenuHandle::new(cx),
                 bottom_panel_tabs: false,
                 can_split: false,
+                win32_input: false,
+                win32_pressed_keys: HashMap::new(),
+                command_started: None,
+                failed_exit_code: None,
+                search: None,
+                last_search_query: String::new(),
                 _subscriptions: Vec::new(),
             });
 
@@ -7212,7 +8718,7 @@ mod tests {
 
         let (sender, written) = unbounded();
         let (harness, cx) = cx.add_window_view(|_, cx| {
-            let dirty = Arc::new(AtomicBool::new(false));
+            let dirty = Arc::new(TerminalDamage::new(false));
             let (ui_tx, ui_events) = unbounded();
             let window_size = Arc::new(Mutex::new(WindowSize {
                 num_cols: 40,
@@ -7281,6 +8787,12 @@ mod tests {
                 context_menu: ContextMenuHandle::new(cx),
                 bottom_panel_tabs: false,
                 can_split: false,
+                win32_input: false,
+                win32_pressed_keys: HashMap::new(),
+                command_started: None,
+                failed_exit_code: None,
+                search: None,
+                last_search_query: String::new(),
                 _subscriptions: Vec::new(),
             });
             Harness { terminal }
@@ -7325,7 +8837,7 @@ mod tests {
     #[test]
     fn custom_box_and_block_glyphs_produce_subcell_rects_and_cjk_splits_batches() {
         let (sender, _written) = unbounded();
-        let dirty = Arc::new(AtomicBool::new(true));
+        let dirty = Arc::new(TerminalDamage::new(true));
         let (ui_tx, ui_events) = unbounded();
         let window_size = Arc::new(Mutex::new(WindowSize {
             num_cols: 10,
@@ -7368,7 +8880,13 @@ mod tests {
             processor.advance(&mut *term, "中a█─".as_bytes());
         }
         let theme = Theme::dark();
-        let snapshot = session.snapshot(theme, theme.selection, TerminalCursorStyle::Outline, None);
+        let snapshot = session.snapshot(
+            theme,
+            theme.selection,
+            TerminalCursorStyle::Outline,
+            None,
+            None,
+        );
         // '中' is at col 0, 'a' is anchored at col 2 (not shifted by '中' advance),
         // while '█' and '─' are rendered as subcell rects rather than text runs.
         assert_eq!(snapshot.batched_runs.len(), 2);
@@ -7390,22 +8908,23 @@ mod tests {
         let opened_cwds = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
         let alive_terminals = Arc::new(Mutex::new(HashSet::<uuid::Uuid>::new()));
 
-        let spawn_server = |opened_cwds: Arc<Mutex<Vec<PathBuf>>>,
-                            alive_terminals: Arc<Mutex<HashSet<uuid::Uuid>>>| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap().to_string();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_server = stop.clone();
-            let handle = std::thread::spawn(move || {
-                let _ = listener.set_nonblocking(true);
-                let mut workers = Vec::new();
-                while !stop_server.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let opened_cwds = opened_cwds.clone();
-                            let alive_terminals = alive_terminals.clone();
-                            let stop_conn = stop_server.clone();
-                            workers.push(std::thread::spawn(move || {
+        let spawn_server =
+            |opened_cwds: Arc<Mutex<Vec<PathBuf>>>,
+             alive_terminals: Arc<Mutex<HashSet<uuid::Uuid>>>| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap().to_string();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_server = stop.clone();
+                let handle = std::thread::spawn(move || {
+                    let _ = listener.set_nonblocking(true);
+                    let mut workers = Vec::new();
+                    while !stop_server.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let opened_cwds = opened_cwds.clone();
+                                let alive_terminals = alive_terminals.clone();
+                                let stop_conn = stop_server.clone();
+                                workers.push(std::thread::spawn(move || {
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                                 let mut ws = tungstenite::accept(stream).unwrap();
@@ -7517,25 +9036,25 @@ mod tests {
                                     }
                                 }
                             }));
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(_) => break,
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
                     }
-                }
-                for worker in workers {
-                    let _ = worker.join();
-                }
-            });
-            (address, stop, handle)
-        };
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                });
+                (address, stop, handle)
+            };
 
         let (address, stop_server, server) =
             spawn_server(opened_cwds.clone(), alive_terminals.clone());
         let supervisor = waku_client::DaemonSupervisor::connect(&address, "tok".into()).unwrap();
 
-        let dirty = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(TerminalDamage::new(false));
         let (ui_tx, ui_rx) = unbounded();
         let (wake_tx, _wake_rx) = smol::channel::bounded(8);
         let sender_slot = Arc::new(OnceLock::new());

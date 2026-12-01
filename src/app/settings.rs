@@ -1758,6 +1758,8 @@ impl Waku {
                 }
             }
             waku_client::persistence::WorkspaceMode::Chat => {
+                self.set_bottom_panel_maximized(false, cx);
+                self.bottom_panel_pending_terminal_focus = false;
                 self.warm_chat_background_probes(cx);
                 if self.settings_page.is_none() {
                     self.composer_focus_pending = true;
@@ -1788,9 +1790,9 @@ impl Waku {
             .filter(|host| host.key != waku_client::hosts::HostKey::Local)
             .filter(|host| !self.host_disconnected.contains(&host.key))
             .filter(|host| {
-                self.host_catalogs
-                    .get(&host.key)
-                    .is_none_or(|catalog| catalog.checked_at.is_none() && catalog.pending.is_empty())
+                self.host_catalogs.get(&host.key).is_none_or(|catalog| {
+                    catalog.checked_at.is_none() && catalog.pending.is_empty()
+                })
             })
             .map(|host| host.key.clone())
             .collect::<Vec<_>>();

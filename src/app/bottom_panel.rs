@@ -562,6 +562,15 @@ impl Waku {
                             })
                             .child(SharedString::from(label.clone())),
                     )
+                    .when_some(terminal.failed_exit_code(), |tab, code| {
+                        tab.child(
+                            div()
+                                .flex_none()
+                                .text_size(sp(11.0))
+                                .text_color(theme.danger)
+                                .child(tr!("terminal.exit_code", code = code)),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!(
@@ -1005,6 +1014,11 @@ impl Waku {
         )
         .detach();
         Self::show_terminal_notices(&terminal, cx);
+        cx.subscribe(
+            &terminal,
+            |_, _, _: &crate::terminal::TerminalCommandStatusChanged, cx| cx.notify(),
+        )
+        .detach();
         terminal
     }
 

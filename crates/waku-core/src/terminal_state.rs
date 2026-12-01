@@ -211,6 +211,9 @@ impl ShadowEmulator {
         for flags in &self.modes.keyboard {
             let _ = write!(data, "\x1b[>{flags}u");
         }
+        if self.modes.win32_input {
+            data.extend_from_slice(b"\x1b[?9001h");
+        }
         if let Some(title) = &self.shared.lock().title {
             data.extend_from_slice(b"\x1b]2;");
             data.extend_from_slice(title.as_bytes());
@@ -807,7 +810,8 @@ fn find_alt_screen_enter(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Tracks kitty keyboard stack, cwd OSCs, and full resets that `Term` keeps
-/// private or ignores.
+/// private or ignores, plus ConPTY's win32-input-mode request, which no
+/// emulator mode records.
 #[derive(Default)]
 struct RecoveryModes {
     keyboard: Vec<u16>,
@@ -815,12 +819,22 @@ struct RecoveryModes {
     alternate: bool,
     cwd_osc: Option<Vec<u8>>,
     reset_seen: bool,
+    /// ConPTY sent `CSI ? 9001 h` once at startup and never repeats it, so
+    /// a reconstructed screen must, or the desktop falls back to keys that
+    /// lose Shift+Enter. A program's RIS does not reset ConPTY's own mode.
+    win32_input: bool,
 }
 
 impl Perform for RecoveryModes {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         if ignore {
             return;
+        }
+        if intermediates == b"?"
+            && matches!(action, 'h' | 'l')
+            && params.iter().any(|p| p.first() == Some(&9001))
+        {
+            self.win32_input = action == 'h';
         }
         if intermediates == b"?"
             && matches!(action, 'h' | 'l')
@@ -1033,6 +1047,20 @@ mod tests {
         let snapshot = state.snapshot(Some(u64::MAX));
         assert!(snapshot.data.windows(8).any(|b| b == b"\x1b[?1049h"));
         assert!(snapshot.data.ends_with(b"\x1b[>3u"));
+    }
+
+    #[test]
+    fn reconstructed_snapshot_keeps_conpty_win32_input_mode_across_resets() {
+        let mut state = TerminalState::new(80, 24);
+        // ConPTY's one-time request, then a program's full reset.
+        state.append(b"\x1b[?9001h\x1b[?1004hprompt\x1bc$ ");
+        let snapshot = state.snapshot(None);
+        assert!(snapshot.reset);
+        assert!(snapshot.data.windows(8).any(|b| b == b"\x1b[?9001h"));
+
+        state.append(b"\x1b[?9001l");
+        let snapshot = state.snapshot(None);
+        assert!(!snapshot.data.windows(8).any(|b| b == b"\x1b[?9001h"));
     }
 
     #[test]

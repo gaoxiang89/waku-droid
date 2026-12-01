@@ -112,6 +112,7 @@ actions!(
         CopySelection,
         OpenFind,
         OpenFindReplace,
+        FindInTerminal,
         CloseFind,
         FindNext,
         FindPrevious,
@@ -220,7 +221,9 @@ impl WakuApplicationExt for Application {
 
 pub fn run(startup_open: Option<crate::cli::StartupOpenRequest>) {
     let daemon = crate::daemon::start_process().unwrap_or_else(|error| {
-        crate::platform::report_startup_error(&format!("Failed to start Narel daemon:\n\n{error:#}"))
+        crate::platform::report_startup_error(&format!(
+            "Failed to start Narel daemon:\n\n{error:#}"
+        ))
     });
     gpui_platform::application()
         .with_assets(crate::assets::Assets)
@@ -331,6 +334,21 @@ pub fn run(startup_open: Option<crate::cli::StartupOpenRequest>) {
                 // remains find-in-page on Linux/Windows while Cmd-F keeps the
                 // native behavior on macOS.
                 KeyBinding::new("secondary-f", OpenFind, Some("Waku > TextInput")),
+                // Find in the focused terminal. Off macOS, Ctrl-F belongs to
+                // the shell (readline forward-char), so the terminal takes
+                // Ctrl-Shift-F as Windows Terminal does. Inside the terminal's
+                // own find field, the primary chord re-selects the query
+                // instead of opening the transcript's find bar.
+                KeyBinding::new(
+                    if cfg!(target_os = "macos") {
+                        "cmd-f"
+                    } else {
+                        "ctrl-shift-f"
+                    },
+                    FindInTerminal,
+                    Some("Terminal"),
+                ),
+                KeyBinding::new("secondary-f", FindInTerminal, Some("Terminal > TextInput")),
                 KeyBinding::new("secondary-alt-f", OpenFindReplace, Some("Waku")),
                 KeyBinding::new("secondary-g", FindNext, Some("Waku")),
                 KeyBinding::new("secondary-shift-g", FindPrevious, Some("Waku")),
