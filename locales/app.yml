@@ -1863,6 +1863,12 @@ git_graph.menu.reset_hard:
   en: Hard — discard all changes…
 git_graph.menu.reset_confirm:
   en: Reset
+git_graph.menu.commit:
+  en: Commit…
+git_graph.menu.stage_all:
+  en: Stage all changes
+git_graph.menu.unstage_all:
+  en: Unstage all changes
 git_graph.menu.stash:
   en: Stash all changes
 git_graph.menu.stash_pop:
@@ -1983,6 +1989,10 @@ git_graph.done.fetched:
   en: Fetched from remote
 git_graph.done.pulled:
   en: Pulled latest changes
+git_graph.done.staged_all:
+  en: All changes staged
+git_graph.done.unstaged_all:
+  en: All changes unstaged
 git_graph.done.file_staged:
   en: "Staged %{name}"
 git_graph.done.file_unstaged:

@@ -264,6 +264,8 @@ pub enum GitGraphAction {
     Pull,
     Stash,
     StashPop,
+    StageAll,
+    UnstageAll,
     StageFile {
         path: String,
     },

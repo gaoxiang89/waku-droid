@@ -938,6 +938,9 @@ git_graph.menu.reset_soft: Soft — インデックスと作業ツリーを保�
 git_graph.menu.reset_mixed: Mixed — 作業ツリーを保持
 git_graph.menu.reset_hard: Hard — すべての変更を破棄…
 git_graph.menu.reset_confirm: リセット
+git_graph.menu.commit: コミット…
+git_graph.menu.stage_all: すべての変更をステージ
+git_graph.menu.unstage_all: すべてのステージを解除
 git_graph.menu.stash: すべての変更をスタッシュ
 git_graph.menu.stash_pop: 最新のスタッシュを適用して削除（Pop）
 git_graph.menu.open_file: ファイルを開く
@@ -998,6 +1001,8 @@ git_graph.done.stashed: 変更をスタッシュしました
 git_graph.done.stash_popped: スタッシュを適用しました
 git_graph.done.fetched: リモートからフェッチしました
 git_graph.done.pulled: 最新の変更をプルしました
+git_graph.done.staged_all: すべての変更をステージしました
+git_graph.done.unstaged_all: すべてのステージを解除しました
 git_graph.done.file_staged: "%{name} をステージしました"
 git_graph.done.file_unstaged: "%{name} のステージを解除しました"
 git_graph.done.file_discarded: "%{name} の変更を破棄しました"

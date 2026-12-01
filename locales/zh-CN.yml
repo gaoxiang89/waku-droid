@@ -901,6 +901,9 @@ git_graph.menu.reset_soft: Soft — 保留暂存区和工作区
 git_graph.menu.reset_mixed: Mixed — 保留工作区
 git_graph.menu.reset_hard: Hard — 丢弃所有改动…
 git_graph.menu.reset_confirm: 重置
+git_graph.menu.commit: 提交…
+git_graph.menu.stage_all: 暂存全部改动
+git_graph.menu.unstage_all: 取消暂存全部改动
 git_graph.menu.stash: 储藏（Stash）全部改动
 git_graph.menu.stash_pop: 弹出最近储藏（Stash Pop）
 git_graph.menu.open_file: 打开文件
@@ -961,6 +964,8 @@ git_graph.done.stashed: 改动已储藏
 git_graph.done.stash_popped: 已恢复并移除储藏
 git_graph.done.fetched: 已从远程获取
 git_graph.done.pulled: 已拉取最新更改
+git_graph.done.staged_all: 已暂存全部改动
+git_graph.done.unstaged_all: 已取消暂存全部改动
 git_graph.done.file_staged: "已暂存 %{name}"
 git_graph.done.file_unstaged: "已取消暂存 %{name}"
 git_graph.done.file_discarded: "已丢弃 %{name} 的更改"

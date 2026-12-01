@@ -1388,6 +1388,9 @@ impl Waku {
 
     pub(super) fn git_graph_uncommitted_menu(weak: WeakEntity<Waku>) -> Vec<MenuItem> {
         let view = weak.clone();
+        let commit = weak.clone();
+        let stage_all = weak.clone();
+        let unstage_all = weak.clone();
         let stash = weak.clone();
         let stash_pop = weak.clone();
         let discard = weak;
@@ -1399,6 +1402,22 @@ impl Waku {
                 });
             })
             .icon("icons/file-diff.svg"),
+            MenuItem::new(tr!("git_graph.menu.commit"), move |window, cx| {
+                let _ = commit.update(cx, |this, cx| this.open_commit_dialog(window, cx));
+            })
+            .icon("icons/git-commit-horizontal.svg"),
+            MenuItem::new(tr!("git_graph.menu.stage_all"), move |_, cx| {
+                let _ = stage_all.update(cx, |this, cx| {
+                    this.run_git_graph_action(GitGraphAction::StageAll, cx)
+                });
+            })
+            .icon("icons/plus.svg"),
+            MenuItem::new(tr!("git_graph.menu.unstage_all"), move |_, cx| {
+                let _ = unstage_all.update(cx, |this, cx| {
+                    this.run_git_graph_action(GitGraphAction::UnstageAll, cx)
+                });
+            })
+            .icon("icons/x.svg"),
             MenuItem::Separator,
             MenuItem::new(tr!("git_graph.menu.stash"), move |_, cx| {
                 let _ = stash.update(cx, |this, cx| {
@@ -1883,6 +1902,8 @@ fn action_success_message(action: &GitGraphAction) -> String {
         GitGraphAction::Pull => tr!("git_graph.done.pulled"),
         GitGraphAction::Stash => tr!("git_graph.done.stashed"),
         GitGraphAction::StashPop => tr!("git_graph.done.stash_popped"),
+        GitGraphAction::StageAll => tr!("git_graph.done.staged_all"),
+        GitGraphAction::UnstageAll => tr!("git_graph.done.unstaged_all"),
         GitGraphAction::StageFile { path } => {
             tr!("git_graph.done.file_staged", name = path.clone())
         }
