@@ -900,6 +900,9 @@ git_graph.error: Git グラフを読み取れませんでした
 git_graph.refresh: 更新
 git_graph.fetch: フェッチ
 git_graph.pull: プル
+git_graph.group.staged: "ステージ済みの変更（%{count}）"
+git_graph.group.changes: "変更（%{count}）"
+git_graph.commit_tooltip: 変更をコミット（ステージ済みがあればそれのみ、なければすべて）
 git_graph.staged_badge: ステージ済
 git_graph.unstaged_badge: 未ステージ
 git_graph.search: コミットを絞り込む

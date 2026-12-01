@@ -218,7 +218,13 @@ impl Waku {
                 };
                 dialog.snapshot_loading = false;
                 match result {
-                    Ok(snapshot) => dialog.snapshot = snapshot,
+                    Ok(snapshot) => {
+                        // Staging is the file selection: honor an existing
+                        // index, and only sweep in the working tree when
+                        // nothing was staged on purpose.
+                        dialog.include_unstaged = !snapshot.has_staged;
+                        dialog.snapshot = snapshot;
+                    }
                     Err(error) => dialog.error = Some(error),
                 }
                 cx.notify();

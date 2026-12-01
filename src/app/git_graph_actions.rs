@@ -24,6 +24,13 @@ const MAX_INLINE_LINES: usize = 800;
 /// file list so its uniform item height cannot drift from the painted row.
 pub(super) const FILE_ROW_HEIGHT: f32 = 30.0;
 
+/// Which half of the index an uncommitted file row belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StageGroup {
+    Staged,
+    Changes,
+}
+
 actions!(
     waku_git_graph_dialog,
     [ConfirmGitGraphDialog, DismissGitGraphDialog]
@@ -469,12 +476,31 @@ impl Waku {
 
         let files: Result<Option<Vec<GitGraphFile>>, String> = match &spec {
             GitDiffSpec::Uncommitted => {
+                let commit_button = self.git_graph_action_button(
+                    "git-graph-commit-button".to_owned(),
+                    Some("icons/git-commit-horizontal.svg"),
+                    Some(tr!("git_graph.menu.commit")),
+                    tr!("git_graph.commit_tooltip"),
+                    theme,
+                    cx,
+                    |this, window, cx| this.open_commit_dialog(window, cx),
+                );
                 body = body.child(
                     div()
-                        .text_size(sp(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child(tr!("git_graph.uncommitted")),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(sp(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(tr!("git_graph.uncommitted")),
+                        )
+                        .child(commit_button),
                 );
                 Ok(Some(snapshot.uncommitted.clone()))
             }
@@ -689,18 +715,14 @@ impl Waku {
                 .text_color(theme.text_tertiary)
                 .child(tr!("git_graph.no_files"));
         }
-        let uncommitted = matches!(spec, GitDiffSpec::Uncommitted);
+        if matches!(spec, GitDiffSpec::Uncommitted) {
+            return self.render_git_graph_uncommitted_files(scope, spec, files, theme, cx);
+        }
         let mut list = div().flex().flex_col().gap(px(1.0)).min_w_0();
         for (position, file) in files.iter().enumerate() {
             let open = self.git_graph_ui.expanded.contains(&file.path);
-            list = list.child(self.render_git_graph_file_row(
-                position,
-                file,
-                open,
-                uncommitted,
-                theme,
-                cx,
-            ));
+            list =
+                list.child(self.render_git_graph_file_row(position, file, open, None, theme, cx));
             if open {
                 let diff = self.git_graph_file_diff(scope, spec, file, cx);
                 list = list.child(self.render_git_graph_inline_diff(position, diff, theme));
@@ -714,10 +736,11 @@ impl Waku {
         position: usize,
         file: &GitGraphFile,
         open: bool,
-        uncommitted: bool,
+        group: Option<StageGroup>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let uncommitted = group.is_some();
         let color = match file.status {
             waku_client::git::GitGraphFileStatus::Added => theme.success,
             waku_client::git::GitGraphFileStatus::Deleted => theme.danger,
@@ -729,20 +752,19 @@ impl Waku {
             Some(old) => format!("{old} → {}", file.path),
             None => file.path.clone(),
         };
-        let stage_badge = if uncommitted && file.staged && file.unstaged {
-            Some((
-                format!(
-                    "{} · {}",
-                    tr!("git_graph.staged_badge"),
-                    tr!("git_graph.unstaged_badge")
-                ),
-                theme.warning,
-            ))
-        } else if uncommitted && file.staged {
-            Some((tr!("git_graph.staged_badge"), theme.success))
-        } else {
-            None
+        // Inside a group the other half of a partially staged file is the only
+        // thing the group heading does not already say.
+        let stage_badge = match group {
+            Some(StageGroup::Staged) if file.unstaged => {
+                Some((tr!("git_graph.unstaged_badge"), theme.warning))
+            }
+            Some(StageGroup::Changes) if file.staged => {
+                Some((tr!("git_graph.staged_badge"), theme.success))
+            }
+            _ => None,
         };
+        let row_actions =
+            group.map(|group| self.git_graph_file_row_actions(position, file, group, theme, cx));
         let focus = self.transcript_control_focus(format!("git-graph-file-{position}"), cx);
         let click_path = file.path.clone();
         let key_path = file.path.clone();
@@ -810,6 +832,7 @@ impl Waku {
                         .child(badge),
                 )
             })
+            .when_some(row_actions, |element, actions| element.child(actions))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_git_graph_file(click_path.clone(), cx);
             }))
@@ -835,6 +858,242 @@ impl Waku {
         .into_any_element()
     }
 
+    /// The uncommitted list split the way an index works: what the next commit
+    /// will contain, then what it will not. A partially staged file is listed
+    /// in both groups, and its diff opens under the first.
+    fn render_git_graph_uncommitted_files(
+        &mut self,
+        scope: &PanelScope,
+        spec: &GitDiffSpec,
+        files: &[GitGraphFile],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let staged = files.iter().filter(|file| file.staged).collect::<Vec<_>>();
+        let changes = files
+            .iter()
+            .filter(|file| !file.staged || file.unstaged)
+            .collect::<Vec<_>>();
+        let mut column = div().flex().flex_col().gap(px(6.0)).min_w_0();
+        let mut diff_shown = HashSet::new();
+        let mut position = 0;
+        for (group, members) in [(StageGroup::Staged, staged), (StageGroup::Changes, changes)] {
+            if members.is_empty() {
+                continue;
+            }
+            column =
+                column.child(self.render_git_graph_group_header(group, members.len(), theme, cx));
+            let mut list = div().flex().flex_col().gap(px(1.0)).min_w_0();
+            for file in members {
+                let open = self.git_graph_ui.expanded.contains(&file.path);
+                list = list.child(self.render_git_graph_file_row(
+                    position,
+                    file,
+                    open,
+                    Some(group),
+                    theme,
+                    cx,
+                ));
+                if open && diff_shown.insert(file.path.clone()) {
+                    let diff = self.git_graph_file_diff(scope, spec, file, cx);
+                    list = list.child(self.render_git_graph_inline_diff(position, diff, theme));
+                }
+                position += 1;
+            }
+            column = column.child(list);
+        }
+        column
+    }
+
+    fn render_git_graph_group_header(
+        &self,
+        group: StageGroup,
+        count: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (title, button) = match group {
+            StageGroup::Staged => (
+                tr!("git_graph.group.staged", count = count),
+                self.git_graph_action_button(
+                    "git-graph-unstage-all".to_owned(),
+                    Some("icons/minus.svg"),
+                    None,
+                    tr!("git_graph.menu.unstage_all"),
+                    theme,
+                    cx,
+                    |this, _, cx| this.run_git_graph_action(GitGraphAction::UnstageAll, cx),
+                ),
+            ),
+            StageGroup::Changes => (
+                tr!("git_graph.group.changes", count = count),
+                self.git_graph_action_button(
+                    "git-graph-stage-all".to_owned(),
+                    Some("icons/plus.svg"),
+                    None,
+                    tr!("git_graph.menu.stage_all"),
+                    theme,
+                    cx,
+                    |this, _, cx| this.run_git_graph_action(GitGraphAction::StageAll, cx),
+                ),
+            ),
+        };
+        div()
+            .h(px(24.0))
+            .px(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(title),
+            )
+            .child(button)
+    }
+
+    fn git_graph_file_row_actions(
+        &self,
+        position: usize,
+        file: &GitGraphFile,
+        group: StageGroup,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let path = file.path.clone();
+        let mut actions = div().flex_none().flex().items_center().gap(px(2.0));
+        match group {
+            StageGroup::Staged => {
+                actions = actions.child(self.git_graph_action_button(
+                    format!("git-graph-file-{position}-unstage"),
+                    Some("icons/minus.svg"),
+                    None,
+                    tr!("git_graph.menu.unstage_file"),
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        this.run_git_graph_action(
+                            GitGraphAction::UnstageFile { path: path.clone() },
+                            cx,
+                        )
+                    },
+                ));
+            }
+            StageGroup::Changes => {
+                let discard = file.clone();
+                actions = actions
+                    .child(self.git_graph_action_button(
+                        format!("git-graph-file-{position}-discard"),
+                        Some("icons/trash.svg"),
+                        None,
+                        tr!("git_graph.menu.discard_file"),
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.open_git_graph_dialog(
+                                GitGraphDialogKind::Confirm {
+                                    title: tr!("git_graph.dialog.discard_file_title"),
+                                    message: tr!(
+                                        "git_graph.dialog.discard_file_message",
+                                        name = discard.path.clone()
+                                    ),
+                                    confirm: tr!("git_graph.menu.discard_confirm"),
+                                    action: GitGraphAction::DiscardFile {
+                                        path: discard.path.clone(),
+                                        old_path: discard.old_path.clone(),
+                                        untracked: discard.status
+                                            == waku_client::git::GitGraphFileStatus::Untracked,
+                                    },
+                                },
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(self.git_graph_action_button(
+                        format!("git-graph-file-{position}-stage"),
+                        Some("icons/plus.svg"),
+                        None,
+                        tr!("git_graph.menu.stage_file"),
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            this.run_git_graph_action(
+                                GitGraphAction::StageFile { path: path.clone() },
+                                cx,
+                            )
+                        },
+                    ));
+            }
+        }
+        actions
+    }
+
+    /// A focusable button for the Git Graph detail pane. Mouse and the
+    /// enter/space keys run the same closure, and neither reaches the row
+    /// that hosts the button.
+    #[allow(clippy::too_many_arguments)]
+    fn git_graph_action_button(
+        &self,
+        id: String,
+        icon_path: Option<&'static str>,
+        label: Option<String>,
+        tooltip: String,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Waku, &mut Window, &mut Context<Waku>) + Clone + 'static,
+    ) -> Stateful<Div> {
+        let focus = self.transcript_control_focus(id.clone(), cx);
+        let click = run.clone();
+        let labelled = label.is_some();
+        div()
+            .id(SharedString::from(id))
+            .track_focus(&focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .h(px(22.0))
+            .min_w(px(22.0))
+            .flex_none()
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .cursor_default()
+            .when(labelled, |element| {
+                element
+                    .px(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(sp(12.0))
+                    .text_color(theme.text)
+            })
+            .hover(|element| element.bg(theme.overlay))
+            .active(|element| element.bg(theme.overlay_strong))
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .tooltip(Tooltip::text(tooltip))
+            .when_some(icon_path, |element, path| {
+                element.child(icon(path, 13.0, theme.text_secondary))
+            })
+            .when_some(label, |element, label| element.child(label))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                click(this, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                    run(this, window, cx);
+                }
+            }))
+    }
     fn render_git_graph_inline_diff(
         &self,
         position: usize,

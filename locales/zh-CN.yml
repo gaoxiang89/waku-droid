@@ -863,6 +863,9 @@ git_graph.error: 无法读取 Git 图谱
 git_graph.refresh: 刷新
 git_graph.fetch: 获取（Fetch）
 git_graph.pull: 拉取（Pull）
+git_graph.group.staged: "已暂存的更改（%{count}）"
+git_graph.group.changes: "更改（%{count}）"
+git_graph.commit_tooltip: 提交更改（有已暂存内容时只提交已暂存，否则提交全部）
 git_graph.staged_badge: 已暂存
 git_graph.unstaged_badge: 未暂存
 git_graph.search: 筛选提交

@@ -1761,6 +1761,12 @@ git_graph.fetch:
   en: Fetch
 git_graph.pull:
   en: Pull
+git_graph.group.staged:
+  en: "Staged changes (%{count})"
+git_graph.group.changes:
+  en: "Changes (%{count})"
+git_graph.commit_tooltip:
+  en: Commit changes (staged, or all if nothing is staged)
 git_graph.staged_badge:
   en: Staged
 git_graph.unstaged_badge:

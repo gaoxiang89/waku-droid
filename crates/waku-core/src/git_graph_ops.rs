@@ -252,7 +252,18 @@ pub fn run_action(cwd: &Path, action: &GitGraphAction) -> anyhow::Result<Option<
             if has_head(cwd) {
                 run(cwd, &["reset", "-q", "HEAD", "--"])?;
             } else {
-                run(cwd, &["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", "."])?;
+                run(
+                    cwd,
+                    &[
+                        "rm",
+                        "-r",
+                        "--cached",
+                        "--quiet",
+                        "--ignore-unmatch",
+                        "--",
+                        ".",
+                    ],
+                )?;
             }
         }
         GitGraphAction::StageFile { path } => {
@@ -725,10 +736,16 @@ mod tests {
         assert!(a_entry.unstaged);
 
         run_action(&root, &GitGraphAction::StageAll).unwrap();
-        let all = crate::git_graph::inspect(&root, 10).unwrap().unwrap().uncommitted;
+        let all = crate::git_graph::inspect(&root, 10)
+            .unwrap()
+            .unwrap()
+            .uncommitted;
         assert!(all.len() == 2 && all.iter().all(|f| f.staged && !f.unstaged));
         run_action(&root, &GitGraphAction::UnstageAll).unwrap();
-        let none = crate::git_graph::inspect(&root, 10).unwrap().unwrap().uncommitted;
+        let none = crate::git_graph::inspect(&root, 10)
+            .unwrap()
+            .unwrap()
+            .uncommitted;
         assert!(none.iter().all(|f| !f.staged));
 
         run_action(&root, &GitGraphAction::Stash).unwrap();
