@@ -31,6 +31,8 @@ test("Windows packaging keeps Computer Use opt-in and cleans stale artifacts", (
   expect(installer).toContain("#if Int(HasComputerUse, 0) == 0");
   expect(installer).toContain('Name: "{app}\\cua_driver_sdk.dll"');
   expect(installer).toContain('Name: "{app}\\cua-driver-uia.exe"');
+  expect(installer).toContain('Name: "{app}\\resources\\computer-use\\pi-extension.ts"');
+  expect(installer).toContain('Name: "{app}\\resources\\computer-use\\CUA-LICENSE"');
 });
 
 test("Linux installer rejects unpublished downloads and accepts a local bundle", () => {

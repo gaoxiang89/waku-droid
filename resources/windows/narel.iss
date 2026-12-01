@@ -114,6 +114,8 @@ Type: files; Name: "{app}\narel_js_repl.exe"
 Type: files; Name: "{app}\narel_computer_use.exe"
 Type: files; Name: "{app}\cua_driver_sdk.dll"
 Type: files; Name: "{app}\cua-driver-uia.exe"
+Type: files; Name: "{app}\resources\computer-use\pi-extension.ts"
+Type: files; Name: "{app}\resources\computer-use\CUA-LICENSE"
 Type: filesandordirs; Name: "{app}\resources\skills\narel-computer-use"
 #endif
 
