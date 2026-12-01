@@ -191,6 +191,8 @@ settings.workspace_mode_chat: 对话模式（默认）
 settings.workspace_mode_terminal_first: 终端优先
 settings.switch_to_chat_mode: 切换到对话模式
 settings.switch_to_terminal_first_mode: 切换到终端优先模式
+settings.show_chat: 显示对话
+settings.show_terminal: 显示终端
 settings.theme_system: 跟随系统
 settings.theme_light: 浅色
 settings.theme_dark: 深色

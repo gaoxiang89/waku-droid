@@ -231,8 +231,7 @@ impl Waku {
         if self.commit_dialog.take().is_none() {
             return;
         }
-        let focus = self.composer_focus(cx);
-        window.focus(&focus, cx);
+        self.focus_primary_workspace(window, cx);
         cx.notify();
     }
 
@@ -510,7 +509,7 @@ impl Waku {
                             CommitAction::CommitAndPush => tr!("commit.committed_and_pushed"),
                             CommitAction::Push => tr!("commit.pushed"),
                         });
-                        dialog_was_open.then(|| waku.composer_focus(cx))
+                        dialog_was_open.then(|| waku.primary_workspace_focus(cx))
                     }
                     Err(error) => {
                         if let Some(dialog) =

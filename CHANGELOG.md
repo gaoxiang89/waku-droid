@@ -16,7 +16,7 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [0.1.65]
 
-- Open workspaces directly into the terminal: choose Terminal-first in Settings > General, from the command palette, or with the header toggle, and chat provider, billing, skill, and autocomplete probes stay deferred until chat is used
+- Open workspaces directly into the terminal from Settings > General or the command palette. The header button and Cmd/Ctrl+J only switch the current view, so showing chat, starting a task, or splitting the transcript keeps Terminal-first for the next launch. Provider, billing, skill, and autocomplete probes wait until the chat column is on screen
 - Find in the terminal with `Cmd+F` on macOS or `Ctrl+Shift+F` on Windows and Linux: search the screen and scrollback, step through matches that wrap around, and keep highlights current as output arrives
 - Surface shell-integration command results: show a failed exit code in the terminal tab, and notify when a command that ran at least ten seconds finishes while the terminal is not focused
 - Keep ConPTY's win32-input-mode after a terminal screen is reconstructed, so `Shift+Enter` and other modified keys are still delivered correctly

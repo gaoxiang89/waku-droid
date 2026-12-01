@@ -544,7 +544,7 @@ impl Waku {
                     this.session_delete_confirm = Some(SessionDeleteConfirm {
                         target: DeleteTarget::Project(project_id),
                         title: project.display_name(),
-                        row_focus: this.composer_focus(cx),
+                        row_focus: this.primary_workspace_focus(cx),
                     });
                     let focus = this.session_delete_cancel_focus.clone();
                     window.on_next_frame(move |window, _| {
@@ -1917,7 +1917,14 @@ impl Waku {
             }),
             SidebarGroup::Projectless(_) => false,
         };
-        let label_color = if empty {
+        let active_terminal_project = self.is_terminal_primary_active()
+            && matches!(
+                group,
+                SidebarGroup::Project(project_id) if self.state.selected_project == Some(project_id)
+            );
+        let label_color = if active_terminal_project {
+            theme.text
+        } else if empty {
             theme.text_tertiary
         } else {
             theme.text_secondary
@@ -1992,6 +1999,9 @@ impl Waku {
             .w_full()
             .rounded(px(6.0))
             .cursor_default()
+            .when(active_terminal_project, |style| {
+                style.bg(theme.sidebar_item_background)
+            })
             .focus_visible(|style| style.border_1().border_color(theme.accent))
             .hover(|style| style.bg(theme.sidebar_item_background))
             .active(|style| style.bg(theme.overlay_strong))
@@ -2042,7 +2052,7 @@ impl Waku {
                 )
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_sidebar_group(group, cx);
+                this.activate_or_toggle_sidebar_group(group, cx);
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "f10"
@@ -2055,7 +2065,7 @@ impl Waku {
                 }
                 match event.keystroke.key.as_str() {
                     "enter" | "space" => {
-                        this.toggle_sidebar_group(group, cx);
+                        this.activate_or_toggle_sidebar_group(group, cx);
                         cx.stop_propagation();
                     }
                     "left" if !collapsed => {
@@ -2097,6 +2107,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
+        self.show_chat_surface(true, cx);
         match group {
             SidebarGroup::Project(project_id) => self.select_project(project_id, cx),
             SidebarGroup::Projectless(project_id) => {
@@ -2170,6 +2181,17 @@ impl Waku {
         *revealed = revealed.saturating_add(SIDEBAR_PROJECT_REVEAL_BATCH);
         self.sidebar_rows_fingerprint.set(None);
         cx.notify();
+    }
+
+    fn activate_or_toggle_sidebar_group(&mut self, group: SidebarGroup, cx: &mut Context<Self>) {
+        if let SidebarGroup::Project(project_id) = group
+            && self.is_terminal_primary_active()
+            && self.state.selected_project != Some(project_id)
+        {
+            self.select_project(project_id, cx);
+            return;
+        }
+        self.toggle_sidebar_group(group, cx);
     }
 
     fn toggle_sidebar_group(&mut self, group: SidebarGroup, cx: &mut Context<Self>) {
@@ -2375,8 +2397,7 @@ impl Waku {
         if self.session_rename.take().is_none() {
             return;
         }
-        let focus = self.composer_focus(cx);
-        window.focus(&focus, cx);
+        self.focus_primary_workspace(window, cx);
         cx.notify();
     }
 
@@ -2590,22 +2611,28 @@ impl Waku {
         else {
             return div().into_any_element();
         };
-        let selected = sidebar_session_selected(
-            self.state.selected_session,
-            self.pending_session_activation
-                .map(|pending| pending.session_id),
-            session_id,
-        );
+        let terminal_primary = self.is_terminal_primary_active();
+        let selected = !terminal_primary
+            && sidebar_session_selected(
+                self.state.selected_session,
+                self.pending_session_activation
+                    .map(|pending| pending.session_id),
+                session_id,
+            );
         // Which split pane shows this task, and whether that pane has focus.
-        let split_pane = self.chat_split.as_ref().and_then(|split| {
-            if split.session_id == session_id {
-                Some((split.focused_side.other(), false))
-            } else if self.state.selected_session == Some(session_id) {
-                Some((split.focused_side, true))
-            } else {
-                None
-            }
-        });
+        let split_pane = (!terminal_primary)
+            .then(|| {
+                self.chat_split.as_ref().and_then(|split| {
+                    if split.session_id == session_id {
+                        Some((split.focused_side.other(), false))
+                    } else if self.state.selected_session == Some(session_id) {
+                        Some((split.focused_side, true))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .flatten();
         let in_unfocused_pane = split_pane.is_some_and(|(_, focused)| !focused);
         let working = matches!(
             session.status,
@@ -2809,7 +2836,7 @@ impl Waku {
                                 this.open_in_split(session_id, window, cx);
                                 cx.stop_propagation();
                             } else if !event.keystroke.modifiers.modified() {
-                                this.select_session(session_id, cx);
+                                this.open_chat_session(session_id, cx);
                                 cx.stop_propagation();
                             }
                         } else if key == "f10" && event.keystroke.modifiers.shift {
@@ -2821,7 +2848,7 @@ impl Waku {
                         if event.modifiers().secondary() {
                             this.open_in_split(session_id, window, cx);
                         } else {
-                            this.select_session(session_id, cx);
+                            this.open_chat_session(session_id, cx);
                         }
                     }))
             });
@@ -2952,13 +2979,33 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current(cx);
+        let terminal_primary = self.is_terminal_primary_active();
         let session = self.selected_session();
-        let title = session
-            .map(localized_session_title)
-            .unwrap_or_else(|| tr!("session.new_task"));
-        let agent_preset_label = session
-            .filter(|session| session.provider == ProviderKind::DeepSeek && session.has_started())
-            .and_then(|session| self.agent_preset_label_for_session(session));
+        let (title, agent_preset_label) = if terminal_primary {
+            let project_title = self
+                .selected_project()
+                .map(Project::display_name)
+                .unwrap_or_else(|| tr!("right_panel.terminal"));
+            let tab_subtitle = self.active_bottom_panel_terminal().and_then(|terminal| {
+                let terminal = terminal.read(cx);
+                let label = super::bottom_panel::bottom_panel_tab_label(
+                    terminal.title(),
+                    terminal.working_directory(),
+                );
+                (!label.is_empty() && label != project_title).then_some(label)
+            });
+            (project_title, tab_subtitle)
+        } else {
+            let title = session
+                .map(localized_session_title)
+                .unwrap_or_else(|| tr!("session.new_task"));
+            let agent_preset_label = session
+                .filter(|session| {
+                    session.provider == ProviderKind::DeepSeek && session.has_started()
+                })
+                .and_then(|session| self.agent_preset_label_for_session(session));
+            (title, agent_preset_label)
+        };
         div()
             .id("window-header")
             .h(px(WINDOW_HEADER_HEIGHT))
@@ -3058,7 +3105,7 @@ impl Waku {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .when(self.state.selected_session.is_some(), |controls| {
+                    .when(!terminal_primary && self.state.selected_session.is_some(), |controls| {
                         controls.child(self.render_chat_split_toggle(cx))
                     })
                     .child(self.render_bottom_panel_toggle(cx))

@@ -342,7 +342,7 @@ impl Waku {
         } else if self.settings_page.is_some() {
             Some(self.settings_focus.clone())
         } else {
-            Some(self.composer_focus(cx))
+            Some(self.primary_workspace_focus(cx))
         };
 
         self.task_switcher.open = true;
@@ -425,9 +425,9 @@ impl Waku {
                 .any(|session| session.id == selected && task_switcher_session_visible(session))
         {
             let was_in_settings = self.settings_page.is_some();
-            self.settings_page = None;
-            self.select_session(selected, cx);
-            if was_in_settings || self.state.selected_session != original {
+            let was_terminal_primary = self.is_terminal_primary_active();
+            self.open_chat_session(selected, cx);
+            if was_in_settings || was_terminal_primary || self.state.selected_session != original {
                 focus_after = Some(self.composer_focus(cx));
             }
         }

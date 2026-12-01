@@ -2843,6 +2843,7 @@ impl Waku {
         self.view.composer.update(cx, |composer, cx| {
             composer.replace_range(insert_at..insert_at, &format!("{separator}{block}"), cx);
         });
+        self.show_chat_surface(true, cx);
         self.composer_focus_pending = true;
         cx.notify();
     }
@@ -4254,11 +4255,22 @@ impl Waku {
         let workspace_path = self.workspace_path_for_session(session)?.to_path_buf();
         self.selected_project()
             .filter(|project| !project.is_projectless())?;
-        let branch_enabled = !session.is_busy() && !self.branch_operation_pending;
-        let planned_worktree = matches!(workspace, SessionWorkspace::NewWorktree { .. });
+        let terminal_primary = self.is_terminal_primary_active();
+        let planned_worktree =
+            !terminal_primary && matches!(workspace, SessionWorkspace::NewWorktree { .. });
+        let host = self.selected_host_key();
+        let branch_enabled = !self.branch_operation_pending
+            && if planned_worktree {
+                !session.is_busy()
+            } else {
+                !self.checkout_has_busy_session(&host, &workspace_path)
+            };
         let snapshot = self.branch_snapshot_for_workspace(&workspace_path, cx)?;
         let selected_branch = match &workspace {
             SessionWorkspace::Local => snapshot.display_branch().map(str::to_owned),
+            SessionWorkspace::NewWorktree { .. } if terminal_primary => {
+                snapshot.display_branch().map(str::to_owned)
+            }
             SessionWorkspace::NewWorktree { base_branch } => base_branch
                 .clone()
                 .or_else(|| snapshot.default_branch.clone())
@@ -4300,8 +4312,7 @@ impl Waku {
                         this.refresh_selected_branch_snapshot(cx);
                     } else {
                         this.branch_picker_mode = BranchPickerMode::Browse;
-                        let focus = this.composer_focus(cx);
-                        window.focus(&focus, cx);
+                        this.focus_primary_workspace(window, cx);
                     }
                     cx.notify();
                 });
@@ -4667,6 +4678,7 @@ impl Waku {
 
     pub(super) fn render_workspace_footer(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
+        let terminal_primary = self.is_terminal_primary_active();
         let projectless_selected = self.selected_project().is_some_and(Project::is_projectless);
         let project_name = self
             .selected_project()
@@ -4681,16 +4693,17 @@ impl Waku {
         let can_configure_workspace = self
             .selected_session()
             .is_some_and(|session| !session.has_started() && !session.is_busy());
+        let can_pick_project = terminal_primary || can_configure_workspace;
 
         let project_handle = self.project_picker_handle(ProjectPickerSite::Composer, cx);
         let project_trigger = MenuChip::new("workspace-project")
             .icon("icons/folder.svg", theme.text_tertiary)
             .label(project_name)
             .caret(false)
-            .disabled(!can_configure_workspace)
-            .selected(can_configure_workspace && project_handle.is_open())
+            .disabled(!can_pick_project)
+            .selected(can_pick_project && project_handle.is_open())
             .max_w(px(190.0));
-        let project_selector = if can_configure_workspace {
+        let project_selector = if can_pick_project {
             self.render_project_picker(
                 project_trigger,
                 &project_handle,
@@ -4716,83 +4729,111 @@ impl Waku {
         } else {
             "icons/laptop.svg"
         };
-        let workspace_label = match &workspace {
-            SessionWorkspace::Local => local_label.clone(),
-            SessionWorkspace::NewWorktree { .. } => {
-                SharedString::from(tr!("workspace.new_worktree"))
+        let worktree_selector = if terminal_primary {
+            match &workspace {
+                SessionWorkspace::Worktree { branch, .. } => Some(
+                    MenuChip::new("workspace-worktree")
+                        .icon("icons/fork.svg", theme.text_tertiary)
+                        .label(SharedString::from(branch.clone()))
+                        .caret(false)
+                        .disabled(true)
+                        .max_w(px(180.0))
+                        .into_any_element(),
+                ),
+                _ if self.remote_connection_name().is_some() => Some(
+                    MenuChip::new("workspace-worktree")
+                        .icon(local_icon, theme.text_tertiary)
+                        .label(local_label)
+                        .caret(false)
+                        .disabled(true)
+                        .max_w(px(180.0))
+                        .into_any_element(),
+                ),
+                _ => None,
             }
-            SessionWorkspace::Worktree { branch, .. } => SharedString::from(branch.clone()),
-        };
-        let workspace_icon = if workspace.is_local() {
-            local_icon
         } else {
-            "icons/fork.svg"
-        };
-        let worktree_handle = self.menu_handle("workspace-worktree", cx);
-        let worktree_trigger = MenuChip::new("workspace-worktree")
-            .icon(workspace_icon, theme.text_tertiary)
-            .label(workspace_label)
-            .caret(false)
-            .disabled(!can_configure_workspace)
-            .selected(can_configure_workspace && worktree_handle.is_open())
-            .max_w(px(180.0));
-        let worktree_selector = if can_configure_workspace {
-            let local_selected = workspace.is_local();
-            let worktree_selected = workspace.is_worktree();
-            let weak = cx.entity().downgrade();
-            dropdown_menu(
-                worktree_trigger,
-                "workspace-worktree-menu",
-                &worktree_handle,
-                MenuAlign::AboveLeft,
-                move |_| {
-                    let local = weak.clone();
-                    let worktree = weak.clone();
-                    vec![
-                        MenuItem::Header(tr!("workspace.work_in").into()),
-                        MenuItem::new(local_label.clone(), move |_, cx| {
-                            let _ = local.update(cx, |this, cx| {
-                                this.select_workspace(SessionWorkspace::Local, cx);
-                            });
-                        })
-                        .icon(local_icon)
-                        .selected(local_selected),
-                        MenuItem::new(tr!("workspace.new_worktree"), move |_, cx| {
-                            let _ = worktree.update(cx, |this, cx| {
-                                this.select_workspace(
-                                    SessionWorkspace::NewWorktree { base_branch: None },
-                                    cx,
-                                );
-                            });
-                        })
-                        .icon("icons/fork.svg")
-                        .selected(worktree_selected)
-                        .disabled(projectless_selected),
-                    ]
-                },
-            )
-        } else {
-            worktree_trigger.into_any_element()
+            let workspace_label = match &workspace {
+                SessionWorkspace::Local => local_label.clone(),
+                SessionWorkspace::NewWorktree { .. } => {
+                    SharedString::from(tr!("workspace.new_worktree"))
+                }
+                SessionWorkspace::Worktree { branch, .. } => SharedString::from(branch.clone()),
+            };
+            let workspace_icon = if workspace.is_local() {
+                local_icon
+            } else {
+                "icons/fork.svg"
+            };
+            let worktree_handle = self.menu_handle("workspace-worktree", cx);
+            let worktree_trigger = MenuChip::new("workspace-worktree")
+                .icon(workspace_icon, theme.text_tertiary)
+                .label(workspace_label)
+                .caret(false)
+                .disabled(!can_configure_workspace)
+                .selected(can_configure_workspace && worktree_handle.is_open())
+                .max_w(px(180.0));
+            Some(if can_configure_workspace {
+                let local_selected = workspace.is_local();
+                let worktree_selected = workspace.is_worktree();
+                let weak = cx.entity().downgrade();
+                dropdown_menu(
+                    worktree_trigger,
+                    "workspace-worktree-menu",
+                    &worktree_handle,
+                    MenuAlign::AboveLeft,
+                    move |_| {
+                        let local = weak.clone();
+                        let worktree = weak.clone();
+                        vec![
+                            MenuItem::Header(tr!("workspace.work_in").into()),
+                            MenuItem::new(local_label.clone(), move |_, cx| {
+                                let _ = local.update(cx, |this, cx| {
+                                    this.select_workspace(SessionWorkspace::Local, cx);
+                                });
+                            })
+                            .icon(local_icon)
+                            .selected(local_selected),
+                            MenuItem::new(tr!("workspace.new_worktree"), move |_, cx| {
+                                let _ = worktree.update(cx, |this, cx| {
+                                    this.select_workspace(
+                                        SessionWorkspace::NewWorktree { base_branch: None },
+                                        cx,
+                                    );
+                                });
+                            })
+                            .icon("icons/fork.svg")
+                            .selected(worktree_selected)
+                            .disabled(projectless_selected),
+                        ]
+                    },
+                )
+            } else {
+                worktree_trigger.into_any_element()
+            })
         };
 
         let branch_selector = self.render_branch_selector(cx);
 
-        let usage_meter = self.render_usage_meter(cx);
+        let usage_meter = (!terminal_primary)
+            .then(|| self.render_usage_meter(cx))
+            .flatten();
         div()
             .flex_none()
-            .px(px(20.0))
+            .px(px(if terminal_primary { 12.0 } else { 20.0 }))
             .pb(px(8.0))
             .pt(px(4.0))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(CONTENT_MAX_WIDTH))
-                    .mx_auto()
+                    .when(!terminal_primary, |bar| {
+                        // The chip contributes 7px, lining its icon up with the
+                        // composer's 10px padding plus the controls' 7px inset.
+                        bar.max_w(px(CONTENT_MAX_WIDTH))
+                            .mx_auto()
+                            .pl(px(10.0))
+                            .pr(px(10.0))
+                    })
                     .h(px(28.0))
-                    // The chip contributes 7px, lining its icon up with the
-                    // composer's 10px padding plus the controls' 7px inset.
-                    .pl(px(10.0))
-                    .pr(px(10.0))
                     .flex()
                     .items_center()
                     .gap(px(2.0))
@@ -4802,7 +4843,7 @@ impl Waku {
                     .text_size(sp(12.5))
                     .line_height(sp(14.0))
                     .child(project_selector)
-                    .child(worktree_selector)
+                    .children(worktree_selector)
                     .children(branch_selector)
                     .child(div().flex_1())
                     .children(usage_meter),

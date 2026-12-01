@@ -1043,7 +1043,8 @@ impl Waku {
         {
             self.select_project(project_id, cx);
         }
-        if !self.is_terminal_first_mode() || self.settings_page == Some(SettingsPage::Providers) {
+        if !self.is_terminal_primary_active() || self.settings_page == Some(SettingsPage::Providers)
+        {
             self.refresh_host_catalog(new_key.clone(), None, true);
         }
         self.start_host_task_state_sync(new_key);

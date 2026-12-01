@@ -63,8 +63,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.remote_folder_picker = None;
-        let composer_focus = self.composer_focus(cx);
-        window.focus(&composer_focus, cx);
+        self.focus_primary_workspace(window, cx);
         cx.notify();
     }
 

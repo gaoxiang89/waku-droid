@@ -15,6 +15,15 @@ fn new_task_runtime_mode(current: Option<&AgentSession>, remembered: RuntimeMode
 
 impl Waku {
     pub(crate) fn open_task_from_notification(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        self.open_chat_session(session_id, cx);
+    }
+
+    /// User-initiated navigation to a specific chat task: reveal the chat
+    /// column (without overwriting a saved Terminal-first preference) and
+    /// activate the session.
+    pub(super) fn open_chat_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        self.settings_page = None;
+        self.show_chat_surface(false, cx);
         self.select_session(session_id, cx);
     }
 
@@ -122,12 +131,17 @@ impl Waku {
             }
         }
         self.save();
-        let focus = if self.state.selected_project.is_some() {
-            self.composer_focus(cx)
+        let focus = if self.is_terminal_primary_active() {
+            self.bottom_panel_pending_terminal_focus = true;
+            None
+        } else if self.state.selected_project.is_some() {
+            Some(self.composer_focus(cx))
         } else {
-            self.onboarding_add_project_focus.clone()
+            Some(self.onboarding_add_project_focus.clone())
         };
-        window.on_next_frame(move |window, cx| window.focus(&focus, cx));
+        if let Some(focus) = focus {
+            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
+        }
         cx.notify();
         true
     }
@@ -576,7 +590,10 @@ impl Waku {
             self.ensure_right_panel_terminals(cx);
         }
         self.restore_persistent_terminals(cx);
-        if self.is_terminal_primary_active() {
+        // Same-workspace session switches share the shell already on screen.
+        // Pulling focus back to it would yank the keyboard out of the sidebar.
+        // A real workspace change swaps the terminal, so the new one takes focus.
+        if panel_scope_changed && self.is_terminal_primary_active() {
             self.bottom_panel_pending_terminal_focus = true;
         }
         if !preserve {
@@ -587,13 +604,13 @@ impl Waku {
             // finished while another session was selected could otherwise
             // retain the clean snapshot captured before its agent made edits.
             self.refresh_selected_branch_snapshot(cx);
-            if !self.is_terminal_first_mode() {
+            if !self.is_terminal_primary_active() {
                 self.on_session_activated_for_swarm(session_id, cx);
             }
-        } else if !self.is_terminal_first_mode() {
+        } else if !self.is_terminal_primary_active() {
             self.sync_antigravity_swarm_polling(cx);
         }
-        if !self.is_terminal_first_mode() {
+        if !self.is_terminal_primary_active() {
             self.refresh_composer_sources(cx);
         }
         if !preserve {
@@ -835,6 +852,9 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
+        // The new task is a composer. Show it without rewriting the
+        // terminal-first preference.
+        self.show_chat_surface(true, cx);
         let current_project = self
             .selected_project()
             .map(|project| (project.id, project.is_projectless()));
@@ -881,8 +901,9 @@ impl Waku {
             .is_some_and(|updater| updater.automatically_checks_for_updates());
         // Warm the Usage page's transcript scan while the user is still on
         // General, so clicking Usage lands on data instead of a spinner.
-        // Terminal-first mode defers this scan until the user opens Usage.
-        if !self.is_terminal_first_mode() {
+        // Defer the transcript scan while the terminal owns the center
+        // column. Opening Usage, or showing chat, starts it.
+        if !self.is_terminal_primary_active() {
             self.ensure_usage_history(false, cx);
         }
         window.focus(&self.settings_focus, cx);
@@ -927,11 +948,7 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_terminal_primary_active() {
-            self.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
-        } else {
-            self.set_bottom_panel_visible(!self.bottom_panel_visible, cx);
-        }
+        self.toggle_bottom_panel_or_center(cx);
     }
 
     pub(super) fn toggle_files_surface_action(
@@ -942,7 +959,7 @@ impl Waku {
     ) {
         self.toggle_right_panel_surface(RightPanelSurface::Files, cx);
         if !self.files_panel_visible {
-            window.focus(&self.composer_focus(cx), cx);
+            self.focus_primary_workspace(window, cx);
         }
     }
 
@@ -1282,8 +1299,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         if self.settings_page.take().is_some() {
-            let focus_handle = self.composer_focus(cx);
-            window.focus(&focus_handle, cx);
+            self.focus_primary_workspace(window, cx);
             cx.notify();
             return;
         }
@@ -1293,6 +1309,7 @@ impl Waku {
         };
         if let Some(target) = self.session_navigation.back_target() {
             self.settings_page = None;
+            self.show_chat_surface(false, cx);
             self.request_session_activation(
                 target,
                 SessionActivationTransition::Back { from: current },
@@ -1316,6 +1333,7 @@ impl Waku {
         };
         if let Some(target) = self.session_navigation.forward_target() {
             self.settings_page = None;
+            self.show_chat_surface(false, cx);
             self.request_session_activation(
                 target,
                 SessionActivationTransition::Forward { from: current },
@@ -1350,9 +1368,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
-        if self.is_terminal_first_mode() {
-            self.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
-        }
+        self.show_chat_surface(true, cx);
         self.set_bottom_panel_maximized(false, cx);
         let focus_handle = self.composer_focus(cx);
         window.focus(&focus_handle, cx);
@@ -1373,12 +1389,7 @@ impl Waku {
             return;
         }
         if self.settings_page.take().is_some() {
-            if self.is_terminal_primary_active() {
-                self.bottom_panel_pending_terminal_focus = true;
-            } else {
-                let focus_handle = self.composer_focus(cx);
-                window.focus(&focus_handle, cx);
-            }
+            self.focus_primary_workspace(window, cx);
             cx.notify();
             return;
         }
@@ -1649,7 +1660,7 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
+        if self.settings_page.is_some() || self.is_terminal_primary_active() {
             return;
         }
         if !self
@@ -2245,6 +2256,10 @@ impl Waku {
             return;
         }
         let path = normalize_project_path(path);
+        let terminal_first = self.is_terminal_first_mode();
+        if terminal_first {
+            self.chat_surface_override = false;
+        }
         if let Some(existing_id) = find_existing_project_on_host(
             &self.state.projects,
             &self.hosts.ownership,
@@ -2254,6 +2269,9 @@ impl Waku {
             &path,
         ) {
             self.select_project(existing_id, cx);
+            if terminal_first {
+                self.bottom_panel_pending_terminal_focus = true;
+            }
             return;
         }
         let project = Project::from_path(path);
@@ -2261,6 +2279,9 @@ impl Waku {
         self.hosts.ownership.projects.insert(project_id, host);
         self.state.projects.push(project);
         self.create_session_for(project_id, self.state.last_provider, cx);
+        if terminal_first {
+            self.bottom_panel_pending_terminal_focus = true;
+        }
     }
 }
 
@@ -2284,7 +2305,7 @@ pub(super) fn normalize_project_path(path: PathBuf) -> PathBuf {
     PathBuf::from(rendered)
 }
 
-fn project_paths_match(a: &Path, b: &Path) -> bool {
+pub(super) fn project_paths_match(a: &Path, b: &Path) -> bool {
     let a_raw = a.to_string_lossy();
     let b_raw = b.to_string_lossy();
     match (
@@ -2335,6 +2356,7 @@ impl Waku {
         };
         let workspace = waku_client::WorkspaceClient::for_daemon(owner.daemon.clone());
         let generation = owner.generation;
+        self.show_chat_surface(true, cx);
         if let Some(draft_id) = self
             .state
             .sessions

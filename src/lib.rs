@@ -506,8 +506,13 @@ pub(crate) fn open_main_window(
         move |window, cx| {
             crate::platform::configure_main_window_close_behavior(window, cx);
             let waku = Waku::new(window, cx, daemon, startup_open);
-            let composer_focus = waku.read(cx).composer_focus(cx);
-            window.focus(&composer_focus, cx);
+            // Terminal-first puts the shell in the center column. Focusing
+            // the composer here would land on a field that is not drawn;
+            // the first terminal frame takes focus instead.
+            if !waku.read(cx).is_terminal_primary_active() {
+                let composer_focus = waku.read(cx).composer_focus(cx);
+                window.focus(&composer_focus, cx);
+            }
             waku
         },
     )

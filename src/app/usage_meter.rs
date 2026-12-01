@@ -328,7 +328,7 @@ impl Waku {
     /// selected — an empty ring is the honest "nothing measured yet" state,
     /// and hiding it would make the control feel intermittent.
     pub(super) fn usage_meter_available(&self) -> bool {
-        self.selected_session().is_some()
+        !self.is_terminal_primary_active() && self.selected_session().is_some()
     }
 
     /// Primary modifier + U: toggle the usage panel as if its footer trigger were clicked.

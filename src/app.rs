@@ -1809,6 +1809,10 @@ pub struct Waku {
     split_divider_drag: Option<SplitDividerDrag>,
     bottom_panel_tabs_scroll_handle: ScrollHandle,
     bottom_panel_pending_tab_reveal: Option<usize>,
+    /// Runtime-only. Terminal-first stays the saved preference; this shows
+    /// the chat column until the user asks for the terminal again. Relaunch
+    /// follows `workspace_mode`.
+    chat_surface_override: bool,
     /// The panel was just opened or switched tabs; the next render moves
     /// focus into the active terminal.
     bottom_panel_pending_terminal_focus: bool,
@@ -3022,11 +3026,18 @@ impl Waku {
             // closing a browser tab drops the focused address input — and
             // with nothing focused, action availability walks only the root
             // dispatch node, so every app menu item greys out. When focus
-            // dies with its element, send it home to the composer, the way
-            // Zed's workspace refocuses itself.
+            // dies with its element, send it home to whichever column is
+            // actually on screen, the way Zed's workspace refocuses itself.
             cx.on_focus_lost(window, |this: &mut Self, window, cx| {
-                let focus = this.composer_focus(cx);
-                window.focus(&focus, cx);
+                if this.is_terminal_primary_active()
+                    && let Some(terminal) = this.active_bottom_panel_terminal()
+                {
+                    let focus = terminal.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                } else if !this.is_terminal_primary_active() {
+                    let focus = this.composer_focus(cx);
+                    window.focus(&focus, cx);
+                }
             })
             .detach();
 
@@ -3191,7 +3202,7 @@ impl Waku {
                                         this.disconnect_host(&key, cx);
                                         continue;
                                     }
-                                    if !this.is_terminal_first_mode()
+                                    if !this.is_terminal_primary_active()
                                         || this.settings_page == Some(SettingsPage::Providers)
                                     {
                                         this.refresh_host_catalog(key, None, true);
@@ -3382,7 +3393,7 @@ impl Waku {
                 loop {
                     if this
                         .update(cx, |this, cx| {
-                            if !this.is_terminal_first_mode()
+                            if !this.is_terminal_primary_active()
                                 || this.settings_page == Some(SettingsPage::Usage)
                             {
                                 this.maybe_refresh_plan_usage(cx);
@@ -3662,6 +3673,7 @@ impl Waku {
                 split_divider_drag: None,
                 bottom_panel_tabs_scroll_handle: ScrollHandle::new(),
                 bottom_panel_pending_tab_reveal: None,
+                chat_surface_override: false,
                 bottom_panel_pending_terminal_focus: false,
                 sidebar_slide: None,
                 right_panel_slide: None,
@@ -3901,13 +3913,13 @@ impl Waku {
             this.start_pending_checkpoint_captures(cx);
             this.refresh_workspace_surfaces(cx);
             this.start_workspace_watch(cx);
-            if this.is_terminal_first_mode() {
-                if this.is_terminal_primary_active() {
-                    this.bottom_panel_pending_terminal_focus = true;
-                }
+            if this.is_terminal_primary_active() {
+                this.bottom_panel_pending_terminal_focus = true;
             } else {
-                // The autocomplete indexes prefetch alongside, so typing `/` or
-                // `@` into the very first prompt already has data to draw.
+                // Chat is on screen: no project yet, or the saved mode is
+                // chat. The autocomplete indexes prefetch alongside, so
+                // typing `/` or `@` into the very first prompt already has
+                // data to draw.
                 this.refresh_composer_sources(cx);
                 this.refresh_selected_antigravity_swarm_if_relevant(cx);
                 // Re-detect providers after resolving the user's login-shell

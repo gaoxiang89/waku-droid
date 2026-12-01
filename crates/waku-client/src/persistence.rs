@@ -45,7 +45,9 @@ pub enum SidebarOrdering {
     Oldest,
 }
 
-/// Primary layout mode for the center workspace column.
+/// Saved center-column preference. A later launch opens in this mode.
+/// Showing the other column for the rest of the current session does not
+/// write a new value here.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceMode {
@@ -54,7 +56,7 @@ pub enum WorkspaceMode {
     #[default]
     Chat,
     /// The terminal fills the center column directly, deferring unused chat
-    /// provider and billing background probes until needed.
+    /// provider and billing background probes until the chat column is shown.
     TerminalFirst,
 }
 

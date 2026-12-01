@@ -27,6 +27,49 @@ fn workspace_mode_label(mode: waku_client::persistence::WorkspaceMode) -> String
     }
 }
 
+/// What the header button, `⌘J`, and the matching command do. The saved
+/// workspace mode stays put; only the column on screen changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BottomPanelToggle {
+    /// Chat is the saved mode, or there is no project to host a shell.
+    /// Show or hide the bottom drawer.
+    Drawer,
+    /// Terminal-first with a project in the center. Reveal the transcript.
+    ShowChat,
+    /// Terminal-first, transcript currently covering the center. Put the
+    /// shell back.
+    ShowTerminal,
+}
+
+/// Chat provider, billing, skill, and autocomplete probes run only while
+/// the chat column is drawn. Terminal-first with a project and no session
+/// override is the one case that defers them.
+pub(super) fn terminal_primary_active(
+    mode: waku_client::persistence::WorkspaceMode,
+    chat_surface_override: bool,
+    has_project: bool,
+) -> bool {
+    mode == waku_client::persistence::WorkspaceMode::TerminalFirst
+        && !chat_surface_override
+        && has_project
+}
+
+pub(super) fn bottom_panel_toggle_kind(
+    mode: waku_client::persistence::WorkspaceMode,
+    chat_surface_override: bool,
+    has_project: bool,
+) -> BottomPanelToggle {
+    if mode == waku_client::persistence::WorkspaceMode::TerminalFirst && has_project {
+        if chat_surface_override {
+            BottomPanelToggle::ShowTerminal
+        } else {
+            BottomPanelToggle::ShowChat
+        }
+    } else {
+        BottomPanelToggle::Drawer
+    }
+}
+
 /// The Usage page is a dashboard, not a form; it mirrors T3 Code's wide
 /// two-column layout and needs the extra room for the chart.
 const SETTINGS_USAGE_MAX_WIDTH: f32 = 1024.0;
@@ -237,12 +280,7 @@ impl Waku {
                         .child(tr!("settings.back"))
                         .on_activation(cx, |this, window, cx| {
                             this.settings_page = None;
-                            if this.is_terminal_primary_active() {
-                                this.bottom_panel_pending_terminal_focus = true;
-                            } else {
-                                let focus_handle = this.composer_focus(cx);
-                                window.focus(&focus_handle, cx);
-                            }
+                            this.focus_primary_workspace(window, cx);
                             cx.notify();
                         }),
                 ),
@@ -1732,12 +1770,139 @@ impl Waku {
             .into_any_element()
     }
 
+    pub(super) fn has_real_selected_project(&self) -> bool {
+        self.selected_project()
+            .is_some_and(|project| !project.is_projectless())
+    }
+
+    fn fallback_real_project_for_terminal(&self) -> Option<Uuid> {
+        let host = self.selected_host_key();
+        self.state
+            .sessions
+            .iter()
+            .filter(|session| {
+                !session.archived
+                    && self.hosts.ownership.session(session.id) == host
+                    && self.state.project_is_open(session.project_id)
+                    && self.state.projects.iter().any(|project| {
+                        project.id == session.project_id && !project.is_projectless()
+                    })
+            })
+            .max_by_key(|session| session.updated_at)
+            .map(|session| session.project_id)
+            .or_else(|| {
+                self.state
+                    .projects
+                    .iter()
+                    .find(|project| {
+                        !project.is_projectless()
+                            && self.state.project_is_open(project.id)
+                            && self.hosts.ownership.project(project.id) == host
+                    })
+                    .map(|project| project.id)
+            })
+    }
+
     pub(super) fn is_terminal_first_mode(&self) -> bool {
         self.state.workspace_mode == waku_client::persistence::WorkspaceMode::TerminalFirst
     }
 
-    pub(super) fn is_terminal_primary_active(&self) -> bool {
-        self.is_terminal_first_mode() && self.selected_project().is_some()
+    pub(crate) fn is_terminal_primary_active(&self) -> bool {
+        terminal_primary_active(
+            self.state.workspace_mode,
+            self.chat_surface_override,
+            self.has_real_selected_project(),
+        )
+    }
+
+    /// Focus handle for whichever surface owns the center column: the active
+    /// center terminal when mounted, otherwise the focused chat composer.
+    pub(super) fn primary_workspace_focus(&self, cx: &App) -> FocusHandle {
+        if self.is_terminal_primary_active()
+            && let Some(terminal) = self.active_bottom_panel_terminal()
+        {
+            return terminal.read(cx).focus_handle(cx);
+        }
+        self.composer_focus(cx)
+    }
+
+    /// Return keyboard focus to the active center column surface (immediately
+    /// if the terminal view is mounted, or via `bottom_panel_pending_terminal_focus`
+    /// while its layout is restoring).
+    pub(super) fn focus_primary_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_terminal_primary_active() {
+            if let Some(terminal) = self.active_bottom_panel_terminal() {
+                let focus = terminal.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                self.bottom_panel_pending_terminal_focus = false;
+            } else {
+                self.bottom_panel_pending_terminal_focus = true;
+            }
+        } else {
+            let focus = self.composer_focus(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    /// Show the transcript without changing the saved workspace mode.
+    /// `focus_composer` is for actions whose job is the prompt; a split
+    /// keeps focus on the pane it just opened.
+    pub(super) fn show_chat_surface(&mut self, focus_composer: bool, cx: &mut Context<Self>) {
+        let entering = self.is_terminal_primary_active();
+        if self.is_terminal_first_mode() {
+            self.chat_surface_override = true;
+        }
+        if entering {
+            self.set_bottom_panel_maximized(false, cx);
+            self.bottom_panel_pending_terminal_focus = false;
+            self.warm_chat_background_probes(cx);
+        }
+        if focus_composer && self.settings_page.is_none() {
+            self.composer_focus_pending = true;
+        }
+        cx.notify();
+    }
+
+    /// Put the shell back in the center column. The saved mode is unchanged.
+    pub(super) fn show_terminal_surface(&mut self, cx: &mut Context<Self>) {
+        self.chat_surface_override = false;
+        if !self.is_terminal_first_mode() {
+            cx.notify();
+            return;
+        }
+        if self.selected_project().is_some_and(Project::is_projectless)
+            && let Some(project_id) = self.fallback_real_project_for_terminal()
+        {
+            self.select_project(project_id, cx);
+        }
+        if !self.has_real_selected_project() {
+            cx.notify();
+            return;
+        }
+        self.bottom_panel_slide = None;
+        self.ensure_bottom_panel_terminal(cx);
+        self.bottom_panel_pending_terminal_focus = true;
+        cx.notify();
+    }
+
+    /// Header button and `⌘J`. Terminal-first swaps the center column.
+    /// Chat mode still opens and closes the drawer.
+    pub(super) fn toggle_bottom_panel_or_center(&mut self, cx: &mut Context<Self>) {
+        match bottom_panel_toggle_kind(
+            self.state.workspace_mode,
+            self.chat_surface_override,
+            self.has_real_selected_project(),
+        ) {
+            BottomPanelToggle::Drawer => {
+                self.set_bottom_panel_visible(!self.bottom_panel_visible, cx);
+            }
+            BottomPanelToggle::ShowChat => self.show_chat_surface(true, cx),
+            BottomPanelToggle::ShowTerminal => self.show_terminal_surface(cx),
+        }
     }
 
     pub(super) fn set_workspace_mode(
@@ -1749,10 +1914,17 @@ impl Waku {
             return;
         }
         self.state.workspace_mode = mode;
+        // The preference is now the column on screen.
+        self.chat_surface_override = false;
         match mode {
             waku_client::persistence::WorkspaceMode::TerminalFirst => {
                 self.bottom_panel_slide = None;
-                if self.selected_project().is_some() {
+                if self.selected_project().is_some_and(Project::is_projectless)
+                    && let Some(project_id) = self.fallback_real_project_for_terminal()
+                {
+                    self.select_project(project_id, cx);
+                }
+                if self.has_real_selected_project() {
                     self.ensure_bottom_panel_terminal(cx);
                     self.bottom_panel_pending_terminal_focus = true;
                 }
@@ -4368,5 +4540,42 @@ mod tests {
         assert_eq!(next_host_tab_index(0, 3, "end"), Some(2));
         assert_eq!(next_host_tab_index(0, 3, "up"), None);
         assert_eq!(next_host_tab_index(0, 0, "right"), None);
+    }
+
+    #[test]
+    fn terminal_center_stays_a_preference_until_chat_is_shown() {
+        use super::{BottomPanelToggle, bottom_panel_toggle_kind, terminal_primary_active};
+        use waku_client::persistence::WorkspaceMode;
+
+        let terminal = WorkspaceMode::TerminalFirst;
+        let chat = WorkspaceMode::Chat;
+
+        assert!(terminal_primary_active(terminal, false, true));
+        assert!(!terminal_primary_active(terminal, true, true));
+        // Projectless or missing projects fall back to chat and the drawer toggle.
+        assert!(!terminal_primary_active(terminal, false, false));
+        assert!(!terminal_primary_active(chat, false, true));
+        assert!(!terminal_primary_active(chat, true, true));
+
+        assert_eq!(
+            bottom_panel_toggle_kind(terminal, false, true),
+            BottomPanelToggle::ShowChat
+        );
+        assert_eq!(
+            bottom_panel_toggle_kind(terminal, true, true),
+            BottomPanelToggle::ShowTerminal
+        );
+        assert_eq!(
+            bottom_panel_toggle_kind(terminal, false, false),
+            BottomPanelToggle::Drawer
+        );
+        assert_eq!(
+            bottom_panel_toggle_kind(terminal, true, false),
+            BottomPanelToggle::Drawer
+        );
+        assert_eq!(
+            bottom_panel_toggle_kind(chat, false, true),
+            BottomPanelToggle::Drawer
+        );
     }
 }

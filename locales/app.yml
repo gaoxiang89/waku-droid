@@ -377,7 +377,7 @@ settings.render_math_description:
 settings.workspace_mode:
   en: Workspace mode
 settings.workspace_mode_description:
-  en: Open workspaces directly into the terminal and defer unused chat provider and billing probes
+  en: Choose the default. Open a workspace into chat, or into the terminal while unused chat provider and billing probes stay deferred
 settings.workspace_mode_chat:
   en: Chat (Default)
 settings.workspace_mode_terminal_first:
@@ -386,6 +386,10 @@ settings.switch_to_chat_mode:
   en: Switch to Chat mode
 settings.switch_to_terminal_first_mode:
   en: Switch to Terminal-first mode
+settings.show_chat:
+  en: Show chat
+settings.show_terminal:
+  en: Show terminal
 settings.theme_system:
   en: System
 settings.theme_light:

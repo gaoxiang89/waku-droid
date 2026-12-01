@@ -421,7 +421,8 @@ impl Waku {
                 .collect();
             self.bottom_panel_active_group = saved
                 .bottom_active
-                .filter(|i| *i < self.bottom_panel_terminal_groups.len());
+                .filter(|i| *i < self.bottom_panel_terminal_groups.len())
+                .or((!self.bottom_panel_terminal_groups.is_empty()).then_some(0));
             self.bottom_panel_visible = saved.bottom_visible;
             self.bottom_panel_maximized =
                 saved.bottom_maximized && !self.bottom_panel_terminal_groups.is_empty();

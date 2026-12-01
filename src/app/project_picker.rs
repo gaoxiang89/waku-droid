@@ -75,8 +75,7 @@ impl Waku {
                     this.project_picker_row_cache.borrow_mut().clear();
                     search.update(cx, |input, cx| input.clear(cx));
                 } else {
-                    let focus = this.composer_focus(cx);
-                    window.focus(&focus, cx);
+                    this.focus_primary_workspace(window, cx);
                 }
                 cx.notify();
             });
@@ -124,14 +123,14 @@ impl Waku {
         if handle.is_open() {
             self.sync_project_picker_rows(&projects);
         }
+        let include_no_project =
+            !(self.is_terminal_primary_active() && site == ProjectPickerSite::Composer);
         let actions = Rc::new(
             projects
                 .iter()
                 .map(|(project_id, _)| ProjectPickerAction::Select(*project_id))
-                .chain([
-                    ProjectPickerAction::NewProject,
-                    ProjectPickerAction::NoProject,
-                ])
+                .chain(std::iter::once(ProjectPickerAction::NewProject))
+                .chain(include_no_project.then_some(ProjectPickerAction::NoProject))
                 .collect::<Vec<_>>(),
         );
         let highlight = self
@@ -353,13 +352,15 @@ impl Waku {
                         tr!("project.new_project"),
                         false,
                     ))
-                    .child(pinned_row(
-                        ProjectPickerAction::NoProject,
-                        "project-picker-none",
-                        "icons/x.svg",
-                        tr!("project.no_project"),
-                        projectless_selected,
-                    ))
+                    .when(include_no_project, |panel| {
+                        panel.child(pinned_row(
+                            ProjectPickerAction::NoProject,
+                            "project-picker-none",
+                            "icons/x.svg",
+                            tr!("project.no_project"),
+                            projectless_selected,
+                        ))
+                    })
                     .child(div().h(px(4.0)))
                     .into_any_element()
             },
@@ -413,6 +414,10 @@ impl Waku {
         match action {
             ProjectPickerAction::Select(project_id) => {
                 if self.state.selected_project == Some(project_id) {
+                    return;
+                }
+                if self.is_terminal_primary_active() {
+                    self.select_project(project_id, cx);
                     return;
                 }
                 match site {

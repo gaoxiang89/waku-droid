@@ -4092,16 +4092,18 @@ impl Waku {
         if let Some(active) = self.right_panel_active_surface {
             self.close_right_panel_surface(active, cx);
             if self.right_panel_surfaces.is_empty() {
-                let focus_handle = self.composer_focus(cx);
-                window.focus(&focus_handle, cx);
+                self.focus_primary_workspace(window, cx);
             }
-        } else if let Some(active) = self.bottom_panel_active_group {
+        } else if (self.bottom_panel_visible || self.is_terminal_primary_active())
+            && let Some(active) = self.bottom_panel_active_group
+        {
             self.close_bottom_panel_group(active, cx);
             if self.bottom_panel_terminal_groups.is_empty() {
-                let focus_handle = self.composer_focus(cx);
-                window.focus(&focus_handle, cx);
+                self.focus_primary_workspace(window, cx);
             }
-        } else if let Some(focused_side) = self.chat_split.as_ref().map(|split| split.focused_side) {
+        } else if !self.is_terminal_primary_active()
+            && let Some(focused_side) = self.chat_split.as_ref().map(|split| split.focused_side)
+        {
             self.close_chat_pane(focused_side, cx);
         } else {
             self.close_or_hide_window(window);
@@ -4116,6 +4118,13 @@ impl Waku {
     /// then pick-a-tab round trip, and stay visible while the panel is open
     /// so they double as tab switching and as the mouse way out.
     pub(super) fn render_header_surface_buttons(&self, cx: &mut Context<Self>) -> Div {
+        let show_right_terminal = !self.is_terminal_primary_active()
+            || (!self.is_bottom_panel_maximized()
+                && self.right_panel_visible
+                && matches!(
+                    self.active_right_panel_surface(),
+                    Some(RightPanelSurface::Terminal(_))
+                ));
         div()
             .flex()
             .items_center()
@@ -4123,7 +4132,9 @@ impl Waku {
             .when(self.should_show_swarm_header_button(), |buttons| {
                 buttons.child(self.render_header_swarm_button(cx))
             })
-            .child(self.render_header_right_terminal_button(cx))
+            .when(show_right_terminal, |buttons| {
+                buttons.child(self.render_header_right_terminal_button(cx))
+            })
             .child(self.render_header_surface_button(
                 "header-git-graph-button",
                 RightPanelSurface::GitGraph,
@@ -5530,14 +5541,14 @@ impl Waku {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.set_files_panel_visible(false, cx);
-                        window.focus(&this.composer_focus(cx), cx);
+                        this.focus_primary_workspace(window, cx);
                     }))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if !event.keystroke.modifiers.modified()
                             && matches!(event.keystroke.key.as_str(), "enter" | "space")
                         {
                             this.set_files_panel_visible(false, cx);
-                            window.focus(&this.composer_focus(cx), cx);
+                            this.focus_primary_workspace(window, cx);
                             cx.stop_propagation();
                         }
                     })),
@@ -7508,8 +7519,7 @@ impl Waku {
         if self.right_panel_file_rename.take().is_none() {
             return;
         }
-        let focus = self.composer_focus(cx);
-        window.focus(&focus, cx);
+        self.focus_primary_workspace(window, cx);
         cx.notify();
     }
 

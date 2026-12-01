@@ -153,8 +153,7 @@ impl Waku {
         if let Some(previous_focus) = preview.previous_focus {
             window.focus(&previous_focus, cx);
         } else {
-            let focus = self.composer_focus(cx);
-            window.focus(&focus, cx);
+            self.focus_primary_workspace(window, cx);
         }
         cx.notify();
     }

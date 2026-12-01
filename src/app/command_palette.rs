@@ -476,7 +476,7 @@ impl Waku {
         } else if self.settings_page.is_some() {
             Some(self.settings_focus.clone())
         } else {
-            Some(self.composer_focus(cx))
+            Some(self.primary_workspace_focus(cx))
         };
 
         self.command_palette.open = true;
@@ -845,6 +845,27 @@ impl Waku {
             "collapse close fold all sidebar groups projects dates history",
             next(),
         ));
+        let bottom_toggle = super::settings::bottom_panel_toggle_kind(
+            self.state.workspace_mode,
+            self.chat_surface_override,
+            self.has_real_selected_project(),
+        );
+        let (bottom_label, bottom_icon) = match bottom_toggle {
+            super::settings::BottomPanelToggle::ShowChat => {
+                (tr!("settings.show_chat"), "icons/compose.svg")
+            }
+            super::settings::BottomPanelToggle::ShowTerminal => {
+                (tr!("settings.show_terminal"), "icons/terminal.svg")
+            }
+            super::settings::BottomPanelToggle::Drawer => (
+                tr!(if self.bottom_panel_visible {
+                    "command_palette.hide_bottom_panel"
+                } else {
+                    "command_palette.show_bottom_panel"
+                }),
+                "icons/panel-bottom.svg",
+            ),
+        };
         commands.extend([
             CommandPaletteItem::command(
                 PaletteSection::Commands,
@@ -874,15 +895,11 @@ impl Waku {
             ),
             CommandPaletteItem::command(
                 PaletteSection::Commands,
-                tr!(if self.bottom_panel_visible {
-                    "command_palette.hide_bottom_panel"
-                } else {
-                    "command_palette.show_bottom_panel"
-                }),
-                "icons/panel-bottom.svg",
+                bottom_label,
+                bottom_icon,
                 Some(crate::platform::primary_shortcut("⌘J", "Ctrl+J")),
                 PaletteAction::ToggleBottomPanel,
-                "toggle show hide bottom panel terminal shell console",
+                "toggle show hide bottom panel terminal shell console chat 终端 对话",
                 next(),
             ),
             CommandPaletteItem::command(
@@ -1769,8 +1786,7 @@ impl Waku {
             .map(|session| session.id)
         {
             self.close_command_palette(window, cx);
-            self.settings_page = None;
-            self.select_session(session_id, cx);
+            self.open_chat_session(session_id, cx);
             let focus = self.composer_focus(cx);
             window.focus(&focus, cx);
             return;
@@ -1828,8 +1844,7 @@ impl Waku {
         self.state.push_session(session);
 
         self.close_command_palette(window, cx);
-        self.settings_page = None;
-        self.select_session(session_id, cx);
+        self.open_chat_session(session_id, cx);
         let focus = self.composer_focus(cx);
         window.focus(&focus, cx);
     }
@@ -1857,8 +1872,7 @@ impl Waku {
             .map(|session| session.id)
         {
             self.close_command_palette(window, cx);
-            self.settings_page = None;
-            self.select_session(session_id, cx);
+            self.open_chat_session(session_id, cx);
             let focus = self.composer_focus(cx);
             window.focus(&focus, cx);
             return;
@@ -2052,7 +2066,7 @@ impl Waku {
                 if can_split {
                     self.open_in_split(session_id, window, cx);
                 } else {
-                    self.select_session(session_id, cx);
+                    self.open_chat_session(session_id, cx);
                     let focus = self.composer_focus(cx);
                     window.focus(&focus, cx);
                 }
@@ -2077,6 +2091,7 @@ impl Waku {
                 // came from Settings, reveal one normal app frame first so its
                 // persistent menu handle and anchor bounds are current.
                 self.settings_page = None;
+                self.show_chat_surface(true, cx);
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
                 let weak = cx.entity().downgrade();

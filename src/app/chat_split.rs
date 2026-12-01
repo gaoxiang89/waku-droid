@@ -708,6 +708,9 @@ impl Waku {
         if !self.state.project_is_open(project_id) {
             return;
         }
+        if self.is_terminal_primary_active() {
+            self.show_chat_surface(false, cx);
+        }
         if let Some(split) = self.chat_split.as_ref() {
             if split.session_id == session_id {
                 let other = split.focused_side.other();
@@ -798,6 +801,11 @@ impl Waku {
     }
 
     pub(super) fn toggle_chat_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The split is a chat layout. Bring the transcript up without
+        // changing how the next launch opens.
+        if self.is_terminal_primary_active() {
+            self.show_chat_surface(false, cx);
+        }
         if self.is_bottom_panel_maximized() {
             self.set_bottom_panel_maximized(false, cx);
             if self.chat_split.is_some() {

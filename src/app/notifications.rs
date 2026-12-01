@@ -251,7 +251,7 @@ impl Waku {
             self.dismiss_app_notification(id, cx);
         }
         match notification.target {
-            AppNotificationTarget::Session(session_id) => self.select_session(session_id, cx),
+            AppNotificationTarget::Session(session_id) => self.open_chat_session(session_id, cx),
             AppNotificationTarget::Terminal(terminal) => self.reveal_terminal(terminal, cx),
         }
     }
@@ -266,7 +266,11 @@ impl Waku {
             self.bottom_panel_active_group = Some(index);
             self.reveal_bottom_panel_tab(index);
             self.bottom_panel_pending_terminal_focus = true;
-            self.set_bottom_panel_visible(true, cx);
+            if self.is_terminal_first_mode() && self.has_real_selected_project() {
+                self.show_terminal_surface(cx);
+            } else if !self.is_terminal_primary_active() {
+                self.set_bottom_panel_visible(true, cx);
+            }
             cx.notify();
             return;
         }

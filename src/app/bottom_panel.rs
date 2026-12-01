@@ -17,10 +17,21 @@ impl Waku {
     pub(super) fn render_bottom_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
         let terminal_primary = self.is_terminal_primary_active();
-        let active = self.bottom_panel_visible || terminal_primary;
-        let needs_attention = !active && self.bottom_panel_needs_attention(cx);
+        let restore_terminal = self.is_terminal_first_mode()
+            && self.chat_surface_override
+            && self.has_real_selected_project();
+        let active = !terminal_primary && !restore_terminal && self.bottom_panel_visible;
+        let needs_attention = !terminal_primary && !active && self.bottom_panel_needs_attention(cx);
         let tooltip_label = if terminal_primary {
-            tr!("settings.switch_to_chat_mode")
+            tr!("settings.show_chat")
+        } else if restore_terminal && needs_attention {
+            format!(
+                "{} · {}",
+                tr!("settings.show_terminal"),
+                tr!("terminal.needs_attention")
+            )
+        } else if restore_terminal {
+            tr!("settings.show_terminal")
         } else if needs_attention {
             format!(
                 "{} · {}",
@@ -29,6 +40,11 @@ impl Waku {
             )
         } else {
             tr!("bottom_panel.toggle")
+        };
+        let icon_path = if terminal_primary {
+            "icons/compose.svg"
+        } else {
+            "icons/terminal.svg"
         };
         let focus = self.transcript_control_focus("toggle-bottom-panel", cx);
         div()
@@ -56,7 +72,7 @@ impl Waku {
             })
             .active(|element| element.bg(theme.overlay_strong))
             .child(icon(
-                "icons/terminal.svg",
+                icon_path,
                 14.0,
                 if active {
                     theme.text
@@ -85,21 +101,13 @@ impl Waku {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                if this.is_terminal_primary_active() {
-                    this.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
-                } else {
-                    this.set_bottom_panel_visible(!this.bottom_panel_visible, cx);
-                }
+                this.toggle_bottom_panel_or_center(cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if !event.keystroke.modifiers.modified()
                     && matches!(event.keystroke.key.as_str(), "enter" | "space")
                 {
-                    if this.is_terminal_primary_active() {
-                        this.set_workspace_mode(waku_client::persistence::WorkspaceMode::Chat, cx);
-                    } else {
-                        this.set_bottom_panel_visible(!this.bottom_panel_visible, cx);
-                    }
+                    this.toggle_bottom_panel_or_center(cx);
                     cx.stop_propagation();
                 }
             }))
@@ -161,6 +169,9 @@ impl Waku {
                     .child(self.render_bottom_panel_tab_strip(cx))
                     .child(splits)
                     .into_any_element()
+            }
+            None if !self.terminal_layouts.loaded && self.selected_workspace_path().is_some() => {
+                div().flex_1().bg(Theme::current(cx).surface).into_any_element()
             }
             None => self
                 .render_right_panel_empty_message(
@@ -742,12 +753,9 @@ impl Waku {
                                 .hover(|element| element.bg(theme.overlay))
                                 .active(|element| element.bg(theme.overlay_strong))
                                 .child(icon("icons/compose.svg", 13.0, theme.text_tertiary))
-                                .tooltip(Tooltip::text(tr!("settings.switch_to_chat_mode")))
+                                .tooltip(Tooltip::text(tr!("settings.show_chat")))
                                 .on_activation(cx, |this, _, cx| {
-                                    this.set_workspace_mode(
-                                        waku_client::persistence::WorkspaceMode::Chat,
-                                        cx,
-                                    );
+                                    this.show_chat_surface(true, cx);
                                 }),
                         )
                     })
@@ -847,7 +855,7 @@ impl Waku {
             .filter(|index| *index < self.bottom_panel_terminal_groups.len())
     }
 
-    fn active_bottom_panel_terminal(&self) -> Option<Entity<TerminalView>> {
+    pub(super) fn active_bottom_panel_terminal(&self) -> Option<Entity<TerminalView>> {
         self.bottom_panel_active_group
             .and_then(|index| self.bottom_panel_terminal_groups.get(index))
             .and_then(SplitGroup::active_or_first)
@@ -872,8 +880,11 @@ impl Waku {
             {
                 self.panel_resize_drag = None;
             }
-            let visibility_changed = !self.bottom_panel_visible;
-            self.bottom_panel_visible = true;
+            let terminal_primary = self.is_terminal_primary_active();
+            let visibility_changed = !terminal_primary && !self.bottom_panel_visible;
+            if !terminal_primary {
+                self.bottom_panel_visible = true;
+            }
             if self.bottom_panel_maximized && !visibility_changed {
                 cx.notify();
                 return;
@@ -899,7 +910,9 @@ impl Waku {
     pub(super) fn toggle_bottom_panel_maximize(&mut self, cx: &mut Context<Self>) {
         if self.is_bottom_panel_maximized() {
             self.set_bottom_panel_maximized(false, cx);
-            if self.bottom_panel_visible && self.bottom_panel_active_group.is_some() {
+            if (self.bottom_panel_visible || self.is_terminal_primary_active())
+                && self.bottom_panel_active_group.is_some()
+            {
                 self.bottom_panel_pending_terminal_focus = true;
             }
         } else {
@@ -927,7 +940,15 @@ impl Waku {
             self.reveal_bottom_panel_tab(active);
             self.bottom_panel_pending_terminal_focus = true;
         }
-        self.set_bottom_panel_visible(true, cx);
+        if self.is_terminal_first_mode()
+            && self.has_real_selected_project()
+            && self.chat_surface_override
+        {
+            self.show_terminal_surface(cx);
+        } else if !self.is_terminal_primary_active() {
+            self.set_bottom_panel_visible(true, cx);
+        }
+        self.save_terminal_layouts(cx, None);
         cx.notify();
     }
 
@@ -1380,7 +1401,11 @@ impl Waku {
                 self.bottom_panel_pending_tab_reveal = None;
                 self.bottom_panel_pending_terminal_focus = false;
                 self.bottom_panel_maximized = false;
-                self.set_bottom_panel_visible(false, cx);
+                if self.is_terminal_primary_active() {
+                    self.show_chat_surface(true, cx);
+                } else {
+                    self.set_bottom_panel_visible(false, cx);
+                }
             }
         }
         cx.notify();
@@ -1630,7 +1655,7 @@ fn active_index_after_close(
 
 /// The shell's OSC title once it sets one; the working directory's basename
 /// until then — the part that tells several terminals of one workspace apart.
-fn bottom_panel_tab_label(title: &str, working_directory: &Path) -> String {
+pub(super) fn bottom_panel_tab_label(title: &str, working_directory: &Path) -> String {
     let title = title.trim();
     if !title.is_empty() && title != tr!("right_panel.terminal") {
         return single_line_label(title);
