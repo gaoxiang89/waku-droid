@@ -14,6 +14,16 @@ Write release notes for the final product users receive, not the development
 history. When a feature is still unreleased, fold its fixes and refinements into
 the original feature bullet instead of adding separate entries for them.
 
+## [0.1.65]
+
+- Open workspaces directly into the terminal: choose Terminal-first in Settings > General, from the command palette, or with the header toggle, and chat provider, billing, skill, and autocomplete probes stay deferred until chat is used
+- Find in the terminal with `Cmd+F` on macOS or `Ctrl+Shift+F` on Windows and Linux: search the screen and scrollback, step through matches that wrap around, and keep highlights current as output arrives
+- Surface shell-integration command results: show a failed exit code in the terminal tab, and notify when a command that ran at least ten seconds finishes while the terminal is not focused
+- Keep ConPTY's win32-input-mode after a terminal screen is reconstructed, so `Shift+Enter` and other modified keys are still delivered correctly
+- Bundle the Computer Use extension and license in the opt-in Windows installer
+- Let a resident daemon exit once its terminals go idle instead of treating every open shell as live work, while capping unattended busy terminals
+- Stop the exit timeout from cutting off daemon cleanup, and replace a deferred daemon automatically when its live work finishes instead of reporting the mismatch on every launch
+
 ## [0.1.64]
 
 - Fix reopening Narel failing with "a sandboxed resident daemon is still exiting": the desktop now drains queued events and waits for the daemon's reply before closing the shutdown connection, and the daemon records the shutdown before replying, so a reset connection can no longer leave it running
