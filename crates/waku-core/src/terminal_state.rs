@@ -141,7 +141,10 @@ impl ShadowEmulator {
         };
         let config = Config {
             scrolling_history: SCROLLBACK_LINES,
-            kitty_keyboard: true,
+            // ConPTY forwards `CSI ? 0 u` to the child but discards `CSI code u`
+            // input (`\x1b[27u`), misleading TUIs into enabling Kitty keyboard
+            // mode when keys cannot arrive as `CSI u`.
+            kitty_keyboard: cfg!(unix),
             ..Default::default()
         };
         let dimensions = TerminalDimensions {
@@ -1050,6 +1053,14 @@ mod tests {
     }
 
     #[test]
+    fn kitty_keyboard_query_is_answered_only_on_unix_ptys() {
+        let mut state = TerminalState::new(80, 24);
+        state.append(b"\x1b[?u");
+        let expected: &[u8] = if cfg!(unix) { b"\x1b[?0u" } else { b"" };
+        assert_eq!(state.take_replies(), expected);
+    }
+
+    #[test]
     fn reconstructed_snapshot_keeps_conpty_win32_input_mode_across_resets() {
         let mut state = TerminalState::new(80, 24);
         // ConPTY's one-time request, then a program's full reset.
@@ -1238,9 +1249,14 @@ mod tests {
         assert!(da2.starts_with(b"\x1b[>0;") && da2.ends_with(b";1c"));
 
         state.append(b"\x1b[>5u\x1b[?u");
-        assert_eq!(state.take_replies(), b"\x1b[?5u");
+        let (push_reply, pop_reply): (&[u8], &[u8]) = if cfg!(unix) {
+            (b"\x1b[?5u", b"\x1b[?0u")
+        } else {
+            (b"", b"")
+        };
+        assert_eq!(state.take_replies(), push_reply);
         state.append(b"\x1b[<u\x1b[?u");
-        assert_eq!(state.take_replies(), b"\x1b[?0u");
+        assert_eq!(state.take_replies(), pop_reply);
 
         state.append(b"\x1b[14t\x1b[18t");
         assert_eq!(state.take_replies(), b"\x1b[4;384;640t\x1b[8;24;80t");

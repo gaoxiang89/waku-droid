@@ -1351,7 +1351,9 @@ impl TerminalSession {
             scrolling_history: TERMINAL_SCROLLBACK_LINES,
             // Agent TUIs (Codex, Claude Code) push the kitty keyboard
             // protocol to tell Shift-Enter from Enter; see `kitty_key_bytes`.
-            kitty_keyboard: true,
+            // ConPTY cannot parse `CSI code u` input, so never advertise it
+            // to a Windows host.
+            kitty_keyboard: !is_windows_terminal_target(&launcher, working_directory),
             ..Default::default()
         };
         let dimensions = TerminalDimensions { columns, rows };
@@ -3100,7 +3102,7 @@ impl TerminalView {
         // Printable input otherwise reaches its text handler; only a TUI that
         // asked for all keys as escape codes receives CSI u for text. Event
         // reporting alone does not turn text keys into key events.
-        if self.composition.is_some() {
+        if self.has_active_composition(window, cx) {
             return;
         }
         if self.error.is_some() && !keystroke.modifiers.modified() && keystroke.key == "enter" {
@@ -3274,7 +3276,7 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if self.composition.is_some() || self.search_has_focus(window, cx) {
+        if self.search_has_focus(window, cx) || self.has_active_composition(window, cx) {
             return;
         }
         let conpty = self.is_windows_target();
@@ -3289,6 +3291,42 @@ impl TerminalView {
             window.prevent_default();
             cx.stop_propagation();
         }
+    }
+
+    /// `gpui_windows` does not handle `WM_IME_ENDCOMPOSITION`, so cancelling
+    /// pre-edit with Escape or deleting its last letter can leave `composition`
+    /// populated after IMM32 has already exited composition. Check IMM32 before
+    /// dropping a real key event.
+    fn reconcile_composition_with_platform(
+        &mut self,
+        platform_composing: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composition.is_none() {
+            return false;
+        }
+        if platform_composing == Some(false) {
+            self.composition = None;
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn has_active_composition(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.composition.is_none() {
+            return false;
+        }
+        #[cfg(windows)]
+        let platform_composing = (!cfg!(test))
+            .then(|| windows_ime_has_composition_string(window))
+            .flatten();
+        #[cfg(not(windows))]
+        let platform_composing = {
+            let _ = window;
+            None
+        };
+        self.reconcile_composition_with_platform(platform_composing, cx)
     }
 
     fn search_has_focus(&self, window: &Window, cx: &App) -> bool {
@@ -3918,11 +3956,7 @@ impl TerminalView {
     }
 
     fn is_windows_target(&self) -> bool {
-        if self.launcher.is_local() {
-            cfg!(windows)
-        } else {
-            is_windows_target_path(&self.working_directory)
-        }
+        is_windows_terminal_target(&self.launcher, &self.working_directory)
     }
 
     fn paste_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -4974,6 +5008,43 @@ fn is_windows_target_path(path: &Path) -> bool {
     lexical_path::is_windows_absolute(&path.to_string_lossy())
 }
 
+fn is_windows_terminal_target(launcher: &TerminalLauncher, working_directory: &Path) -> bool {
+    if launcher.is_local() {
+        cfg!(windows)
+    } else {
+        is_windows_target_path(working_directory)
+    }
+}
+
+#[cfg(windows)]
+fn windows_ime_has_composition_string(window: &Window) -> Option<bool> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::Ime::{
+        GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    };
+
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: `hwnd` belongs to the live GPUI window on the UI thread, and
+    // any acquired `HIMC` is released before returning.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return Some(false);
+        }
+        let byte_len = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+        let _ = ImmReleaseContext(hwnd, himc);
+        Some(byte_len > 0)
+    }
+}
+
 fn is_windows_drive_colon(prefix: &str) -> bool {
     let trimmed = prefix.trim_start_matches('/');
     trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic()
@@ -5556,7 +5627,12 @@ fn win32_input_key_bytes(
     let key = keystroke.key.as_str();
     let (virtual_key, scan_code, enhanced, character): (u16, u16, bool, u32) = match key {
         "escape" => (0x1b, 0x01, false, 0x1b),
-        "enter" | "return" => (0x0d, 0x1c, false, 0x0d),
+        "enter" | "return" => (
+            0x0d,
+            0x1c,
+            false,
+            if modifiers.control { 0x0a } else { 0x0d },
+        ),
         "tab" => (0x09, 0x0f, false, 0x09),
         "backspace" => (
             0x08,
@@ -5798,7 +5874,13 @@ fn terminal_key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
             }
             .to_owned(),
         ),
-        "escape" => Some("\x1b".to_owned()),
+        "escape" => Some(
+            match only {
+                (false, true, false) => "\x1b\x1b",
+                _ => "\x1b",
+            }
+            .to_owned(),
+        ),
         "up" => Some(cursor_sequence('A', modifier, app_cursor)),
         "down" => Some(cursor_sequence('B', modifier, app_cursor)),
         "right" => Some(cursor_sequence('C', modifier, app_cursor)),
@@ -6588,6 +6670,23 @@ mod tests {
                 view.replace_and_mark_text_in_range(None, "", None, window, cx);
                 assert!(view.composition.is_none());
                 assert!(written.is_empty());
+                // Cancelled Windows IME pre-edit can leave `composition` stale when
+                // `WM_IME_ENDCOMPOSITION` is not dispatched; a platform check showing
+                // no composition string must unblock subsequent keys like Escape.
+                view.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                assert!(view.reconcile_composition_with_platform(Some(true), cx));
+                assert!(!view.reconcile_composition_with_platform(Some(false), cx));
+                assert!(view.composition.is_none());
+                view.on_key_down(
+                    &KeyDownEvent {
+                        keystroke: key("escape", None, Modifiers::default()),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(written.try_recv().unwrap(), b"\x1b");
                 // Ordinary text goes through this same path, with no duplicate key write.
                 view.on_key_down(
                     &KeyDownEvent {
@@ -7148,6 +7247,8 @@ mod tests {
         assert_eq!(bytes("enter", plain, none), Some(b"\r".to_vec()));
         assert_eq!(bytes("enter", shift, none), Some(b"\n".to_vec()));
         assert_eq!(bytes("enter", alt, none), Some(b"\x1b\r".to_vec()));
+        assert_eq!(bytes("escape", plain, none), Some(b"\x1b".to_vec()));
+        assert_eq!(bytes("escape", alt, none), Some(b"\x1b\x1b".to_vec()));
         assert_eq!(bytes("backspace", plain, none), Some(b"\x7f".to_vec()));
         assert_eq!(bytes("backspace", alt, none), Some(b"\x1b\x7f".to_vec()));
         assert_eq!(bytes("backspace", control, none), Some(b"\x08".to_vec()));
@@ -7501,7 +7602,7 @@ mod tests {
         );
         assert_eq!(
             bytes("enter", None, control).as_deref(),
-            Some("\x1b[13;28;13;1;8;1_")
+            Some("\x1b[13;28;10;1;8;1_")
         );
         assert_eq!(
             bytes("c", None, control).as_deref(),
