@@ -4662,6 +4662,7 @@ impl Waku {
         // host.
         let launcher = crate::terminal::TerminalLauncher::Daemon(self.selected_daemon().clone());
         let fallback_cwd = self.selected_workspace_path().map(Path::to_path_buf);
+        let copy_on_select = self.state.terminal_copy_on_select;
         let terminal = cx.new(|cx| {
             match id {
                 Some(id) => TerminalView::restore_with_fallback(
@@ -4679,6 +4680,7 @@ impl Waku {
                 ),
             }
             .with_can_split()
+            .with_copy_on_select(copy_on_select)
         });
         cx.subscribe(
             &terminal,

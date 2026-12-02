@@ -14,11 +14,11 @@
 
 | 维度 | 评级 | 说明 |
 | --- | --- | --- |
-| 复制 | 完整 | 平台化快捷键（含 `Ctrl+Insert`）、顶栏 `Edit` 菜单、右键菜单、全选、选区入 composer 齐全 |
+| 复制 | 完整 | 平台化快捷键（含 `Ctrl+Insert`）、选中即复制（`copy-on-select`）、顶栏 `Edit` 菜单、右键菜单、全选、选区入 composer 齐全 |
 | 粘贴（文本） | 完整 | 支持 Windows `Ctrl+V` / `Shift+Insert`、顶栏 `Edit -> Paste`、换行归一化、bracketed paste 清洗与分块上限 |
 | 粘贴（图片/文件） | 完整 | 全平台支持 BMP/TIFF→PNG 重编码、`ExternalPaths` 优先、本地路径引用与远端上传（图片 + 文件 + 目录） |
 | 跨主机（SSH/远程 daemon） | 部分 | 文本、剪贴板图片、图片文件、普通文件与目录均可贴；OSC 52 读取出于安全默认不启用 |
-| 协议兼容 | 部分 | 缺 OSC 52 读（刻意忽略）、OSC 5522、copy-on-select 等 |
+| 协议兼容 | 部分 | 缺 OSC 52 读（刻意忽略）、OSC 5522、X11 中键粘贴等 |
 | 安全性 | 良好 | 双重回放保护不污染剪贴板、bracketed paste 清洗 ESC / C1 CSI / `\x1b[201~`、禁止任意命令读系统剪贴板 |
 
 ## 覆盖矩阵
@@ -41,7 +41,7 @@
 | OSC 52 写入（程序→系统剪贴板） | 支持 | `src/terminal.rs:1112-1117`、`2567-2569` |
 | OSC 52 读取（程序←系统剪贴板） | **刻意忽略** | `src/terminal.rs:1118` |
 | Kitty 剪贴板协议（OSC 5522） | **暂不实现** | 全仓无相关实现 |
-| copy-on-select（选中即复制） | **不支持** | — |
+| copy-on-select（选中即复制，默认开启，可在设置中开关） | 支持 | `src/terminal.rs`（`on_mouse_up` / `copy_on_select`）、`src/app/settings.rs`、`crates/waku-client/src/persistence.rs` |
 | 中键粘贴（primary selection） | **不支持** | — |
 | 复制非文本内容（图形/图片） | **不支持** | `new_string` 仅文本 |
 
@@ -73,7 +73,7 @@
 
 ### 3. 可选桌面交互细节（低优先级）
 
-- `copy-on-select`（选中即复制）与 X11 中键粘贴（primary selection）当前未实现，视后续 Linux 用户反馈按需评估。
+- X11 中键粘贴（primary selection）当前未实现，视后续 Linux 用户反馈按需评估。
 - OSC 52 写入（`Event::ClipboardStore`）沿用主流终端默认无确认行为，且已受双重回放保护约束。
 
 ## 测试覆盖

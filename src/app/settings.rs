@@ -638,6 +638,50 @@ impl Waku {
                         },
                     )),
             )
+            .child(
+                div()
+                    .mt(px(15.0))
+                    .w_full()
+                    .min_h(px(60.0))
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .rounded(px(13.0))
+                    .bg(theme.raised)
+                    .flex()
+                    .items_center()
+                    .gap(px(24.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(sp(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(tr!("settings.terminal_copy_on_select")),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(5.0))
+                                    .text_size(sp(12.5))
+                                    .line_height(sp(18.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(tr!("settings.terminal_copy_on_select_description")),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        "terminal-copy-on-select-toggle",
+                        self.state.terminal_copy_on_select,
+                        false,
+                        theme,
+                        cx,
+                        {
+                            let enabled = self.state.terminal_copy_on_select;
+                            move |this, _, cx| this.set_terminal_copy_on_select(!enabled, cx)
+                        },
+                    )),
+            )
             .when(updater_available, |column| {
                 let enabled = self.automatic_updates_enabled;
                 let toggle = toggle_switch(
@@ -1983,6 +2027,32 @@ impl Waku {
         }
         self.state.render_math = enabled;
         self.remeasure_font_sized_surfaces();
+        self.save();
+        cx.notify();
+    }
+
+    fn set_terminal_copy_on_select(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.state.terminal_copy_on_select == enabled {
+            return;
+        }
+        self.state.terminal_copy_on_select = enabled;
+        for terminal in self
+            .right_panel_terminal_groups
+            .values()
+            .flat_map(SplitGroup::panes)
+            .chain(
+                self.bottom_panel_terminal_groups
+                    .iter()
+                    .flat_map(SplitGroup::panes),
+            )
+            .chain(
+                self.bottom_panel_workspace_states
+                    .values()
+                    .flat_map(|state| state.groups.iter().flat_map(SplitGroup::panes)),
+            )
+        {
+            terminal.update(cx, |terminal, _| terminal.set_copy_on_select(enabled));
+        }
         self.save();
         cx.notify();
     }

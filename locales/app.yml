@@ -209,7 +209,7 @@ settings.daemon:
 settings.computer_use:
   en: Computer Use
 settings.general_keywords:
-  en: general local projects conversations privacy updates automatic sparkle version math latex formula expression workspace mode terminal first chat
+  en: general local projects conversations privacy updates automatic sparkle version math latex formula expression workspace mode terminal first chat copy select clipboard
 settings.appearance_keywords:
   en: appearance theme system light dark language english chinese simplified font size text editor
 settings.providers_keywords:
@@ -374,6 +374,10 @@ settings.render_math:
   en: Render math expressions
 settings.render_math_description:
   en: Show formatted math in Markdown. Turn off to show LaTeX source.
+settings.terminal_copy_on_select:
+  en: Copy terminal selection
+settings.terminal_copy_on_select_description:
+  en: Automatically copy text selected in the terminal to the clipboard.
 settings.workspace_mode:
   en: Workspace mode
 settings.workspace_mode_description:

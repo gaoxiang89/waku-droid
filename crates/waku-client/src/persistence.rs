@@ -92,6 +92,10 @@ fn default_render_math() -> bool {
     true
 }
 
+fn default_terminal_copy_on_select() -> bool {
+    true
+}
+
 fn default_provider() -> ProviderKind {
     ProviderKind::Codex
 }
@@ -279,6 +283,7 @@ pub struct AppSettings {
     /// applied.
     pub code_font_size: f32,
     pub render_math: bool,
+    pub terminal_copy_on_select: bool,
     pub workspace_mode: WorkspaceMode,
     pub daemon_exposure: DaemonExposureSettings,
     /// Preferred target of the header's "open project in app" control, by
@@ -296,6 +301,7 @@ impl Default for AppSettings {
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             render_math: true,
+            terminal_copy_on_select: true,
             workspace_mode: WorkspaceMode::default(),
             daemon_exposure: DaemonExposureSettings::default(),
             open_in_app: None,
@@ -421,6 +427,8 @@ pub struct PersistedState {
     pub code_font_size: f32,
     #[serde(default = "default_render_math")]
     pub render_math: bool,
+    #[serde(default = "default_terminal_copy_on_select")]
+    pub terminal_copy_on_select: bool,
     #[serde(default)]
     pub workspace_mode: WorkspaceMode,
     #[serde(default)]
@@ -522,6 +530,7 @@ impl PersistedState {
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             render_math: true,
+            terminal_copy_on_select: true,
             workspace_mode: WorkspaceMode::default(),
             daemon_exposure: DaemonExposureSettings::default(),
             open_in_app: None,
@@ -671,6 +680,7 @@ impl PersistedState {
             ui_font_size: self.ui_font_size,
             code_font_size: self.code_font_size,
             render_math: self.render_math,
+            terminal_copy_on_select: self.terminal_copy_on_select,
             workspace_mode: self.workspace_mode,
             daemon_exposure: self.daemon_exposure.clone(),
             open_in_app: self.open_in_app.clone(),
@@ -719,6 +729,7 @@ impl PersistedState {
         self.ui_font_size = sanitized_ui_font_size(settings.ui_font_size);
         self.code_font_size = sanitized_code_font_size(settings.code_font_size);
         self.render_math = settings.render_math;
+        self.terminal_copy_on_select = settings.terminal_copy_on_select;
         self.workspace_mode = settings.workspace_mode;
         self.daemon_exposure = settings.daemon_exposure;
         self.open_in_app = settings.open_in_app;
@@ -1753,6 +1764,26 @@ mod tests {
         let mut restored = PersistedState::empty();
         restored.apply_app_settings(serde_json::from_value(settings).unwrap());
         assert!(!restored.render_math);
+    }
+
+    #[test]
+    fn terminal_copy_on_select_defaults_on_and_persists_as_an_app_preference() {
+        let defaults: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(defaults.terminal_copy_on_select);
+        let mut state = PersistedState::empty();
+        assert!(state.terminal_copy_on_select);
+        state.terminal_copy_on_select = false;
+        let settings = serde_json::to_value(state.app_settings()).unwrap();
+        assert_eq!(settings["terminal_copy_on_select"], false);
+        assert!(
+            serde_json::to_value(state.app_state())
+                .unwrap()
+                .get("terminal_copy_on_select")
+                .is_none()
+        );
+        let mut restored = PersistedState::empty();
+        restored.apply_app_settings(serde_json::from_value(settings).unwrap());
+        assert!(!restored.terminal_copy_on_select);
     }
 
     #[test]

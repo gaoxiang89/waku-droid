@@ -106,7 +106,7 @@ settings.providers: プロバイダー
 settings.usage: 使用状況
 settings.daemon: デーモン
 settings.computer_use: コンピュータ操作
-settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー アップデート 自動 バージョン 数学 数式 math latex ワークスペース モード ターミナル 優先 terminal mode chat
+settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー アップデート 自動 バージョン 数学 数式 math latex ワークスペース モード ターミナル 優先 terminal mode chat コピー 選択 クリップボード copy select clipboard
 settings.appearance_keywords: 外観 テーマ システム ライト ダーク 言語 英語 中国語 簡体字 日本語 フォント サイズ 文字 エディタ
 settings.providers_keywords: プロバイダー エージェント モデル CLI バージョン インストール 検出 antigravity agy gemini claude codex cursor opencode amp grok pi kimi droid factory
 settings.skills: スキル
@@ -189,6 +189,8 @@ settings.code_font_size: コードのフォントサイズ
 settings.code_font_size_description: ファイルエディタ、差分表示、コードブロック、ツール出力の文字サイズ
 settings.render_math: 数式を描画
 settings.render_math_description: Markdown の数式を整形して表示します。オフにすると LaTeX ソースを表示します。
+settings.terminal_copy_on_select: ターミナルの選択を自動コピー
+settings.terminal_copy_on_select_description: ターミナルでマウス選択したテキストを自動的にクリップボードへコピーします。
 settings.workspace_mode: ワークスペースモード
 settings.workspace_mode_description: 既定の開き方を選びます。チャットで開くか、ターミナルを主画面にして未使用のプロバイダーと使用量の探索を遅らせます
 settings.workspace_mode_chat: チャット（デフォルト）

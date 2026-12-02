@@ -993,6 +993,7 @@ impl Waku {
         // host.
         let launcher = crate::terminal::TerminalLauncher::Daemon(self.selected_daemon().clone());
         let fallback_cwd = self.selected_workspace_path().map(Path::to_path_buf);
+        let copy_on_select = self.state.terminal_copy_on_select;
         let terminal = cx.new(|cx| {
             match id {
                 Some(id) => TerminalView::restore_with_fallback(
@@ -1010,6 +1011,7 @@ impl Waku {
                 ),
             }
             .with_bottom_panel_tabs()
+            .with_copy_on_select(copy_on_select)
         });
         // Clicking a pane makes it the tracked one, so the tab bar's split
         // button and the pane chords act on the pane being looked at rather

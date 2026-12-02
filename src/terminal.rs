@@ -2393,6 +2393,7 @@ pub struct TerminalView {
     cursor_position: Option<(usize, usize)>,
     composition: Option<TerminalComposition>,
     selecting: bool,
+    copy_on_select: bool,
     /// Viewport `(column, row)` last sent for an active mouse-reported press
     /// or drag when the running TUI has enabled [`TermMode::MOUSE_MODE`].
     mouse_reported_cell: Option<(usize, usize)>,
@@ -2854,6 +2855,7 @@ impl TerminalView {
             cursor_position: None,
             composition: None,
             selecting: false,
+            copy_on_select: true,
             mouse_reported_cell: None,
             mouse_motion_cell: None,
             hovered_link: None,
@@ -2908,6 +2910,7 @@ impl TerminalView {
             cursor_position: None,
             composition: None,
             selecting: false,
+            copy_on_select: true,
             mouse_reported_cell: None,
             mouse_motion_cell: None,
             hovered_link: None,
@@ -2940,6 +2943,16 @@ impl TerminalView {
         self.bottom_panel_tabs = true;
         self.can_split = true;
         self
+    }
+
+    /// Copy text selected with the mouse to the clipboard on release.
+    pub fn with_copy_on_select(mut self, enabled: bool) -> Self {
+        self.copy_on_select = enabled;
+        self
+    }
+
+    pub(crate) fn set_copy_on_select(&mut self, enabled: bool) {
+        self.copy_on_select = enabled;
     }
 
     pub fn working_directory(&self) -> &Path {
@@ -3840,8 +3853,12 @@ impl TerminalView {
         }
     }
 
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.selecting = false;
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let finished_selection = if event.button == MouseButton::Left {
+            std::mem::replace(&mut self.selecting, false)
+        } else {
+            false
+        };
         self.mouse_motion_cell = None;
         if let Some(last_cell) = self.mouse_reported_cell.take()
             && let Some(button) = mouse_button_code(event.button)
@@ -3855,6 +3872,9 @@ impl TerminalView {
             {
                 session.write(bytes);
             }
+        }
+        if finished_selection && self.copy_on_select {
+            self.copy_selection(cx);
         }
     }
 
@@ -6600,6 +6620,7 @@ mod tests {
                 cursor_position: Some((2, 3)),
                 composition: None,
                 selecting: false,
+                copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
                 hovered_link: None,
@@ -6821,6 +6842,7 @@ mod tests {
                 cursor_position: Some((2, 3)),
                 composition: None,
                 selecting: false,
+                copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
                 hovered_link: None,
@@ -8738,6 +8760,7 @@ mod tests {
                 cursor_position: None,
                 composition: None,
                 selecting: false,
+                copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
                 hovered_link: None,
@@ -8877,6 +8900,7 @@ mod tests {
                 cursor_position: None,
                 composition: None,
                 selecting: false,
+                copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
                 hovered_link: None,
@@ -8932,6 +8956,259 @@ mod tests {
         cx.update(|_, cx| {
             let copied = cx.read_from_clipboard().and_then(|item| item.text());
             assert_eq!(copied.as_deref().map(str::trim_end), Some("hello-terminal"));
+        });
+    }
+
+    #[gpui::test]
+    fn copy_on_select_copies_mouse_selections_without_clobbering_non_selections(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let (view, _written) = test_view_with_session(cx, 40, 6);
+            let cell_pos = |col: usize, row: usize, right_half: bool| {
+                let x_offset = if right_half { 6.0 } else { 1.0 };
+                gpui::point(
+                    px(10.0 + col as f32 * 8.0 + x_offset),
+                    px(20.0 + row as f32 * TERMINAL_CELL_HEIGHT + 4.0),
+                )
+            };
+
+            view.update(cx, |view, cx| {
+                view.grid_bounds.set(Some(Bounds::new(
+                    gpui::point(px(10.0), px(20.0)),
+                    gpui::size(px(320.0), px(6.0 * TERMINAL_CELL_HEIGHT)),
+                )));
+                feed_view(view, b"alpha beta gamma\r\nsecond line");
+
+                // 1. Drag-selecting copies on left mouse release and preserves the selection.
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(0, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: cell_pos(4, 0, true),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(4, 0, true),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(view.selected_text().as_deref(), Some("alpha"));
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("alpha")
+            );
+
+            // 2. Right-clicking while text is selected must not overwrite the clipboard.
+            cx.write_to_clipboard(ClipboardItem::new_string("external-clip".to_string()));
+            view.update(cx, |view, cx| {
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Right,
+                        position: cell_pos(1, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Right,
+                        position: cell_pos(1, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("external-clip")
+            );
+
+            // 3. A bare single click clears the selection without touching the clipboard.
+            view.update(cx, |view, cx| {
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(2, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(2, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.selected_text().is_none());
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("external-clip")
+            );
+
+            // 4. Double-click selects a word and copies it on release.
+            view.update(cx, |view, cx| {
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(7, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 2,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(7, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 2,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("beta")
+            );
+
+            // 5. Shift+click extends the existing selection and copies the updated range.
+            view.update(cx, |view, cx| {
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(15, 0, true),
+                        modifiers: Modifiers::shift(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(15, 0, true),
+                        modifiers: Modifiers::shift(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("beta gamma")
+            );
+
+            // 6. Triple-click selects the whole line and copies it on release.
+            view.update(cx, |view, cx| {
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(2, 1, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 3,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(2, 1, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 3,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref()
+                    .map(str::trim_end),
+                Some("second line")
+            );
+
+            // 7. Turning copy-on-select off leaves selection intact without updating the clipboard.
+            cx.write_to_clipboard(ClipboardItem::new_string("keep-me".to_string()));
+            view.update(cx, |view, cx| {
+                view.set_copy_on_select(false);
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(0, 0, false),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: cell_pos(4, 0, true),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: cell_pos(4, 0, true),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(view.selected_text().as_deref(), Some("alpha"));
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("keep-me")
+            );
         });
     }
 
