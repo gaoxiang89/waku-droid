@@ -14,6 +14,13 @@ Write release notes for the final product users receive, not the development
 history. When a feature is still unreleased, fold its fixes and refinements into
 the original feature bullet instead of adding separate entries for them.
 
+## [0.1.66]
+
+- Manage uncommitted work from the Git graph: staged and unstaged files are grouped, each file can be staged, unstaged, or discarded inline, and the commit button opens the dialog with staged files or with all changes when nothing is staged
+- Commit, stage all, or unstage all from the uncommitted-changes menu
+- Keep Terminal-first as a saved launch preference instead of rewriting it when you show chat, start a task, or close the last terminal tab; limit it to real projects, open chat on explicit task navigation, switch terminal workspaces from sidebar project headers, and block branch switches while a session on that checkout is busy
+- Fix Escape and modified keys on Windows when an IME is active: clear stale composition state, stop advertising the Kitty keyboard protocol to ConPTY sessions, and encode `Ctrl+Enter` and `Alt+Escape` correctly
+
 ## [0.1.65]
 
 - Open workspaces directly into the terminal from Settings > General or the command palette. The header button and Cmd/Ctrl+J only switch the current view, so showing chat, starting a task, or splitting the transcript keeps Terminal-first for the next launch. Provider, billing, skill, and autocomplete probes wait until the chat column is on screen
