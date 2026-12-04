@@ -62,6 +62,18 @@ impl DaemonTerminal {
         cli_bin_dir: Option<&std::path::Path>,
         remote_scope: bool,
     ) -> anyhow::Result<Self> {
+        Self::open_with_scope_and_colors(cwd, cols, rows, events, cli_bin_dir, remote_scope, None)
+    }
+
+    pub fn open_with_scope_and_colors(
+        cwd: &std::path::Path,
+        cols: u16,
+        rows: u16,
+        events: EventSink,
+        cli_bin_dir: Option<&std::path::Path>,
+        remote_scope: bool,
+        colors: Option<waku_protocol::TerminalThemeColors>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             cwd.is_dir(),
             "terminal working directory does not exist: {}",
@@ -112,7 +124,7 @@ impl DaemonTerminal {
         let job = shell_pid.and_then(|pid| crate::process_tree::KillOnCloseJob::adopt(pid).ok());
         let child = Arc::new(Mutex::new(child));
         drop(pair.slave);
-        let output = TerminalEvents::new(events, cols, rows);
+        let output = TerminalEvents::new_with_colors(events, cols, rows, colors.unwrap_or_default());
         let master = Arc::new(Mutex::new(Some(pair.master)));
         let (input, rx) = unbounded::<DaemonTerminalInput>();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -235,6 +247,9 @@ impl DaemonTerminal {
         if let Some(input) = &self.input {
             let _ = input.send(DaemonTerminalInput::Resize(size(cols, rows)));
         }
+    }
+    pub fn set_colors(&self, colors: waku_protocol::TerminalThemeColors) {
+        self.output.state.lock().set_colors(colors);
     }
     pub fn snapshot(&self, after: Option<u64>) -> waku_protocol::TerminalOutput {
         self.output.state.lock().snapshot(after)

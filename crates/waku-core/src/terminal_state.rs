@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use waku_protocol::TerminalOutput;
+use waku_protocol::{TerminalOutput, TerminalThemeColors};
 
 const REPLAY_BYTES: usize = 2 * 1024 * 1024;
 const SCROLLBACK_LINES: usize = 2000;
@@ -68,6 +68,7 @@ struct ShadowEvents {
     replies: Vec<u8>,
     title: Option<String>,
     window_size: WindowSize,
+    colors: TerminalThemeColors,
 }
 
 impl ShadowEvents {
@@ -105,8 +106,15 @@ impl EventListener for ShadowEventProxy {
             Event::ResetTitle => {
                 self.shared.lock().title = None;
             }
-            // Client renderers answer OSC 10/11/12 from their active theme.
-            Event::ColorRequest(_, _) => {}
+            // Answer OSC 4/10/11/12 locally on the daemon so high-latency SSH
+            // links never miss short CLI probe timeouts (e.g. delta, bat) and
+            // leak late replies into the pager or shell prompt.
+            Event::ColorRequest(index, formatter) => {
+                let mut shared = self.shared.lock();
+                let color = resolve_reply_color(shared.colors, index);
+                let text = formatter(color);
+                shared.push_reply(text.as_bytes());
+            }
             _ => {}
         }
     }
@@ -122,7 +130,7 @@ struct ShadowEmulator {
 }
 
 impl ShadowEmulator {
-    fn new(cols: u16, rows: u16) -> Self {
+    fn new(cols: u16, rows: u16, colors: TerminalThemeColors) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);
         let window_size = WindowSize {
@@ -135,6 +143,7 @@ impl ShadowEmulator {
             replies: Vec::new(),
             title: None,
             window_size,
+            colors,
         }));
         let proxy = ShadowEventProxy {
             shared: shared.clone(),
@@ -188,6 +197,10 @@ impl ShadowEmulator {
         }
     }
 
+    fn set_colors(&mut self, colors: TerminalThemeColors) {
+        self.shared.lock().colors = colors;
+    }
+
     fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(2);
         let rows = rows.max(1);
@@ -236,6 +249,7 @@ impl ShadowEmulator {
 pub(crate) struct TerminalState {
     cols: u16,
     rows: u16,
+    colors: TerminalThemeColors,
     shadow: ShadowEmulator,
     bytes: VecDeque<u8>,
     offset: u64,
@@ -243,13 +257,19 @@ pub(crate) struct TerminalState {
 }
 
 impl TerminalState {
+    #[cfg(test)]
     pub fn new(cols: u16, rows: u16) -> Self {
+        Self::new_with_colors(cols, rows, TerminalThemeColors::default())
+    }
+
+    pub fn new_with_colors(cols: u16, rows: u16, colors: TerminalThemeColors) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);
         Self {
             cols,
             rows,
-            shadow: ShadowEmulator::new(cols, rows),
+            colors,
+            shadow: ShadowEmulator::new(cols, rows, colors),
             bytes: VecDeque::new(),
             offset: 0,
             exited: false,
@@ -259,8 +279,13 @@ impl TerminalState {
     fn update_shadow(&mut self, op: impl FnOnce(&mut ShadowEmulator)) {
         if catch_unwind(AssertUnwindSafe(|| op(&mut self.shadow))).is_err() {
             eprintln!("waku-daemon shadow terminal emulator panicked; resetting shadow state");
-            self.shadow = ShadowEmulator::new(self.cols, self.rows);
+            self.shadow = ShadowEmulator::new(self.cols, self.rows, self.colors);
         }
+    }
+
+    pub fn set_colors(&mut self, colors: TerminalThemeColors) {
+        self.colors = colors;
+        self.shadow.set_colors(colors);
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -946,11 +971,103 @@ pub(crate) struct TerminalEvents {
     sink: EventSink,
 }
 
+fn unpack_rgb(value: u32) -> Rgb {
+    Rgb {
+        r: (value >> 16) as u8,
+        g: (value >> 8) as u8,
+        b: value as u8,
+    }
+}
+
+fn dim_rgb(color: Rgb, is_dark: bool) -> Rgb {
+    let dim = |channel: u8| {
+        if is_dark {
+            channel * 2 / 3
+        } else {
+            channel + (255 - channel) / 3
+        }
+    };
+    Rgb {
+        r: dim(color.r),
+        g: dim(color.g),
+        b: dim(color.b),
+    }
+}
+
+fn terminal_rgb(index: usize, is_dark: bool) -> Rgb {
+    const ANSI_DARK: [u32; 16] = [
+        0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, 0x666666,
+        0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
+    ];
+    const ANSI_LIGHT: [u32; 16] = [
+        0x000000, 0xc82829, 0x718c00, 0xeab700, 0x4271ae, 0x8959a8, 0x3e999f, 0xc7c7c7, 0x8e908c,
+        0xc82829, 0x718c00, 0xeab700, 0x4271ae, 0x8959a8, 0x3e999f, 0xffffff,
+    ];
+    let ansi = if is_dark { &ANSI_DARK } else { &ANSI_LIGHT };
+    let value = match index {
+        0..=15 => ansi[index],
+        16..=231 => {
+            let index = index - 16;
+            let channel = |value: usize| {
+                if value == 0 {
+                    0
+                } else {
+                    55 + value as u32 * 40
+                }
+            };
+            let red = channel(index / 36);
+            let green = channel((index / 6) % 6);
+            let blue = channel(index % 6);
+            (red << 16) | (green << 8) | blue
+        }
+        232..=255 => {
+            let value = 8 + (index as u32 - 232) * 10;
+            (value << 16) | (value << 8) | value
+        }
+        value
+            if value >= NamedColor::DimBlack as usize && value <= NamedColor::DimWhite as usize =>
+        {
+            let base = ansi[value - NamedColor::DimBlack as usize];
+            let dim = dim_rgb(unpack_rgb(base), is_dark);
+            (u32::from(dim.r) << 16) | (u32::from(dim.g) << 8) | u32::from(dim.b)
+        }
+        _ => {
+            if is_dark {
+                0xe5e5e5
+            } else {
+                0x242424
+            }
+        }
+    };
+    unpack_rgb(value)
+}
+
+fn resolve_reply_color(colors: TerminalThemeColors, index: usize) -> Rgb {
+    match index {
+        i if i == NamedColor::Foreground as usize || i == NamedColor::BrightForeground as usize => {
+            unpack_rgb(colors.foreground)
+        }
+        i if i == NamedColor::Background as usize => unpack_rgb(colors.background),
+        i if i == NamedColor::Cursor as usize => unpack_rgb(colors.cursor),
+        i if i == NamedColor::DimForeground as usize => {
+            dim_rgb(unpack_rgb(colors.foreground), colors.is_dark)
+        }
+        _ => terminal_rgb(index, colors.is_dark),
+    }
+}
+
 impl TerminalEvents {
-    pub fn new(sink: EventSink, cols: u16, rows: u16) -> Self {
+    pub fn new_with_colors(
+        sink: EventSink,
+        cols: u16,
+        rows: u16,
+        colors: TerminalThemeColors,
+    ) -> Self {
         Self {
             sink,
-            state: Arc::new(Mutex::new(TerminalState::new(cols, rows))),
+            state: Arc::new(Mutex::new(TerminalState::new_with_colors(
+                cols, rows, colors,
+            ))),
         }
     }
 
@@ -1285,9 +1402,24 @@ mod tests {
         state.append(b"\x1b[14t\x1b[18t");
         assert_eq!(state.take_replies(), b"\x1b[4;480;800t\x1b[8;30;100t");
 
-        // Palette queries belong to the client renderer, not the daemon.
+        // Daemon answers OSC 10/11/12 locally from the synced theme palette.
         state.append(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
-        assert!(state.take_replies().is_empty());
+        assert_eq!(
+            state.take_replies(),
+            b"\x1b]10;rgb:e2e2/e2e2/e2e2\x1b\\\x1b]11;rgb:1515/1515/1515\x1b\\"
+        );
+
+        state.set_colors(TerminalThemeColors {
+            is_dark: false,
+            foreground: 0x242424,
+            background: 0xffffff,
+            cursor: 0x242424,
+        });
+        state.append(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
+        assert_eq!(
+            state.take_replies(),
+            b"\x1b]10;rgb:2424/2424/2424\x07\x1b]11;rgb:ffff/ffff/ffff\x07\x1b]12;rgb:2424/2424/2424\x07"
+        );
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 /// surfaces as a broken feature instead of a version mismatch the app can
 /// repair. A client and daemon that disagree here are refused at the
 /// handshake, and the desktop replaces a stale local or remote daemon.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 pub const DAEMON_TOKEN_ENV: &str = "WAKU_DAEMON_TOKEN";
 pub const DAEMON_ADDRESS_ENV: &str = "WAKU_DAEMON_ADDRESS";
@@ -316,6 +316,8 @@ pub enum Command {
         cwd: PathBuf,
         cols: u16,
         rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colors: Option<TerminalThemeColors>,
     },
     WriteTerminal {
         #[serde(with = "base64_bytes")]
@@ -326,11 +328,16 @@ pub enum Command {
         cols: u16,
         rows: u16,
     },
+    SetTerminalColors {
+        colors: TerminalThemeColors,
+    },
     CloseTerminal,
     /// Reattach without creating or replacing a process. Output offsets are
     /// terminal-owned and independent of a transport's event sequence.
     AttachTerminal {
         after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colors: Option<TerminalThemeColors>,
     },
     ListTerminals,
     CloseSession,
@@ -567,6 +574,28 @@ pub struct TerminalInfo {
     pub exited: bool,
 }
 
+/// Active terminal surface and foreground palette used by the daemon to
+/// answer OSC 10/11/12/4 color queries locally without a client round-trip.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalThemeColors {
+    pub is_dark: bool,
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: u32,
+}
+
+impl Default for TerminalThemeColors {
+    fn default() -> Self {
+        Self {
+            is_dark: true,
+            foreground: 0xe2e2e2,
+            background: 0x151515,
+            cursor: 0xe2e2e2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalOutput {
@@ -651,7 +680,7 @@ mod tests {
 
         assert_eq!(json["type"], "forkSessionFromResponse");
         assert_eq!(json["turnCount"], 7);
-        assert_eq!(PROTOCOL_VERSION, 15);
+        assert_eq!(PROTOCOL_VERSION, 16);
     }
 
     #[test]
@@ -660,7 +689,45 @@ mod tests {
 
         assert_eq!(json["type"], "rewindSessionToMessage");
         assert_eq!(json["turnCount"], 4);
-        assert_eq!(PROTOCOL_VERSION, 15);
+        assert_eq!(PROTOCOL_VERSION, 16);
+    }
+
+    #[test]
+    fn terminal_theme_colors_commands_use_stable_camel_case_fields() {
+        let colors = TerminalThemeColors {
+            is_dark: false,
+            foreground: 0x242424,
+            background: 0xffffff,
+            cursor: 0x242424,
+        };
+        let set = serde_json::to_value(Command::SetTerminalColors { colors }).unwrap();
+        assert_eq!(set["type"], "setTerminalColors");
+        assert_eq!(set["colors"]["isDark"], false);
+        assert_eq!(set["colors"]["foreground"], 0x242424);
+        assert_eq!(set["colors"]["background"], 0xffffff);
+        assert_eq!(set["colors"]["cursor"], 0x242424);
+
+        let open_without_colors: Command = serde_json::from_value(serde_json::json!({
+            "type": "openTerminal",
+            "cwd": "/tmp",
+            "cols": 80,
+            "rows": 24,
+        }))
+        .unwrap();
+        assert!(matches!(
+            open_without_colors,
+            Command::OpenTerminal { colors: None, .. }
+        ));
+
+        let attach_without_colors: Command = serde_json::from_value(serde_json::json!({
+            "type": "attachTerminal",
+            "after": null,
+        }))
+        .unwrap();
+        assert!(matches!(
+            attach_without_colors,
+            Command::AttachTerminal { colors: None, .. }
+        ));
     }
 
     #[test]

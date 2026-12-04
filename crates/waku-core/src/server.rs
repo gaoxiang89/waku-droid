@@ -1452,6 +1452,7 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::AttachTerminal { .. }
             | Command::WriteTerminal { .. }
             | Command::ResizeTerminal { .. }
+            | Command::SetTerminalColors { .. }
             | Command::CloseTerminal
             | Command::CloseSession
             | Command::RemoveSession
@@ -1526,6 +1527,7 @@ fn run_runtime_mailbox(
             Command::AttachTerminal { .. }
                 | Command::WriteTerminal { .. }
                 | Command::ResizeTerminal { .. }
+                | Command::SetTerminalColors { .. }
                 | Command::CloseTerminal
         );
         let handled = handle_request(
@@ -3080,6 +3082,7 @@ mod tests {
                 cwd: root.clone(),
                 cols: 80,
                 rows: 24,
+                colors: None,
             };
             first.request(id, id, create()).unwrap();
             let shell = crate::command_env::default_terminal_shell();
@@ -3133,7 +3136,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(20);
             let snapshot = loop {
                 let ResponsePayload::TerminalOutput { snapshot } = second
-                    .request(id, id, Command::AttachTerminal { after: None })
+                    .request(id, id, Command::AttachTerminal { after: None, colors: None })
                     .unwrap()
                 else {
                     panic!("missing terminal snapshot")
@@ -3152,13 +3155,13 @@ mod tests {
             assert!(!snapshot.exited);
             assert!(
                 second
-                    .request(id, Uuid::new_v4(), Command::AttachTerminal { after: None })
+                    .request(id, Uuid::new_v4(), Command::AttachTerminal { after: None, colors: None })
                     .is_err()
             );
             second.request(id, id, Command::CloseTerminal).unwrap();
             assert!(
                 second
-                    .request(id, id, Command::AttachTerminal { after: None })
+                    .request(id, id, Command::AttachTerminal { after: None, colors: None })
                     .is_err()
             );
             second.disconnect();
@@ -3213,6 +3216,7 @@ mod tests {
                         cwd: root.clone(),
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 )
                 .unwrap();
@@ -3221,7 +3225,7 @@ mod tests {
             let events = second.subscribe(id, id);
             assert!(matches!(
                 second
-                    .request(id, id, Command::AttachTerminal { after: None })
+                    .request(id, id, Command::AttachTerminal { after: None, colors: None })
                     .unwrap(),
                 ResponsePayload::TerminalOutput { snapshot } if !snapshot.exited
             ));
@@ -3297,6 +3301,7 @@ mod tests {
                         cwd: root.clone(),
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 )
                 .unwrap();
@@ -3309,6 +3314,7 @@ mod tests {
                             cwd: other.clone(),
                             cols: 80,
                             rows: 24,
+                            colors: None,
                         },
                     )
                     .is_err()
@@ -3386,6 +3392,7 @@ mod tests {
                         cwd: root.clone(),
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 )
                 .unwrap();
@@ -3459,7 +3466,7 @@ mod tests {
             let late = late_client.subscribe(id, id);
             assert!(late.recv_timeout(Duration::from_millis(300)).is_err());
             let ResponsePayload::TerminalOutput { snapshot: dead } = client
-                .request(id, id, Command::AttachTerminal { after: None })
+                .request(id, id, Command::AttachTerminal { after: None, colors: None })
                 .unwrap()
             else {
                 panic!("missing terminal snapshot")
@@ -3476,6 +3483,7 @@ mod tests {
                         cwd: root.clone(),
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 )
                 .unwrap();
@@ -3496,7 +3504,7 @@ mod tests {
                 .unwrap();
             wait_for_terminal_marker(&late, respawned.as_bytes(), Duration::from_secs(20));
             let ResponsePayload::TerminalOutput { snapshot: fresh } = late_client
-                .request(id, id, Command::AttachTerminal { after: None })
+                .request(id, id, Command::AttachTerminal { after: None, colors: None })
                 .unwrap()
             else {
                 panic!("missing terminal snapshot")
@@ -3638,6 +3646,7 @@ mod tests {
                         cwd: root.clone(),
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 )
                 .unwrap(),
@@ -3989,6 +3998,7 @@ mod tests {
                     cwd: PathBuf::from("other"),
                     cols: 80,
                     rows: 24,
+                    colors: None,
                 },
             },
             outgoing,
@@ -4935,6 +4945,7 @@ mod tests {
             cwd: root.clone(),
             cols: 80,
             rows: 24,
+            colors: None,
         };
         assert!(matches!(
             call(open()),
@@ -5006,7 +5017,7 @@ mod tests {
         for after in [None, Some(0)] {
             let ResponseOutcome::Ok {
                 payload: ResponsePayload::TerminalOutput { snapshot },
-            } = call(Command::AttachTerminal { after })
+            } = call(Command::AttachTerminal { after, colors: None })
             else {
                 panic!("exited terminal snapshot was not retained");
             };
@@ -5044,7 +5055,7 @@ mod tests {
         assert!(hub.state.lock().active_runtimes.contains_key(&session_id));
         let ResponseOutcome::Ok {
             payload: ResponsePayload::TerminalOutput { snapshot },
-        } = call(Command::AttachTerminal { after: None })
+        } = call(Command::AttachTerminal { after: None, colors: None })
         else {
             panic!("respawned terminal did not attach");
         };
@@ -5404,6 +5415,7 @@ mod tests {
                     cwd: root.clone(),
                     cols: 240,
                     rows: 24,
+                    colors: None,
                 },
             )
             .unwrap();
@@ -5415,6 +5427,7 @@ mod tests {
                     cwd: root.clone(),
                     cols: 240,
                     rows: 24,
+                    colors: None,
                 },
             )
             .unwrap();
@@ -5453,7 +5466,7 @@ mod tests {
 
         wait_for_terminal_marker(&local_events, local_marker, Duration::from_secs(30));
         let local_snap = desktop
-            .request(local_id, local_id, Command::AttachTerminal { after: None })
+            .request(local_id, local_id, Command::AttachTerminal { after: None, colors: None })
             .unwrap();
         let ResponsePayload::TerminalOutput { snapshot: local_snap } = local_snap else {
             panic!("missing local snapshot");
@@ -5466,7 +5479,7 @@ mod tests {
 
         wait_for_terminal_marker(&remote_events, remote_marker, Duration::from_secs(30));
         let remote_snap = remote_desktop
-            .request(remote_id, remote_id, Command::AttachTerminal { after: None })
+            .request(remote_id, remote_id, Command::AttachTerminal { after: None, colors: None })
             .unwrap();
         let ResponsePayload::TerminalOutput {
             snapshot: remote_snap,
@@ -5564,6 +5577,7 @@ mod tests {
                     cwd: root.clone(),
                     cols: 80,
                     rows: 24,
+                    colors: None,
                 },
             )
             .unwrap();

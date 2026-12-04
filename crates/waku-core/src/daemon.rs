@@ -377,12 +377,13 @@ impl WakuBackend {
         cwd: &Path,
         cols: u16,
         rows: u16,
+        colors: Option<waku_protocol::TerminalThemeColors>,
         events: EventSink,
     ) -> anyhow::Result<crate::terminal::DaemonTerminal> {
         let (cli_bin_dir, remote_scope) = self.terminal_scope_for_client(events.client_kind());
         #[cfg(all(test, unix))]
         if let Some(shell) = &self.terminal_shell {
-            return crate::terminal::DaemonTerminal::open_with_shell_and_scope(
+            return crate::terminal::DaemonTerminal::open_with_shell_and_scope_and_colors(
                 cwd,
                 cols,
                 rows,
@@ -390,16 +391,18 @@ impl WakuBackend {
                 shell.clone(),
                 cli_bin_dir.as_deref(),
                 remote_scope,
+                colors,
             );
         }
         ensure_shell_environment();
-        crate::terminal::DaemonTerminal::open_with_scope(
+        crate::terminal::DaemonTerminal::open_with_scope_and_colors(
             cwd,
             cols,
             rows,
             events,
             cli_bin_dir.as_deref(),
             remote_scope,
+            colors,
         )
     }
 
@@ -1014,7 +1017,12 @@ impl Backend for WakuBackend {
             Command::OpenWorkspace { .. } => {
                 bail!("openWorkspace must be handled by the daemon server hub")
             }
-            Command::OpenTerminal { cwd, cols, rows } => {
+            Command::OpenTerminal {
+                cwd,
+                cols,
+                rows,
+                colors,
+            } => {
                 anyhow::ensure!(
                     (2..=4000).contains(&cols) && (1..=2000).contains(&rows),
                     "terminal dimensions out of range"
@@ -1029,6 +1037,9 @@ impl Backend for WakuBackend {
                                 *owner == runtime_id && *directory == cwd,
                                 "terminal identity already exists"
                             );
+                            if let Some(colors) = colors {
+                                existing.set_colors(colors);
+                            }
                             return Ok(ResponsePayload::Ack);
                         }
                         terminals.remove(&session_id);
@@ -1042,7 +1053,7 @@ impl Backend for WakuBackend {
                         "too many terminal sessions; end unused sessions first"
                     );
                 }
-                let terminal = self.open_terminal(&cwd, cols, rows, events)?;
+                let terminal = self.open_terminal(&cwd, cols, rows, colors, events)?;
                 self.terminals
                     .lock()
                     .insert(session_id, (runtime_id, cwd, terminal));
@@ -1064,12 +1075,15 @@ impl Backend for WakuBackend {
                     .collect();
                 Ok(ResponsePayload::Terminals { terminals })
             }
-            Command::AttachTerminal { after } => {
+            Command::AttachTerminal { after, colors } => {
                 let terminals = self.terminals.lock();
                 let (owner, _, terminal) = terminals.get(&session_id).ok_or_else(|| {
                     anyhow!("terminal session is no longer available; start a new terminal")
                 })?;
                 anyhow::ensure!(*owner == runtime_id, "terminal runtime does not match");
+                if let Some(colors) = colors {
+                    terminal.set_colors(colors);
+                }
                 Ok(ResponsePayload::TerminalOutput {
                     snapshot: terminal.snapshot(after),
                 })
@@ -1102,6 +1116,19 @@ impl Backend for WakuBackend {
                     );
                 }
                 terminal.resize(cols, rows);
+                Ok(ResponsePayload::Ack)
+            }
+            Command::SetTerminalColors { colors } => {
+                let terminals = self.terminals.lock();
+                let (active_runtime_id, _, terminal) = terminals
+                    .get(&session_id)
+                    .ok_or_else(|| anyhow!("daemon terminal {session_id} is not running"))?;
+                if *active_runtime_id != runtime_id {
+                    bail!(
+                        "daemon terminal {session_id} belongs to runtime {active_runtime_id}, not {runtime_id}"
+                    );
+                }
+                terminal.set_colors(colors);
                 Ok(ResponsePayload::Ack)
             }
             Command::CloseTerminal => {
@@ -3066,6 +3093,7 @@ fn handle_driver_command(
         | Command::OpenTerminal { .. }
         | Command::WriteTerminal { .. }
         | Command::ResizeTerminal { .. }
+        | Command::SetTerminalColors { .. }
         | Command::CloseTerminal
         | Command::AttachTerminal { .. }
         | Command::ListTerminals
@@ -4767,6 +4795,7 @@ mod tests {
                         cwd: cwd1.clone(),
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 },
                 EventSink::test_sink(term_id, rt1),
@@ -4784,6 +4813,7 @@ mod tests {
                             cwd: cwd2.clone(),
                             cols: 80,
                             rows: 24,
+                            colors: None,
                         },
                     },
                     EventSink::test_sink(term_id, rt2),
@@ -4844,6 +4874,7 @@ mod tests {
                         cwd: cwd2,
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 },
                 EventSink::test_sink(term_id, rt2),
@@ -4885,6 +4916,7 @@ mod tests {
                         cwd: dir.clone(),
                         cols: 80,
                         rows: 24,
+                        colors: None,
                     },
                 },
                 EventSink::test_sink(term_id, rt_id),

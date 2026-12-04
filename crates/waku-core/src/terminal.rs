@@ -73,9 +73,29 @@ mod platform {
             cli_bin_dir: Option<&std::path::Path>,
             remote_scope: bool,
         ) -> anyhow::Result<Self> {
+            Self::open_with_scope_and_colors(
+                cwd,
+                cols,
+                rows,
+                events,
+                cli_bin_dir,
+                remote_scope,
+                None,
+            )
+        }
+
+        pub fn open_with_scope_and_colors(
+            cwd: &std::path::Path,
+            cols: u16,
+            rows: u16,
+            events: EventSink,
+            cli_bin_dir: Option<&std::path::Path>,
+            remote_scope: bool,
+            colors: Option<waku_protocol::TerminalThemeColors>,
+        ) -> anyhow::Result<Self> {
             let shell = crate::command_env::default_terminal_shell();
             let shell_args = crate::command_env::default_terminal_shell_args(&shell);
-            Self::open_with_shell_and_scope(
+            Self::open_with_shell_and_scope_and_colors(
                 cwd,
                 cols,
                 rows,
@@ -83,6 +103,7 @@ mod platform {
                 Shell::new(shell.to_string_lossy().into_owned(), shell_args),
                 cli_bin_dir,
                 remote_scope,
+                colors,
             )
         }
 
@@ -109,6 +130,7 @@ mod platform {
             Self::open_with_shell_and_scope(cwd, cols, rows, events, shell, cli_bin_dir, false)
         }
 
+        #[allow(dead_code)]
         pub(crate) fn open_with_shell_and_scope(
             cwd: &std::path::Path,
             cols: u16,
@@ -118,7 +140,35 @@ mod platform {
             cli_bin_dir: Option<&std::path::Path>,
             remote_scope: bool,
         ) -> anyhow::Result<Self> {
-            let events = crate::terminal_state::TerminalEvents::new(events, cols, rows);
+            Self::open_with_shell_and_scope_and_colors(
+                cwd,
+                cols,
+                rows,
+                events,
+                shell,
+                cli_bin_dir,
+                remote_scope,
+                None,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn open_with_shell_and_scope_and_colors(
+            cwd: &std::path::Path,
+            cols: u16,
+            rows: u16,
+            events: EventSink,
+            shell: Shell,
+            cli_bin_dir: Option<&std::path::Path>,
+            remote_scope: bool,
+            colors: Option<waku_protocol::TerminalThemeColors>,
+        ) -> anyhow::Result<Self> {
+            let events = crate::terminal_state::TerminalEvents::new_with_colors(
+                events,
+                cols,
+                rows,
+                colors.unwrap_or_default(),
+            );
             if !cwd.is_dir() {
                 bail!(
                     "terminal working directory does not exist: {}",
@@ -404,6 +454,10 @@ mod platform {
             if let Some(input_tx) = &self.input_tx {
                 let _ = input_tx.send(DaemonTerminalInput::Resize(window_size(cols, rows)));
             }
+        }
+
+        pub fn set_colors(&self, colors: waku_protocol::TerminalThemeColors) {
+            self.output.state.lock().set_colors(colors);
         }
     }
 

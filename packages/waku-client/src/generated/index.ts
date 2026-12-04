@@ -113,6 +113,7 @@ export type { StoredTranscriptBlockContent } from "./StoredTranscriptBlockConten
 export type { SubmittedHandoff } from "./SubmittedHandoff";
 export type { TerminalInfo } from "./TerminalInfo";
 export type { TerminalOutput } from "./TerminalOutput";
+export type { TerminalThemeColors } from "./TerminalThemeColors";
 export type { ThreadGoal } from "./ThreadGoal";
 export type { ThreadGoalStatus } from "./ThreadGoalStatus";
 export type { TokenTotals } from "./TokenTotals";

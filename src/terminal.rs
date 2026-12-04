@@ -659,6 +659,7 @@ struct RemoteTerminal {
     initial_cwd: PathBuf,
     fallback_cwd: Option<PathBuf>,
     current_cwd: Mutex<PathBuf>,
+    reply_colors: TerminalReplyColors,
     closed: Arc<AtomicBool>,
 }
 
@@ -689,6 +690,17 @@ impl RemoteTerminal {
             self.session_id,
             self.runtime_id,
             waku_client::Command::ResizeTerminal { cols, rows },
+        );
+    }
+
+    fn set_colors(&self, colors: waku_protocol::TerminalThemeColors) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.daemon.client().notify(
+            self.session_id,
+            self.runtime_id,
+            waku_client::Command::SetTerminalColors { colors },
         );
     }
 
@@ -732,6 +744,7 @@ impl RemoteTerminal {
                     cwd: cwd.clone(),
                     cols,
                     rows,
+                    colors: Some(self.reply_colors.wire_colors()),
                 },
             ) {
                 Ok(_) => {
@@ -771,6 +784,7 @@ impl RemoteTerminal {
         wake: smol::channel::Sender<()>,
         sender_slot: Arc<OnceLock<PtyInput>>,
         replaying: Arc<AtomicBool>,
+        reply_colors: TerminalReplyColors,
         closed: Arc<AtomicBool>,
     ) -> Result<Arc<Self>> {
         let remote = Arc::new(Self {
@@ -780,6 +794,7 @@ impl RemoteTerminal {
             initial_cwd: working_directory.to_path_buf(),
             fallback_cwd,
             current_cwd: Mutex::new(working_directory.to_path_buf()),
+            reply_colors,
             closed,
         });
         let mut client = remote.daemon.client();
@@ -871,6 +886,7 @@ impl RemoteTerminal {
                     self.runtime_id,
                     waku_client::Command::AttachTerminal {
                         after: if offset == 0 { None } else { Some(offset) },
+                        colors: Some(self.reply_colors.wire_colors()),
                     },
                 ) {
                     Ok(waku_client::ResponsePayload::TerminalOutput { snapshot }) => {
@@ -1200,13 +1216,31 @@ impl TerminalReplyColors {
         colors
     }
 
-    fn store(&self, theme: &Theme) {
-        self.is_dark.store(theme.is_dark, Ordering::Release);
-        self.foreground
-            .store(pack_hsla(theme.text), Ordering::Release);
-        self.background
-            .store(pack_hsla(theme.terminal), Ordering::Release);
-        self.cursor.store(pack_hsla(theme.text), Ordering::Release);
+    fn wire_colors(&self) -> waku_protocol::TerminalThemeColors {
+        waku_protocol::TerminalThemeColors {
+            is_dark: self.is_dark.load(Ordering::Acquire),
+            foreground: self.foreground.load(Ordering::Acquire),
+            background: self.background.load(Ordering::Acquire),
+            cursor: self.cursor.load(Ordering::Acquire),
+        }
+    }
+
+    fn store(&self, theme: &Theme) -> Option<waku_protocol::TerminalThemeColors> {
+        let next = waku_protocol::TerminalThemeColors {
+            is_dark: theme.is_dark,
+            foreground: pack_hsla(theme.text),
+            background: pack_hsla(theme.terminal),
+            cursor: pack_hsla(theme.text),
+        };
+        let prev_dark = self.is_dark.swap(next.is_dark, Ordering::AcqRel);
+        let prev_fg = self.foreground.swap(next.foreground, Ordering::AcqRel);
+        let prev_bg = self.background.swap(next.background, Ordering::AcqRel);
+        let prev_cursor = self.cursor.swap(next.cursor, Ordering::AcqRel);
+        (prev_dark != next.is_dark
+            || prev_fg != next.foreground
+            || prev_bg != next.background
+            || prev_cursor != next.cursor)
+            .then_some(next)
     }
 
     fn is_dark(&self) -> bool {
@@ -1236,17 +1270,12 @@ impl TerminalReplyColors {
 impl TerminalEventProxy {
     fn write_pty(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         if let Some(sender) = self.sender.get() {
-            // A resident daemon answers CSI device queries even while
-            // detached. Never send a second response from a renderer.
+            // A resident daemon answers CSI and OSC 4/10/11/12 queries locally
+            // with zero network RTT, even while detached. Never send a second
+            // (and potentially late) response from a renderer.
             if matches!(sender, PtyInput::Remote(_)) {
                 return;
             }
-            sender.input(bytes.into());
-        }
-    }
-
-    fn write_color_reply(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        if let Some(sender) = self.sender.get() {
             sender.input(bytes.into());
         }
     }
@@ -1297,7 +1326,7 @@ impl EventListener for TerminalEventProxy {
                     .reply_colors
                     .color(index)
                     .unwrap_or_else(|| terminal_rgb(index, self.reply_colors.is_dark()));
-                self.write_color_reply(formatter(color).into_bytes());
+                self.write_pty(formatter(color).into_bytes());
             }
             Event::TextAreaSizeRequest(formatter) => {
                 self.write_pty(formatter(*self.window_size.lock()).into_bytes());
@@ -1420,6 +1449,7 @@ impl TerminalSession {
                 wake,
                 sender_slot,
                 proxy.replaying.clone(),
+                reply_colors.clone(),
                 remote_closed,
             )?;
             let sender = PtyInput::Remote(remote);
@@ -1573,7 +1603,11 @@ impl TerminalSession {
         hovered_link: Option<&Match>,
         search: Option<&mut TerminalSearch>,
     ) -> Arc<TerminalSnapshot> {
-        self.reply_colors.store(&theme);
+        if let Some(colors) = self.reply_colors.store(&theme)
+            && let PtyInput::Remote(remote) = &self.sender
+        {
+            remote.set_colors(colors);
+        }
         let columns = self.grid_size.0;
         let rows = self.grid_size.1;
         let search_generation = search.as_ref().map(|search| search.generation);
@@ -6577,12 +6611,21 @@ mod tests {
             String::from_utf8(written.recv().unwrap()).unwrap()
         };
 
-        reply_colors.store(&Theme::dark());
+        assert_eq!(reply_colors.store(&Theme::dark()), None);
         assert_eq!(query(NamedColor::Background as usize), "151515");
         assert_eq!(query(NamedColor::Foreground as usize), "e2e2e2");
         assert_eq!(query(NamedColor::Cursor as usize), "e2e2e2");
 
-        reply_colors.store(&Theme::light());
+        assert_eq!(
+            reply_colors.store(&Theme::light()),
+            Some(waku_protocol::TerminalThemeColors {
+                is_dark: false,
+                foreground: 0x242424,
+                background: 0xffffff,
+                cursor: 0x242424,
+            })
+        );
+        assert_eq!(reply_colors.store(&Theme::light()), None);
         assert_eq!(query(NamedColor::Background as usize), "ffffff");
         assert_eq!(query(NamedColor::Foreground as usize), "242424");
     }
@@ -9743,6 +9786,7 @@ mod tests {
             cell_width: 8,
             cell_height: 18,
         };
+        let reply_colors = TerminalReplyColors::new(Theme::dark());
         let proxy = TerminalEventProxy {
             replaying: replaying.clone(),
             dirty: dirty.clone(),
@@ -9750,7 +9794,7 @@ mod tests {
             ui_events: ui_tx.clone(),
             wake: Some(wake_tx.clone()),
             window_size: Arc::new(Mutex::new(window_size)),
-            reply_colors: TerminalReplyColors::new(Theme::dark()),
+            reply_colors: reply_colors.clone(),
         };
         let term = Arc::new(FairMutex::new(Term::new(
             Config::default(),
@@ -9775,6 +9819,7 @@ mod tests {
             wake_tx,
             sender_slot,
             replaying,
+            reply_colors,
             closed.clone(),
         )
         .unwrap();
@@ -9814,6 +9859,257 @@ mod tests {
         supervisor.client().disconnect();
         drop(supervisor);
         stop_server.store(true, Ordering::Release);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_terminal_syncs_palette_to_daemon_and_suppresses_client_color_replies() {
+        let root = std::env::temp_dir().join(format!(
+            "waku-remote-terminal-colors-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let recorded_open_colors =
+            Arc::new(Mutex::new(Vec::<Option<waku_protocol::TerminalThemeColors>>::new()));
+        let recorded_attach_colors =
+            Arc::new(Mutex::new(Vec::<Option<waku_protocol::TerminalThemeColors>>::new()));
+        let recorded_set_colors = Arc::new(Mutex::new(Vec::<waku_protocol::TerminalThemeColors>::new()));
+        let recorded_writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let open_colors_srv = recorded_open_colors.clone();
+        let attach_colors_srv = recorded_attach_colors.clone();
+        let set_colors_srv = recorded_set_colors.clone();
+        let writes_srv = recorded_writes.clone();
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut workers = Vec::new();
+            while !stop_server.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let open_colors_srv = open_colors_srv.clone();
+                        let attach_colors_srv = attach_colors_srv.clone();
+                        let set_colors_srv = set_colors_srv.clone();
+                        let writes_srv = writes_srv.clone();
+                        let stop_conn = stop_server.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut ws = tungstenite::accept(stream).unwrap();
+                            let _ = ws.read().unwrap();
+                            let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(50)));
+                            ws.send(tungstenite::Message::Text(
+                                serde_json::to_string(&waku_protocol::ServerMessage::Hello {
+                                    protocol_version: waku_protocol::PROTOCOL_VERSION,
+                                    daemon_version: "test".into(),
+                                })
+                                .unwrap()
+                                .into(),
+                            ))
+                            .unwrap();
+                            while !stop_conn.load(Ordering::Acquire) {
+                                match ws.read() {
+                                    Ok(tungstenite::Message::Text(text)) => {
+                                        let Ok(waku_protocol::ClientMessage::Request(request)) =
+                                            serde_json::from_str(text.as_ref())
+                                        else {
+                                            continue;
+                                        };
+                                        let outcome = match request.command {
+                                            waku_client::Command::GetSettings => {
+                                                waku_protocol::ResponseOutcome::Ok {
+                                                    payload: waku_protocol::ResponsePayload::Settings {
+                                                        settings: Default::default(),
+                                                    },
+                                                }
+                                            }
+                                            waku_client::Command::OpenTerminal { colors, .. } => {
+                                                open_colors_srv.lock().push(colors);
+                                                waku_protocol::ResponseOutcome::Ok {
+                                                    payload: waku_protocol::ResponsePayload::Ack,
+                                                }
+                                            }
+                                            waku_client::Command::AttachTerminal { colors, .. } => {
+                                                attach_colors_srv.lock().push(colors);
+                                                waku_protocol::ResponseOutcome::Ok {
+                                                    payload: waku_protocol::ResponsePayload::TerminalOutput {
+                                                        snapshot: waku_protocol::TerminalOutput {
+                                                            offset: 0,
+                                                            reset: true,
+                                                            rows: 24,
+                                                            cols: 80,
+                                                            exited: false,
+                                                            data: Vec::new(),
+                                                        },
+                                                    },
+                                                }
+                                            }
+                                            waku_client::Command::SetTerminalColors { colors } => {
+                                                set_colors_srv.lock().push(colors);
+                                                waku_protocol::ResponseOutcome::Ok {
+                                                    payload: waku_protocol::ResponsePayload::Ack,
+                                                }
+                                            }
+                                            waku_client::Command::WriteTerminal { data } => {
+                                                writes_srv.lock().push(data);
+                                                waku_protocol::ResponseOutcome::Ok {
+                                                    payload: waku_protocol::ResponsePayload::Ack,
+                                                }
+                                            }
+                                            _ => waku_protocol::ResponseOutcome::Ok {
+                                                payload: waku_protocol::ResponsePayload::Ack,
+                                            },
+                                        };
+                                        if !request.request_id.is_nil() {
+                                            let _ = ws.send(tungstenite::Message::Text(
+                                                serde_json::to_string(
+                                                    &waku_protocol::ServerMessage::Response {
+                                                        request_id: request.request_id,
+                                                        outcome,
+                                                    },
+                                                )
+                                                .unwrap()
+                                                .into(),
+                                            ));
+                                        }
+                                    }
+                                    Ok(tungstenite::Message::Close(_)) => break,
+                                    Err(tungstenite::Error::Io(ref err))
+                                        if matches!(
+                                            err.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) || (cfg!(windows) && err.raw_os_error() == Some(997)) =>
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    Err(_) => break,
+                                    _ => {}
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let supervisor = waku_client::DaemonSupervisor::connect(&address, "tok".into()).unwrap();
+        let dirty = Arc::new(TerminalDamage::new(false));
+        let (ui_tx, _ui_rx) = unbounded();
+        let (wake_tx, _wake_rx) = smol::channel::bounded(8);
+        let sender_slot = Arc::new(OnceLock::new());
+        let replaying = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let window_size = WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 18,
+        };
+        let reply_colors = TerminalReplyColors::new(Theme::dark());
+        let proxy = TerminalEventProxy {
+            replaying: replaying.clone(),
+            dirty: dirty.clone(),
+            sender: sender_slot.clone(),
+            ui_events: ui_tx.clone(),
+            wake: Some(wake_tx.clone()),
+            window_size: Arc::new(Mutex::new(window_size)),
+            reply_colors: reply_colors.clone(),
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &TerminalDimensions {
+                columns: 80,
+                rows: 24,
+            },
+            proxy.clone(),
+        )));
+
+        let id = uuid::Uuid::new_v4();
+        let remote = RemoteTerminal::open(
+            supervisor.clone(),
+            id,
+            true,
+            &root,
+            None,
+            window_size,
+            term,
+            dirty,
+            ui_tx,
+            wake_tx,
+            sender_slot,
+            replaying,
+            reply_colors.clone(),
+            closed.clone(),
+        )
+        .unwrap();
+
+        let dark_colors = waku_protocol::TerminalThemeColors::default();
+        assert_eq!(recorded_open_colors.lock().as_slice(), &[Some(dark_colors)]);
+
+        // Client-side OSC 10/11 queries on a remote PTY must not write back
+        // over the network; the daemon already answered locally.
+        proxy.send_event(Event::ColorRequest(
+            NamedColor::Background as usize,
+            Arc::new(|color: Rgb| {
+                format!(
+                    "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                    color.r, color.r, color.g, color.g, color.b, color.b
+                )
+            }),
+        ));
+
+        let light_colors = reply_colors.store(&Theme::light()).unwrap();
+        remote.set_colors(light_colors);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while recorded_set_colors.lock().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "SetTerminalColors was not delivered to daemon"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(recorded_set_colors.lock().as_slice(), &[light_colors]);
+        // SetTerminalColors arrived through the same ordered transport, so any
+        // erroneous WriteTerminal from ColorRequest would have arrived first.
+        assert!(
+            recorded_writes.lock().is_empty(),
+            "remote TerminalEventProxy must not send client-side ColorRequest replies"
+        );
+
+        // Reconnect sends the updated light colors on AttachTerminal.
+        supervisor.client().disconnect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while recorded_attach_colors.lock().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "AttachTerminal was not sent after reconnect"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            recorded_attach_colors.lock().as_slice(),
+            &[Some(light_colors)]
+        );
+
+        closed.store(true, Ordering::Release);
+        remote.detach();
+        supervisor.client().disconnect();
+        drop(supervisor);
+        stop.store(true, Ordering::Release);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
