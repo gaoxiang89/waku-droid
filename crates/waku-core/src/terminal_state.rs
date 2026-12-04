@@ -179,6 +179,10 @@ impl ShadowEmulator {
         } else {
             self.processor.advance(&mut self.term, bytes);
         }
+        if !self.modes.focus_in_out && self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            self.processor.advance(&mut self.term, b"\x1b[?1004l");
+        }
+        self.modes.focus_in_out = self.term.mode().contains(TermMode::FOCUS_IN_OUT);
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.saved_primary = None;
         }
@@ -826,6 +830,8 @@ struct RecoveryModes {
     /// a reconstructed screen must, or the desktop falls back to keys that
     /// lose Shift+Enter. A program's RIS does not reset ConPTY's own mode.
     win32_input: bool,
+    focus_in_out: bool,
+    command_focus_baseline: Option<bool>,
 }
 
 impl Perform for RecoveryModes {
@@ -833,11 +839,13 @@ impl Perform for RecoveryModes {
         if ignore {
             return;
         }
-        if intermediates == b"?"
-            && matches!(action, 'h' | 'l')
-            && params.iter().any(|p| p.first() == Some(&9001))
-        {
-            self.win32_input = action == 'h';
+        if intermediates == b"?" && matches!(action, 'h' | 'l') {
+            if params.iter().any(|p| p.first() == Some(&9001)) {
+                self.win32_input = action == 'h';
+            }
+            if params.iter().any(|p| p.first() == Some(&1004)) {
+                self.focus_in_out = action == 'h';
+            }
         }
         if intermediates == b"?"
             && matches!(action, 'h' | 'l')
@@ -905,6 +913,16 @@ impl Perform for RecoveryModes {
                 osc.extend_from_slice(b"\x1b\\");
                 self.cwd_osc = Some(osc);
             }
+            [b"133" | b"633", b"C", ..] => {
+                self.command_focus_baseline = Some(self.focus_in_out);
+            }
+            [b"133" | b"633", b"D" | b"A", ..] => {
+                if let Some(baseline) = self.command_focus_baseline.take()
+                    && !baseline
+                {
+                    self.focus_in_out = false;
+                }
+            }
             _ => {}
         }
     }
@@ -915,6 +933,8 @@ impl Perform for RecoveryModes {
             self.inactive_keyboard.clear();
             self.alternate = false;
             self.cwd_osc = None;
+            self.focus_in_out = false;
+            self.command_focus_baseline = None;
             self.reset_seen = true;
         }
     }
@@ -1293,5 +1313,24 @@ mod tests {
         assert!(full.reset);
         assert_eq!(full.offset, before.offset + 5);
         assert!(String::from_utf8_lossy(&full.data).contains("alive"));
+    }
+
+    #[test]
+    fn crashed_tui_focus_mode_clears_at_prompt_without_breaking_conpty_or_fish() {
+        let mut state = TerminalState::new(80, 24);
+        state.append(b"\x1b]133;A\x07$ \x1b]133;B\x07tui\r\n\x1b]133;C\x07\x1b[?1004h\x1b]133;D;137\x07\x1b]133;A\x07$ ");
+        let snapshot = state.snapshot(None);
+        assert!(!snapshot.data.windows(8).any(|b| b == b"\x1b[?1004h"));
+
+        // Fish enables 1004h for its own prompt after 133;D;0 and before 133;A.
+        state.append(b"\x1b]133;D;0\x07\x1b[?1004h\x1b]133;A\x07> ");
+        let snapshot = state.snapshot(None);
+        assert!(snapshot.data.windows(8).any(|b| b == b"\x1b[?1004h"));
+
+        // ConPTY enables 1004h at startup before any command, so 133;C->D preserves it.
+        let mut conpty = TerminalState::new(80, 24);
+        conpty.append(b"\x1b[?9001h\x1b[?1004h\x1b]133;A\x07$ \x1b]133;C\x07out\x1b]133;D;1\x07\x1b]133;A\x07$ ");
+        let snapshot = conpty.snapshot(None);
+        assert!(snapshot.data.windows(8).any(|b| b == b"\x1b[?1004h"));
     }
 }

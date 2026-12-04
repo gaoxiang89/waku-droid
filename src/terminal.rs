@@ -156,6 +156,10 @@ const TERMINAL_MIN_ROWS: usize = 2;
 const TERMINAL_SCROLLBACK_LINES: usize = 30_000;
 const TERMINAL_CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const TERMINAL_CURSOR_BLINK_PAUSE: Duration = Duration::from_millis(300);
+/// Minimum pointer movement before a single left click begins a selection,
+/// keeping a 1-2px click jitter (such as a window-focusing click) from
+/// selecting text and clobbering the clipboard under `copy_on_select`.
+const TERMINAL_SELECTION_DRAG_THRESHOLD: f32 = 2.0;
 
 /// Alacritty's default URL hint plus local file paths containing a slash.
 /// Requiring a slash keeps ordinary dotted words from becoming links.
@@ -267,6 +271,8 @@ enum PtyScanEvent {
 struct PtyOutputScanner {
     state: OscScanState,
     payload: Vec<u8>,
+    focus_in_out: bool,
+    command_focus_baseline: Option<bool>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +305,11 @@ impl PtyOutputScanner {
                     self.payload.clear();
                     OscScanState::Csi
                 }
+                (OscScanState::Escape, b'c') => {
+                    self.focus_in_out = false;
+                    self.command_focus_baseline = None;
+                    OscScanState::Ground
+                }
                 (OscScanState::Escape, 0x1b) => OscScanState::Escape,
                 (OscScanState::Escape, _) => OscScanState::Ground,
                 (OscScanState::Csi, 0x30..=0x3f | 0x20..=0x2f) => {
@@ -311,6 +322,9 @@ impl PtyOutputScanner {
                     if win32_input_mode_params(&self.payload) {
                         found(PtyScanEvent::Win32InputMode(byte == b'h'));
                     }
+                    if private_mode_params(&self.payload, b"1004") {
+                        self.focus_in_out = byte == b'h';
+                    }
                     OscScanState::Ground
                 }
                 (OscScanState::Csi, 0x1b) => OscScanState::Escape,
@@ -321,6 +335,19 @@ impl PtyOutputScanner {
                     if let Some(alert) = osc_alert(&self.payload) {
                         found(PtyScanEvent::Alert(alert));
                     } else if let Some(mark) = osc_shell_mark(&self.payload) {
+                        match mark {
+                            ShellMark::CommandExecuted => {
+                                self.command_focus_baseline = Some(self.focus_in_out);
+                            }
+                            ShellMark::CommandFinished(_) | ShellMark::PromptStart => {
+                                if let Some(baseline) = self.command_focus_baseline.take()
+                                    && !baseline
+                                {
+                                    self.focus_in_out = false;
+                                }
+                            }
+                            ShellMark::CommandStart => {}
+                        }
                         found(PtyScanEvent::ShellMark(mark));
                     } else if let Some(path) = osc_working_directory(&self.payload) {
                         found(PtyScanEvent::WorkingDirectory(path));
@@ -347,16 +374,29 @@ impl PtyOutputScanner {
             };
         }
     }
+
+    fn reconcile_focus_mode<T: EventListener>(
+        &mut self,
+        parser: &mut alacritty_terminal::vte::ansi::Processor,
+        term: &mut Term<T>,
+    ) {
+        if !self.focus_in_out && term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            parser.advance(term, b"\x1b[?1004l");
+        }
+        self.focus_in_out = term.mode().contains(TermMode::FOCUS_IN_OUT);
+    }
+}
+
+fn private_mode_params(params: &[u8], target: &[u8]) -> bool {
+    params
+        .strip_prefix(b"?")
+        .is_some_and(|modes| modes.split(|&byte| byte == b';').any(|mode| mode == target))
 }
 
 /// Whether CSI parameters set or reset DEC private mode 9001, which ConPTY
 /// uses to ask the terminal for win32-input-mode key sequences.
 fn win32_input_mode_params(params: &[u8]) -> bool {
-    params.strip_prefix(b"?").is_some_and(|modes| {
-        modes
-            .split(|&byte| byte == b';')
-            .any(|mode| mode == b"9001")
-    })
+    private_mode_params(params, b"9001")
 }
 
 fn osc_shell_mark(payload: &[u8]) -> Option<ShellMark> {
@@ -838,6 +878,7 @@ impl RemoteTerminal {
                         let desired = (grid.columns(), grid.screen_lines());
                         replaying.store(true, Ordering::Release);
                         if snapshot.reset {
+                            alerts = PtyOutputScanner::default();
                             parser = alacritty_terminal::vte::ansi::Processor::new();
                             parser.advance(&mut *grid, b"\x1bc");
                             grid.resize(TerminalDimensions {
@@ -861,6 +902,7 @@ impl RemoteTerminal {
                             PtyScanEvent::Alert(_) | PtyScanEvent::ShellMark(_) => {}
                         });
                         parser.advance(&mut *grid, &snapshot.data);
+                        alerts.reconcile_focus_mode(&mut parser, &mut *grid);
                         replaying.store(false, Ordering::Release);
                         let size_changed = snapshot.cols as usize != desired.0
                             || snapshot.rows as usize != desired.1;
@@ -1019,6 +1061,7 @@ impl RemoteTerminal {
                         });
                         let mut grid = term.lock();
                         parser.advance(&mut *grid, bytes);
+                        alerts.reconcile_focus_mode(&mut parser, &mut *grid);
                         dirty.mark_grid_changed();
                         drop(grid);
                         let _ = wake.try_send(());
@@ -1984,6 +2027,20 @@ struct TerminalComposition {
     selection: Range<usize>,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionPhase {
+    #[default]
+    Idle,
+    Pending(Point<Pixels>),
+    Selecting,
+}
+
+fn selection_drag_threshold_exceeded(origin: Point<Pixels>, current: Point<Pixels>) -> bool {
+    let dx = f32::from(current.x - origin.x);
+    let dy = f32::from(current.y - origin.y);
+    dx * dx + dy * dy > TERMINAL_SELECTION_DRAG_THRESHOLD * TERMINAL_SELECTION_DRAG_THRESHOLD
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TerminalLink {
     value: String,
@@ -2392,7 +2449,7 @@ pub struct TerminalView {
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     cursor_position: Option<(usize, usize)>,
     composition: Option<TerminalComposition>,
-    selecting: bool,
+    selection_phase: SelectionPhase,
     copy_on_select: bool,
     /// Viewport `(column, row)` last sent for an active mouse-reported press
     /// or drag when the running TUI has enabled [`TermMode::MOUSE_MODE`].
@@ -2424,6 +2481,10 @@ pub struct TerminalView {
     /// otherwise lose (Shift+Enter, Ctrl+Enter) go as full console key events.
     win32_input: bool,
     win32_pressed_keys: HashMap<String, Keystroke>,
+    /// Whether `FOCUS_IN_OUT` was already active when the current local
+    /// command started (`OSC 133;C`), so leaked `?1004h` from a crashed TUI
+    /// can be cleared when the command ends.
+    command_focus_baseline: Option<bool>,
     /// When the shell reported (OSC 133 C) that the running command started.
     command_started: Option<Instant>,
     /// The last command's non-zero exit status, until the next one runs.
@@ -2697,8 +2758,10 @@ impl TerminalView {
         self.exited = false;
         self.reconnecting = false;
         self.needs_attention = false;
+        self.selection_phase = SelectionPhase::Idle;
         self.win32_input = false;
         self.win32_pressed_keys.clear();
+        self.command_focus_baseline = None;
         self.command_started = None;
         self.set_failed_exit_code(None, cx);
         if let Some(search) = self.search.as_mut() {
@@ -2854,7 +2917,7 @@ impl TerminalView {
             grid_bounds: Rc::new(Cell::new(None)),
             cursor_position: None,
             composition: None,
-            selecting: false,
+            selection_phase: SelectionPhase::Idle,
             copy_on_select: true,
             mouse_reported_cell: None,
             mouse_motion_cell: None,
@@ -2869,6 +2932,7 @@ impl TerminalView {
             can_split: false,
             win32_input: false,
             win32_pressed_keys: HashMap::new(),
+            command_focus_baseline: None,
             command_started: None,
             failed_exit_code: None,
             search: None,
@@ -2909,7 +2973,7 @@ impl TerminalView {
             grid_bounds: Rc::new(Cell::new(None)),
             cursor_position: None,
             composition: None,
-            selecting: false,
+            selection_phase: SelectionPhase::Idle,
             copy_on_select: true,
             mouse_reported_cell: None,
             mouse_motion_cell: None,
@@ -2924,6 +2988,7 @@ impl TerminalView {
             can_split: true,
             win32_input: false,
             win32_pressed_keys: HashMap::new(),
+            command_focus_baseline: None,
             command_started: None,
             failed_exit_code: None,
             search: None,
@@ -3064,10 +3129,20 @@ impl TerminalView {
                 }
                 TerminalUiEvent::ShellMark(mark) => match mark {
                     ShellMark::CommandExecuted => {
+                        if self.launcher.is_local() {
+                            self.command_focus_baseline = Some(
+                                self.win32_input
+                                    || self
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|s| s.mode().contains(TermMode::FOCUS_IN_OUT)),
+                            );
+                        }
                         self.command_started = Some(Instant::now());
                         self.set_failed_exit_code(None, cx);
                     }
                     ShellMark::CommandFinished(exit_code) => {
+                        self.clear_leaked_command_focus_mode();
                         // A finish without a start is a prompt redraw.
                         let Some(started) = self.command_started.take() else {
                             continue;
@@ -3085,7 +3160,10 @@ impl TerminalView {
                             },
                         });
                     }
-                    ShellMark::PromptStart | ShellMark::CommandStart => {}
+                    ShellMark::PromptStart => {
+                        self.clear_leaked_command_focus_mode();
+                    }
+                    ShellMark::CommandStart => {}
                 },
                 TerminalUiEvent::Exited => {
                     self.set_failed_exit_code(None, cx);
@@ -3677,6 +3755,21 @@ impl TerminalView {
         .map(|(point, _)| (point.column.0, point.line.0.max(0) as usize))
     }
 
+    fn clear_leaked_command_focus_mode(&mut self) {
+        if let Some(baseline) = self.command_focus_baseline.take()
+            && self.launcher.is_local()
+            && !baseline
+            && !self.win32_input
+            && let Some(session) = &self.session
+            && session.mode().contains(TermMode::FOCUS_IN_OUT)
+        {
+            let mut term = session.term.lock_unfair();
+            let mut parser: alacritty_terminal::vte::ansi::Processor =
+                alacritty_terminal::vte::ansi::Processor::new();
+            parser.advance(&mut *term, b"\x1b[?1004l");
+        }
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -3708,7 +3801,7 @@ impl TerminalView {
                 self.launcher.is_local(),
             )
         {
-            self.selecting = false;
+            self.selection_phase = SelectionPhase::Idle;
             self.mouse_reported_cell = None;
             self.hovered_link = Some(link);
             match target {
@@ -3731,7 +3824,7 @@ impl TerminalView {
             && let Some(bytes) =
                 terminal_mouse_button_input(button, true, cell, &event.modifiers, session.mode())
         {
-            self.selecting = false;
+            self.selection_phase = SelectionPhase::Idle;
             self.mouse_reported_cell = Some(cell);
             session.write(bytes);
             window.prevent_default();
@@ -3747,21 +3840,23 @@ impl TerminalView {
         };
 
         let mut term = session.term.lock_unfair();
-        if event.modifiers.shift
+        let next_phase = if event.modifiers.shift
             && let Some(selection) = term.selection.as_mut()
         {
             selection.update(point, side);
+            SelectionPhase::Selecting
         } else {
-            let selection_type = match event.click_count {
-                2 => SelectionType::Semantic,
-                count if count >= 3 => SelectionType::Lines,
-                _ => SelectionType::Simple,
+            let (selection_type, phase) = match event.click_count {
+                2 => (SelectionType::Semantic, SelectionPhase::Selecting),
+                count if count >= 3 => (SelectionType::Lines, SelectionPhase::Selecting),
+                _ => (SelectionType::Simple, SelectionPhase::Pending(event.position)),
             };
             term.selection = Some(Selection::new(selection_type, point, side));
-        }
+            phase
+        };
         drop(term);
 
-        self.selecting = true;
+        self.selection_phase = next_phase;
         self.mouse_reported_cell = None;
         session.dirty.mark_redraw();
         cx.stop_propagation();
@@ -3812,16 +3907,27 @@ impl TerminalView {
             return;
         }
 
-        let hover_changed = if self.selecting {
+        let hover_changed = if self.selection_phase != SelectionPhase::Idle {
             self.set_hovered_link(None)
         } else {
             self.refresh_hovered_link(primary_modifier_pressed(&event.modifiers), event.position)
         };
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+        if self.selection_phase == SelectionPhase::Idle
+            || event.pressed_button != Some(MouseButton::Left)
+        {
             if hover_changed {
                 cx.notify();
             }
             return;
+        }
+        if let SelectionPhase::Pending(origin) = self.selection_phase {
+            if !selection_drag_threshold_exceeded(origin, event.position) {
+                if hover_changed {
+                    cx.notify();
+                }
+                return;
+            }
+            self.selection_phase = SelectionPhase::Selecting;
         }
         if let Some(bounds) = self.grid_bounds.get()
             && let Some(session) = &self.session
@@ -3855,7 +3961,8 @@ impl TerminalView {
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let finished_selection = if event.button == MouseButton::Left {
-            std::mem::replace(&mut self.selecting, false)
+            std::mem::replace(&mut self.selection_phase, SelectionPhase::Idle)
+                == SelectionPhase::Selecting
         } else {
             false
         };
@@ -4331,7 +4438,7 @@ impl Render for TerminalView {
             session.resize(columns, rows, cell_width);
         }
         self.refresh_search_for_grid(cx);
-        if self.selecting {
+        if self.selection_phase != SelectionPhase::Idle {
             self.set_hovered_link(None);
         }
         let hovered_link = self.hovered_link.as_ref().map(|link| &link.bounds);
@@ -6619,7 +6726,7 @@ mod tests {
                 )))),
                 cursor_position: Some((2, 3)),
                 composition: None,
-                selecting: false,
+                selection_phase: SelectionPhase::Idle,
                 copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
@@ -6634,6 +6741,7 @@ mod tests {
                 can_split: true,
                 win32_input: false,
                 win32_pressed_keys: HashMap::new(),
+                command_focus_baseline: None,
                 command_started: None,
                 failed_exit_code: None,
                 search: None,
@@ -6841,7 +6949,7 @@ mod tests {
                 )))),
                 cursor_position: Some((2, 3)),
                 composition: None,
-                selecting: false,
+                selection_phase: SelectionPhase::Idle,
                 copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
@@ -6856,6 +6964,7 @@ mod tests {
                 can_split: false,
                 win32_input: false,
                 win32_pressed_keys: HashMap::new(),
+                command_focus_baseline: None,
                 command_started: None,
                 failed_exit_code: None,
                 search: None,
@@ -7823,6 +7932,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scanner_reconcile_clears_leaked_focus_mode_without_breaking_fish_or_conpty() {
+        let new_term = || {
+            let dirty = Arc::new(TerminalDamage::new(false));
+            let (ui_tx, _ui_rx) = unbounded();
+            let window_size = Arc::new(Mutex::new(WindowSize {
+                num_cols: 80,
+                num_lines: 24,
+                cell_width: 8,
+                cell_height: 18,
+            }));
+            let proxy = TerminalEventProxy {
+                replaying: Arc::new(AtomicBool::new(false)),
+                dirty,
+                sender: Arc::new(OnceLock::new()),
+                ui_events: ui_tx,
+                wake: None,
+                window_size,
+                reply_colors: TerminalReplyColors::new(Theme::dark()),
+            };
+            Term::new(
+                Config::default(),
+                &TerminalDimensions {
+                    columns: 80,
+                    rows: 24,
+                },
+                proxy,
+            )
+        };
+
+        let mut term = new_term();
+        let mut parser: alacritty_terminal::vte::ansi::Processor =
+            alacritty_terminal::vte::ansi::Processor::new();
+        let mut scanner = PtyOutputScanner::default();
+
+        // Foreground command enables 1004h and exits without 1004l -> cleared at prompt.
+        let crash_stream = b"\x1b]133;A\x07$ \x1b]133;B\x07tui\r\n\x1b]133;C\x07\x1b[?1004h\x1b]133;D;137\x07\x1b]133;A\x07$ ";
+        scanner.feed(crash_stream, |_| {});
+        parser.advance(&mut term, crash_stream);
+        scanner.reconcile_focus_mode(&mut parser, &mut term);
+        assert!(!term.mode().contains(TermMode::FOCUS_IN_OUT));
+
+        // Fish enables 1004h after 133;D;0 and before 133;A -> preserved.
+        let fish_prompt = b"\x1b]133;D;0\x07\x1b[?1004h\x1b]133;A\x07> ";
+        scanner.feed(fish_prompt, |_| {});
+        parser.advance(&mut term, fish_prompt);
+        scanner.reconcile_focus_mode(&mut parser, &mut term);
+        assert!(term.mode().contains(TermMode::FOCUS_IN_OUT));
+
+        // ConPTY enables 1004h at startup before any command -> preserved.
+        let mut conpty_term = new_term();
+        let mut conpty_parser: alacritty_terminal::vte::ansi::Processor =
+            alacritty_terminal::vte::ansi::Processor::new();
+        let mut conpty_scanner = PtyOutputScanner::default();
+        let conpty_stream =
+            b"\x1b[?9001h\x1b[?1004h\x1b]133;A\x07$ \x1b]133;C\x07out\x1b]133;D;1\x07\x1b]133;A\x07$ ";
+        conpty_scanner.feed(conpty_stream, |_| {});
+        conpty_parser.advance(&mut conpty_term, conpty_stream);
+        conpty_scanner.reconcile_focus_mode(&mut conpty_parser, &mut conpty_term);
+        assert!(conpty_term.mode().contains(TermMode::FOCUS_IN_OUT));
+    }
+
     /// App shortcuts must not swallow keys the shell needs (Escape for vim,
     /// Ctrl-L, Ctrl-[), while deliberate app chords keep working in the pane.
     #[test]
@@ -8759,7 +8930,7 @@ mod tests {
                 grid_bounds: Rc::new(Cell::new(None)),
                 cursor_position: None,
                 composition: None,
-                selecting: false,
+                selection_phase: SelectionPhase::Idle,
                 copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
@@ -8774,6 +8945,7 @@ mod tests {
                 can_split: false,
                 win32_input: false,
                 win32_pressed_keys: HashMap::new(),
+                command_focus_baseline: None,
                 command_started: None,
                 failed_exit_code: None,
                 search: None,
@@ -8899,7 +9071,7 @@ mod tests {
                 grid_bounds: Rc::new(Cell::new(None)),
                 cursor_position: None,
                 composition: None,
-                selecting: false,
+                selection_phase: SelectionPhase::Idle,
                 copy_on_select: true,
                 mouse_reported_cell: None,
                 mouse_motion_cell: None,
@@ -8914,6 +9086,7 @@ mod tests {
                 can_split: false,
                 win32_input: false,
                 win32_pressed_keys: HashMap::new(),
+                command_focus_baseline: None,
                 command_started: None,
                 failed_exit_code: None,
                 search: None,
@@ -9209,6 +9382,132 @@ mod tests {
                 cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
                 Some("keep-me")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn click_jitter_under_drag_threshold_does_not_select_or_clobber_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let (view, written) = test_view_with_session(cx, 40, 6);
+            cx.write_to_clipboard(ClipboardItem::new_string("keep-sentinel".to_string()));
+            view.update(cx, |view, cx| {
+                view.grid_bounds.set(Some(Bounds::new(
+                    gpui::point(px(10.0), px(20.0)),
+                    gpui::size(px(320.0), px(6.0 * TERMINAL_CELL_HEIGHT)),
+                )));
+                feed_view(view, b"alpha beta");
+
+                // 1. Window-focusing click with 1.5px jitter inside cell 0 must not select "a".
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: gpui::point(px(13.5), px(24.0)),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: true,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: gpui::point(px(15.0), px(24.0)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: gpui::point(px(15.0), px(24.0)),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.selected_text().is_none());
+
+                // 2. 1.5px jitter crossing a cell boundary must not select or turn Ctrl+C into Copy.
+                view.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: gpui::point(px(17.5), px(24.0)),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: gpui::point(px(19.0), px(24.0)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    },
+                    window,
+                    cx,
+                );
+                view.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: gpui::point(px(19.0), px(24.0)),
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.selected_text().is_none());
+
+                view.on_key_down(
+                    &KeyDownEvent {
+                        keystroke: key("c", None, Modifiers::control()),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("keep-sentinel")
+            );
+            assert_eq!(written.try_recv().unwrap(), b"\x03");
+        });
+    }
+
+    #[gpui::test]
+    fn local_view_clears_leaked_focus_mode_when_command_finishes(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            let (view, _written) = test_view_with_session(cx, 30, 4);
+            view.update(cx, |view, cx| {
+                let ui = {
+                    let (tx, rx) = unbounded();
+                    view.session.as_mut().unwrap().ui_events = rx;
+                    tx
+                };
+                ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandExecuted))
+                    .unwrap();
+                view.poll(cx);
+                feed_view(view, b"\x1b[?1004h");
+                assert!(view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+
+                ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandFinished(
+                    Some(130),
+                )))
+                .unwrap();
+                view.poll(cx);
+                assert!(!view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+            });
         });
     }
 
