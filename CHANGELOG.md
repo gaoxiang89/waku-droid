@@ -14,6 +14,11 @@ Write release notes for the final product users receive, not the development
 history. When a feature is still unreleased, fold its fixes and refinements into
 the original feature bullet instead of adding separate entries for them.
 
+## [0.1.67]
+
+- Copy terminal text to the clipboard as soon as you release a mouse selection, ignoring jittered clicks so focusing the window or a stray click cannot overwrite the clipboard, and reset leaked focus reporting when a command returns to the prompt
+- Answer terminal color queries (OSC 4/10/11/12) on the daemon from the desktop's active palette, so CLIs and pagers that probe colors resolve instantly over high-latency remote connections instead of timing out or leaving late replies in the shell prompt
+
 ## [0.1.66]
 
 - Manage uncommitted work from the Git graph: staged and unstaged files are grouped, each file can be staged, unstaged, or discarded inline, and the commit button opens the dialog with staged files or with all changes when nothing is staged
