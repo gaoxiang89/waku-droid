@@ -18,6 +18,8 @@ the original feature bullet instead of adding separate entries for them.
 
 - Copy terminal text to the clipboard as soon as you release a mouse selection, ignoring jittered clicks so focusing the window or a stray click cannot overwrite the clipboard, and reset leaked focus reporting when a command returns to the prompt
 - Answer terminal color queries (OSC 4/10/11/12) on the daemon from the desktop's active palette, so CLIs and pagers that probe colors resolve instantly over high-latency remote connections instead of timing out or leaving late replies in the shell prompt
+- Install OSC 133 shell integration automatically for zsh and bash terminals, so command boundaries, exit codes, and working directories work without editing your dotfiles
+- Clear leaked focus reporting when a full-screen TUI leaves the alternate screen, so the next prompt keeps receiving focus events
 
 ## [0.1.66]
 
