@@ -865,21 +865,22 @@ impl Perform for RecoveryModes {
             return;
         }
         if intermediates == b"?" && matches!(action, 'h' | 'l') {
-            if params.iter().any(|p| p.first() == Some(&9001)) {
-                self.win32_input = action == 'h';
-            }
-            if params.iter().any(|p| p.first() == Some(&1004)) {
-                self.focus_in_out = action == 'h';
-            }
-        }
-        if intermediates == b"?"
-            && matches!(action, 'h' | 'l')
-            && params.iter().any(|p| p.first() == Some(&1049))
-        {
-            let alternate = action == 'h';
-            if alternate != self.alternate {
-                std::mem::swap(&mut self.keyboard, &mut self.inactive_keyboard);
-                self.alternate = alternate;
+            for param in params.iter() {
+                match param.first().copied() {
+                    Some(9001) => self.win32_input = action == 'h',
+                    Some(1004) => self.focus_in_out = action == 'h',
+                    Some(47 | 1047 | 1049) => {
+                        let alternate = action == 'h';
+                        if alternate != self.alternate {
+                            std::mem::swap(&mut self.keyboard, &mut self.inactive_keyboard);
+                            self.alternate = alternate;
+                            if !alternate && !self.win32_input {
+                                self.focus_in_out = false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if action != 'u' {
@@ -944,6 +945,7 @@ impl Perform for RecoveryModes {
             [b"133" | b"633", b"D" | b"A", ..] => {
                 if let Some(baseline) = self.command_focus_baseline.take()
                     && !baseline
+                    && !self.win32_input
                 {
                     self.focus_in_out = false;
                 }
@@ -1464,5 +1466,27 @@ mod tests {
         conpty.append(b"\x1b[?9001h\x1b[?1004h\x1b]133;A\x07$ \x1b]133;C\x07out\x1b]133;D;1\x07\x1b]133;A\x07$ ");
         let snapshot = conpty.snapshot(None);
         assert!(snapshot.data.windows(8).any(|b| b == b"\x1b[?1004h"));
+
+        // Alternate-screen TUIs enabling 1004h before or inside alt-screen clear it on exit
+        // (?1049l / ?1047l / ?47l) even without OSC 133, while Fish's prompt still restores it.
+        for (enter, exit) in [
+            (&b"\x1b[?1004h\x1b[?1049h"[..], &b"\x1b[?1049l"[..]),
+            (&b"\x1b[?1049;1004h"[..], &b"\x1b[?1049l"[..]),
+            (&b"\x1b[?1047;1004h"[..], &b"\x1b[?1047l"[..]),
+            (&b"\x1b[?47;1004h"[..], &b"\x1b[?47l"[..]),
+        ] {
+            let mut alt_state = TerminalState::new(80, 24);
+            alt_state.append(enter);
+            assert!(alt_state.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
+            alt_state.append(exit);
+            assert!(!alt_state.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
+
+            alt_state.append(b"\x1b]133;D;0\x07\x1b[?1004h\x1b]133;A\x07> ");
+            assert!(alt_state.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
+        }
+
+        // ConPTY preserves 1004h across alternate-screen exit.
+        conpty.append(b"\x1b[?1049hfull\x1b[?1049l");
+        assert!(conpty.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
     }
 }

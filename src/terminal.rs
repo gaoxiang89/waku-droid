@@ -230,6 +230,8 @@ enum TerminalUiEvent {
     ShellMark(ShellMark),
     /// ConPTY asked for (`CSI ? 9001 h`) or released win32-input-mode.
     Win32InputMode(bool),
+    /// Alternate screen exited without Win32 input mode, clearing leaked `?1004h`.
+    ClearFocusMode,
     Exited,
     Failed(String),
 }
@@ -260,6 +262,7 @@ enum PtyScanEvent {
     WorkingDirectory(PathBuf),
     ShellMark(ShellMark),
     Win32InputMode(bool),
+    ClearFocusMode,
 }
 
 /// Finds what Alacritty's parser drops or keeps private in PTY output: OSC 9
@@ -272,6 +275,8 @@ struct PtyOutputScanner {
     state: OscScanState,
     payload: Vec<u8>,
     focus_in_out: bool,
+    win32_input: bool,
+    alternate_screen: bool,
     command_focus_baseline: Option<bool>,
 }
 
@@ -290,7 +295,7 @@ enum OscScanState {
 
 impl PtyOutputScanner {
     const MAX_PAYLOAD: usize = 4096;
-    const MAX_CSI: usize = 32;
+    const MAX_CSI: usize = 128;
 
     fn feed(&mut self, bytes: &[u8], mut found: impl FnMut(PtyScanEvent)) {
         for &byte in bytes {
@@ -307,6 +312,7 @@ impl PtyOutputScanner {
                 }
                 (OscScanState::Escape, b'c') => {
                     self.focus_in_out = false;
+                    self.alternate_screen = false;
                     self.command_focus_baseline = None;
                     OscScanState::Ground
                 }
@@ -319,11 +325,29 @@ impl PtyOutputScanner {
                     OscScanState::Csi
                 }
                 (OscScanState::Csi, b'h' | b'l') => {
-                    if win32_input_mode_params(&self.payload) {
-                        found(PtyScanEvent::Win32InputMode(byte == b'h'));
-                    }
-                    if private_mode_params(&self.payload, b"1004") {
-                        self.focus_in_out = byte == b'h';
+                    if let Some(modes) = self.payload.strip_prefix(b"?") {
+                        let enabled = byte == b'h';
+                        for mode in modes.split(|&byte| byte == b';') {
+                            match mode {
+                                b"9001" => {
+                                    self.win32_input = enabled;
+                                    found(PtyScanEvent::Win32InputMode(enabled));
+                                }
+                                b"1004" => {
+                                    self.focus_in_out = enabled;
+                                }
+                                b"47" | b"1047" | b"1049" => {
+                                    if enabled != self.alternate_screen {
+                                        self.alternate_screen = enabled;
+                                        if !enabled && !self.win32_input {
+                                            self.focus_in_out = false;
+                                            found(PtyScanEvent::ClearFocusMode);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     OscScanState::Ground
                 }
@@ -384,19 +408,8 @@ impl PtyOutputScanner {
             parser.advance(term, b"\x1b[?1004l");
         }
         self.focus_in_out = term.mode().contains(TermMode::FOCUS_IN_OUT);
+        self.alternate_screen = term.mode().contains(TermMode::ALT_SCREEN);
     }
-}
-
-fn private_mode_params(params: &[u8], target: &[u8]) -> bool {
-    params
-        .strip_prefix(b"?")
-        .is_some_and(|modes| modes.split(|&byte| byte == b';').any(|mode| mode == target))
-}
-
-/// Whether CSI parameters set or reset DEC private mode 9001, which ConPTY
-/// uses to ask the terminal for win32-input-mode key sequences.
-fn win32_input_mode_params(params: &[u8]) -> bool {
-    private_mode_params(params, b"9001")
 }
 
 fn osc_shell_mark(payload: &[u8]) -> Option<ShellMark> {
@@ -532,6 +545,7 @@ impl From<PtyScanEvent> for TerminalUiEvent {
             PtyScanEvent::WorkingDirectory(cwd) => Self::WorkingDirectory(cwd),
             PtyScanEvent::ShellMark(mark) => Self::ShellMark(mark),
             PtyScanEvent::Win32InputMode(enabled) => Self::Win32InputMode(enabled),
+            PtyScanEvent::ClearFocusMode => Self::ClearFocusMode,
         }
     }
 }
@@ -915,7 +929,9 @@ impl RemoteTerminal {
                             PtyScanEvent::Win32InputMode(enabled) => {
                                 let _ = ui_events.send(TerminalUiEvent::Win32InputMode(enabled));
                             }
-                            PtyScanEvent::Alert(_) | PtyScanEvent::ShellMark(_) => {}
+                            PtyScanEvent::Alert(_)
+                            | PtyScanEvent::ShellMark(_)
+                            | PtyScanEvent::ClearFocusMode => {}
                         });
                         parser.advance(&mut *grid, &snapshot.data);
                         alerts.reconcile_focus_mode(&mut parser, &mut *grid);
@@ -1469,12 +1485,24 @@ impl TerminalSession {
 
         let shell = crate::command_env::default_terminal_shell();
         let shell_args = crate::command_env::default_terminal_shell_args(&shell);
+        let existing_zdotdir = std::env::var("ZDOTDIR").ok();
+        let plan = crate::command_env::prepare_terminal_shell_integration(
+            &shell,
+            shell_args,
+            existing_zdotdir.as_deref(),
+        );
         let mut options = tty::Options {
-            shell: Some(Shell::new(shell.to_string_lossy().into_owned(), shell_args)),
+            shell: Some(Shell::new(shell.to_string_lossy().into_owned(), plan.args)),
             working_directory: Some(working_directory.to_path_buf()),
             drain_on_exit: false,
             ..Default::default()
         };
+        for key in plan.remove_env {
+            options.env.remove(&key);
+        }
+        for (key, value) in plan.set_env {
+            options.env.insert(key, value);
+        }
         options.env.insert("TERM".into(), "xterm-256color".into());
         options.env.insert("COLORTERM".into(), "truecolor".into());
         options.env.insert("TERM_PROGRAM".into(), "waku".into());
@@ -3161,6 +3189,9 @@ impl TerminalView {
                     }
                     self.win32_input = enabled;
                 }
+                TerminalUiEvent::ClearFocusMode => {
+                    self.clear_local_focus_mode();
+                }
                 TerminalUiEvent::ShellMark(mark) => match mark {
                     ShellMark::CommandExecuted => {
                         if self.launcher.is_local() {
@@ -3789,10 +3820,8 @@ impl TerminalView {
         .map(|(point, _)| (point.column.0, point.line.0.max(0) as usize))
     }
 
-    fn clear_leaked_command_focus_mode(&mut self) {
-        if let Some(baseline) = self.command_focus_baseline.take()
-            && self.launcher.is_local()
-            && !baseline
+    fn clear_local_focus_mode(&self) {
+        if self.launcher.is_local()
             && !self.win32_input
             && let Some(session) = &self.session
             && session.mode().contains(TermMode::FOCUS_IN_OUT)
@@ -3801,6 +3830,14 @@ impl TerminalView {
             let mut parser: alacritty_terminal::vte::ansi::Processor =
                 alacritty_terminal::vte::ansi::Processor::new();
             parser.advance(&mut *term, b"\x1b[?1004l");
+        }
+    }
+
+    fn clear_leaked_command_focus_mode(&mut self) {
+        if let Some(baseline) = self.command_focus_baseline.take()
+            && !baseline
+        {
+            self.clear_local_focus_mode();
         }
     }
 
@@ -8035,6 +8072,49 @@ mod tests {
         conpty_parser.advance(&mut conpty_term, conpty_stream);
         conpty_scanner.reconcile_focus_mode(&mut conpty_parser, &mut conpty_term);
         assert!(conpty_term.mode().contains(TermMode::FOCUS_IN_OUT));
+
+        // Alternate-screen exit clears leaked 1004h without OSC 133, including
+        // long >32-byte CSI ? parameter lists, while preserving ConPTY and Fish.
+        for (enter, exit) in [
+            (&b"\x1b[?1004h\x1b[?1049h"[..], &b"\x1b[?1049l"[..]),
+            (&b"\x1b[?1049;1004h"[..], &b"\x1b[?1049l"[..]),
+            (&b"\x1b[?1047;1004h"[..], &b"\x1b[?1047l"[..]),
+            (&b"\x1b[?47;1004h"[..], &b"\x1b[?47l"[..]),
+            (
+                &b"\x1b[?1049;25;1000;1002;1003;1006;2004;1004h"[..],
+                &b"\x1b[?1049l"[..],
+            ),
+        ] {
+            let mut alt_term = new_term();
+            let mut alt_parser: alacritty_terminal::vte::ansi::Processor =
+                alacritty_terminal::vte::ansi::Processor::new();
+            let mut alt_scanner = PtyOutputScanner::default();
+            let mut events = Vec::new();
+            alt_scanner.feed(enter, |event| events.push(event));
+            alt_parser.advance(&mut alt_term, enter);
+            alt_scanner.reconcile_focus_mode(&mut alt_parser, &mut alt_term);
+            assert!(alt_term.mode().contains(TermMode::FOCUS_IN_OUT));
+
+            alt_scanner.feed(exit, |event| events.push(event));
+            alt_parser.advance(&mut alt_term, exit);
+            alt_scanner.reconcile_focus_mode(&mut alt_parser, &mut alt_term);
+            assert!(!alt_term.mode().contains(TermMode::FOCUS_IN_OUT));
+            assert!(events.contains(&PtyScanEvent::ClearFocusMode));
+
+            alt_scanner.feed(fish_prompt, |_| {});
+            alt_parser.advance(&mut alt_term, fish_prompt);
+            alt_scanner.reconcile_focus_mode(&mut alt_parser, &mut alt_term);
+            assert!(alt_term.mode().contains(TermMode::FOCUS_IN_OUT));
+        }
+
+        let mut conpty_events = Vec::new();
+        conpty_scanner.feed(b"\x1b[?1049hfull\x1b[?1049l", |event| {
+            conpty_events.push(event);
+        });
+        conpty_parser.advance(&mut conpty_term, b"\x1b[?1049hfull\x1b[?1049l");
+        conpty_scanner.reconcile_focus_mode(&mut conpty_parser, &mut conpty_term);
+        assert!(conpty_term.mode().contains(TermMode::FOCUS_IN_OUT));
+        assert!(!conpty_events.contains(&PtyScanEvent::ClearFocusMode));
     }
 
     /// App shortcuts must not swallow keys the shell needs (Escape for vim,
@@ -9550,6 +9630,19 @@ mod tests {
                 .unwrap();
                 view.poll(cx);
                 assert!(!view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+
+                // ClearFocusMode clears leaked 1004h when win32_input is off, and
+                // preserves it when win32_input is on.
+                feed_view(view, b"\x1b[?1004h");
+                ui.send(TerminalUiEvent::ClearFocusMode).unwrap();
+                view.poll(cx);
+                assert!(!view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+
+                ui.send(TerminalUiEvent::Win32InputMode(true)).unwrap();
+                feed_view(view, b"\x1b[?1004h");
+                ui.send(TerminalUiEvent::ClearFocusMode).unwrap();
+                view.poll(cx);
+                assert!(view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
             });
         });
     }

@@ -33,6 +33,14 @@ mod platform {
         Shutdown,
     }
 
+    enum DaemonShellSpec {
+        Custom(Shell),
+        Default {
+            path: std::path::PathBuf,
+            args: Vec<String>,
+        },
+    }
+
     pub struct DaemonTerminal {
         output: crate::terminal_state::TerminalEvents,
         pty: Arc<Mutex<tty::Pty>>,
@@ -95,12 +103,15 @@ mod platform {
         ) -> anyhow::Result<Self> {
             let shell = crate::command_env::default_terminal_shell();
             let shell_args = crate::command_env::default_terminal_shell_args(&shell);
-            Self::open_with_shell_and_scope_and_colors(
+            Self::open_with_shell_spec(
                 cwd,
                 cols,
                 rows,
                 events,
-                Shell::new(shell.to_string_lossy().into_owned(), shell_args),
+                DaemonShellSpec::Default {
+                    path: shell,
+                    args: shell_args,
+                },
                 cli_bin_dir,
                 remote_scope,
                 colors,
@@ -163,6 +174,29 @@ mod platform {
             remote_scope: bool,
             colors: Option<waku_protocol::TerminalThemeColors>,
         ) -> anyhow::Result<Self> {
+            Self::open_with_shell_spec(
+                cwd,
+                cols,
+                rows,
+                events,
+                DaemonShellSpec::Custom(shell),
+                cli_bin_dir,
+                remote_scope,
+                colors,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn open_with_shell_spec(
+            cwd: &std::path::Path,
+            cols: u16,
+            rows: u16,
+            events: EventSink,
+            shell_spec: DaemonShellSpec,
+            cli_bin_dir: Option<&std::path::Path>,
+            remote_scope: bool,
+            colors: Option<waku_protocol::TerminalThemeColors>,
+        ) -> anyhow::Result<Self> {
             let events = crate::terminal_state::TerminalEvents::new_with_colors(
                 events,
                 cols,
@@ -177,7 +211,7 @@ mod platform {
             }
 
             let mut options = tty::Options {
-                shell: Some(shell),
+                shell: None,
                 working_directory: Some(cwd.to_owned()),
                 drain_on_exit: false,
                 ..Default::default()
@@ -215,6 +249,24 @@ mod platform {
             } else {
                 options.env.remove(crate::OPEN_SCOPE_ENV);
             }
+            options.shell = Some(match shell_spec {
+                DaemonShellSpec::Custom(shell) => shell,
+                DaemonShellSpec::Default { path, args } => {
+                    let existing_zdotdir = options.env.get("ZDOTDIR").cloned();
+                    let plan = crate::command_env::prepare_terminal_shell_integration(
+                        &path,
+                        args,
+                        existing_zdotdir.as_deref(),
+                    );
+                    for key in plan.remove_env {
+                        options.env.remove(&key);
+                    }
+                    for (key, value) in plan.set_env {
+                        options.env.insert(key, value);
+                    }
+                    Shell::new(path.to_string_lossy().into_owned(), plan.args)
+                }
+            });
             options.env.insert("TERM".into(), "xterm-256color".into());
             options.env.insert("COLORTERM".into(), "truecolor".into());
             // Same identity as a local terminal: the app's own emulator

@@ -1004,6 +1004,80 @@ pub fn default_terminal_shell_args(shell: &Path) -> Vec<String> {
 }
 
 #[cfg(unix)]
+static SHELL_SHIM_WRITE_ID: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn materialize_shell_shim_dir(subdir: &str, files: &[(&str, &str)]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = dirs::cache_dir().or_else(|| dirs::home_dir().map(|home| home.join(".cache")))?;
+    let app_dir = if cfg!(debug_assertions) {
+        "narel-dev"
+    } else {
+        "narel"
+    };
+    let dir = base.join(app_dir).join("shell-integration").join(subdir);
+    fs::create_dir_all(&dir).ok()?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    for &(name, content) in files {
+        let path = dir.join(name);
+        if fs::read(&path).ok().as_deref() == Some(content.as_bytes()) {
+            continue;
+        }
+        let seq = SHELL_SHIM_WRITE_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+        if fs::write(&tmp, content.as_bytes()).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+pub fn prepare_terminal_shell_integration(
+    shell: &Path,
+    default_args: Vec<String>,
+    existing_zdotdir: Option<&str>,
+) -> waku_protocol::shell_integration::ShellLaunchPlan {
+    use waku_protocol::shell_integration::build_launch_plan;
+    #[cfg(unix)]
+    use waku_protocol::shell_integration::{
+        BASH_RC, ShellIntegrationKind, ZSH_ENV, ZSH_LOGIN, ZSH_PROFILE, ZSH_RC, classify_shell,
+    };
+
+    #[cfg(unix)]
+    let shim_dir = match classify_shell(shell) {
+        Some(ShellIntegrationKind::Zsh) => materialize_shell_shim_dir(
+            "zsh",
+            &[
+                (".zshenv", ZSH_ENV),
+                (".zprofile", ZSH_PROFILE),
+                (".zshrc", ZSH_RC),
+                (".zlogin", ZSH_LOGIN),
+            ],
+        ),
+        Some(ShellIntegrationKind::Bash) => {
+            materialize_shell_shim_dir("bash", &[("bashrc", BASH_RC)])
+        }
+        Some(ShellIntegrationKind::PowerShell) | None => None,
+    };
+    #[cfg(not(unix))]
+    let shim_dir: Option<PathBuf> = None;
+
+    build_launch_plan(
+        shell,
+        default_args,
+        cfg!(not(windows)),
+        shim_dir.as_deref(),
+        existing_zdotdir,
+    )
+}
+
+#[cfg(unix)]
 fn account_default_shell() -> Option<PathBuf> {
     let suggested_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
     let mut buffer_size = if suggested_size > 0 {

@@ -84,9 +84,9 @@ impl DaemonTerminal {
         let writer = pair.master.take_writer()?;
         let shell = crate::command_env::default_terminal_shell();
         let mut command = CommandBuilder::new(&shell);
-        command.args(crate::command_env::default_terminal_shell_args(&shell));
         command.cwd(cwd);
         let mut env_path: Option<std::ffi::OsString> = None;
+        let mut existing_zdotdir: Option<String> = None;
         for (name, value) in crate::command_env::shell_environment() {
             if name
                 .to_string_lossy()
@@ -97,6 +97,9 @@ impl DaemonTerminal {
             if name.to_string_lossy().eq_ignore_ascii_case("PATH") {
                 env_path = Some(value);
                 continue;
+            }
+            if name.to_string_lossy().eq_ignore_ascii_case("ZDOTDIR") {
+                existing_zdotdir = Some(value.to_string_lossy().into_owned());
             }
             command.env(name, value);
         }
@@ -111,6 +114,19 @@ impl DaemonTerminal {
             command.env(crate::OPEN_SCOPE_ENV, crate::OPEN_SCOPE_REMOTE);
         } else {
             command.env_remove(crate::OPEN_SCOPE_ENV);
+        }
+        let default_args = crate::command_env::default_terminal_shell_args(&shell);
+        let plan = crate::command_env::prepare_terminal_shell_integration(
+            &shell,
+            default_args,
+            existing_zdotdir.as_deref(),
+        );
+        command.args(plan.args);
+        for key in plan.remove_env {
+            command.env_remove(key);
+        }
+        for (key, value) in plan.set_env {
+            command.env(key, value);
         }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
