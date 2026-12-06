@@ -408,7 +408,12 @@ impl PtyOutputScanner {
             parser.advance(term, b"\x1b[?1004l");
         }
         self.focus_in_out = term.mode().contains(TermMode::FOCUS_IN_OUT);
-        self.alternate_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        // Adopt the terminal's alternate-screen state only when it is set: the
+        // parser reports ALT_SCREEN for 1049 but not for 47/1047, which the
+        // scanner still tracks so their exit can clear leaked focus reporting.
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            self.alternate_screen = true;
+        }
     }
 }
 
