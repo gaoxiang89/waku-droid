@@ -200,7 +200,14 @@ if (Microsoft.PowerShell.Management\Test-Path Function:\PSConsoleHostReadLine) {
 }"#;
 
 pub fn classify_shell(shell: &Path) -> Option<ShellIntegrationKind> {
-    let stem = shell.file_stem()?.to_str()?;
+    // Classify both separator styles so a Windows path resolves on Unix too,
+    // where `Path` treats `\` as an ordinary character.
+    let raw = shell.to_str()?;
+    let name = raw
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()?;
+    let stem = Path::new(name).file_stem()?.to_str()?;
     if stem.eq_ignore_ascii_case("zsh") {
         Some(ShellIntegrationKind::Zsh)
     } else if stem.eq_ignore_ascii_case("bash") {
