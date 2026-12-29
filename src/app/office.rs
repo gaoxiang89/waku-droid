@@ -1,0 +1,607 @@
+//! A single read-only Office preview, independent of text editor reloads and saves.
+mod parse;
+#[cfg(test)]
+mod tests;
+use super::*;
+use crate::ui::ActivationExt as _;
+use gpui::{ScrollDelta, ScrollStrategy, UniformListScrollHandle, uniform_list};
+use parse::{Content, Sheet};
+
+pub(super) fn supports(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("docx") || ext.eq_ignore_ascii_case("xlsx")
+    })
+}
+
+#[derive(PartialEq)]
+struct Key {
+    host: HostKey,
+    generation: u64,
+    root: PathBuf,
+    path: String,
+}
+
+pub(super) struct CachedPreview {
+    key: Rc<Key>,
+    state: State,
+    index: usize,
+}
+
+enum State {
+    Loading(gpui::Task<()>),
+    Failed(String),
+    Word {
+        pages: Vec<String>,
+        view: Box<MarkdownView>,
+        images: md::render::ImageLoader,
+    },
+    Excel {
+        sheets: Vec<Arc<Sheet>>,
+        grid: Grid,
+    },
+}
+
+struct Grid {
+    row: usize,
+    col: usize,
+    left: usize,
+    scroll: UniformListScrollHandle,
+    bar: Rc<ScrollbarState>,
+}
+impl Grid {
+    fn new() -> Self {
+        Self {
+            row: 0,
+            col: 0,
+            left: 0,
+            scroll: UniformListScrollHandle::new(),
+            bar: ScrollbarState::new(),
+        }
+    }
+}
+
+fn column(mut c: usize) -> String {
+    let mut name = String::new();
+    loop {
+        name.insert(0, (b'A' + (c % 26) as u8) as char);
+        if c < 26 {
+            return name;
+        }
+        c = c / 26 - 1;
+    }
+}
+
+fn display(value: &str) -> String {
+    if value.len() <= 512 {
+        value.to_owned()
+    } else {
+        format!("{}…", &value[..value.floor_char_boundary(512)])
+    }
+}
+
+impl CachedPreview {
+    fn ready(data: Content) -> State {
+        match data {
+            Content::Workbook(sheets) => State::Excel {
+                sheets: sheets.into_iter().map(Arc::new).collect(),
+                grid: Grid::new(),
+            },
+            Content::Document { pages, images } => {
+                let mut view = Box::new(MarkdownView::new());
+                view.set_text(&pages[0], false);
+                let images = Rc::new(move |path: &md::image_path::ImagePath| {
+                    images
+                        .get(&path.path)
+                        .cloned()
+                        .map(gpui::ImageSource::from)
+                        .unwrap_or_else(|| gpui::ImageSource::Custom(Arc::new(|_, _| None)))
+                });
+                State::Word {
+                    pages,
+                    view,
+                    images,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Refresh,
+    Previous,
+    Next,
+    Left,
+    Right,
+    Copy,
+}
+
+impl Waku {
+    fn discard_office_preview(&mut self, cx: &mut Context<Self>) {
+        // Releasing a large sparse grid can free hundreds of thousands of strings.
+        if let Some(CachedPreview {
+            state: State::Excel { sheets, .. },
+            ..
+        }) = self.office_preview.take()
+        {
+            cx.background_executor()
+                .spawn(async move { drop(sheets) })
+                .detach();
+        }
+    }
+
+    fn office_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        let Some(preview) = self.office_preview.as_mut() else {
+            return;
+        };
+        let index = &mut preview.index;
+        if matches!(action, Action::Refresh) {
+            self.discard_office_preview(cx);
+        } else {
+            match &mut preview.state {
+                State::Word { pages, view, .. } => {
+                    *index = match action {
+                        Action::Previous => index.saturating_sub(1),
+                        Action::Next => (*index + 1).min(pages.len() - 1),
+                        _ => return,
+                    };
+                    view.set_text(&pages[*index], false);
+                    self.file_preview_scroll_handle
+                        .set_offset(point(px(0.), px(0.)));
+                    self.file_preview_selection = TranscriptSelection::default();
+                }
+                State::Excel { sheets, grid } => {
+                    let sheet = &sheets[*index];
+                    match action {
+                        Action::Previous | Action::Next => {
+                            *index = if matches!(action, Action::Previous) {
+                                index.saturating_sub(1)
+                            } else {
+                                (*index + 1).min(sheets.len() - 1)
+                            };
+                            *grid = Grid::new();
+                        }
+                        Action::Left => grid.left = grid.left.saturating_sub(1),
+                        Action::Right => grid.left = (grid.left + 1).min(sheet.cols - 1),
+                        Action::Copy => {
+                            let value = sheet
+                                .cells
+                                .get(&(grid.row, grid.col))
+                                .map_or("", AsRef::as_ref);
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+                        }
+                        _ => return,
+                    }
+                }
+                _ => return,
+            }
+        }
+        cx.notify();
+    }
+
+    fn office_button(
+        &self,
+        id: &'static str,
+        label: String,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let focus = self.transcript_control_focus(id, cx);
+        div()
+            .id(id)
+            .track_focus(&focus)
+            .tab_index(0)
+            .flex_none()
+            .min_w(px(26.))
+            .h(px(26.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_default()
+            .hover(|s| s.bg(theme.overlay))
+            .focus_visible(|s| s.border_1().border_color(theme.accent))
+            .child(label)
+            .on_activation(cx, move |this, _, cx| this.office_action(action, cx))
+    }
+
+    pub(super) fn render_office_preview(
+        &mut self,
+        path: String,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        let Some(root) = self.selected_workspace_path() else {
+            return div().child(tr!("files.no_project_is_open"));
+        };
+        let host = self.selected_host_key();
+        let generation = self.hosts.get(&host).map_or(0, |h| h.generation);
+        if !self.office_preview.as_ref().is_some_and(|p| {
+            p.key.host == host
+                && p.key.generation == generation
+                && p.key.path == path
+                && p.key.root == root
+        }) {
+            let key = Rc::new(Key {
+                host,
+                generation,
+                root: root.to_owned(),
+                path: path.clone(),
+            });
+            let token = key.clone();
+            self.discard_office_preview(cx);
+            let workspace = self.workspace_client();
+            let task = cx.spawn(async move |weak, cx| {
+                let root = token.root.clone();
+                let path = token.path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = markdown_images::read_workspace_bytes(
+                            &workspace,
+                            &root,
+                            &path,
+                            24 << 20,
+                        )?;
+                        parse::parse(&bytes, path.to_ascii_lowercase().ends_with(".xlsx"))
+                    })
+                    .await;
+                weak.update(cx, move |this, cx| {
+                    let Some(p) = this
+                        .office_preview
+                        .as_mut()
+                        .filter(|p| Rc::ptr_eq(&p.key, &token))
+                    else {
+                        return;
+                    };
+                    p.state = match result {
+                        Ok(data) => CachedPreview::ready(data),
+                        Err(e) => State::Failed(format!("{e:#}")),
+                    };
+                    cx.notify();
+                })
+                .ok();
+            });
+            self.office_preview = Some(CachedPreview {
+                key,
+                index: 0,
+                state: State::Loading(task),
+            });
+            self.file_preview_selection = TranscriptSelection::default();
+            self.file_preview_scroll_handle = ScrollHandle::new();
+        }
+        let preview = self.office_preview.as_ref().unwrap();
+        let index = preview.index;
+        let mut pane = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .text_size(sp(12.5))
+            .text_color(theme.text)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .h(px(36.))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(file_icon(right_panel::file_icon_for_path(&path), 13.))
+                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                    .child(self.office_button(
+                        "office-refresh",
+                        tr!("common.refresh"),
+                        Action::Refresh,
+                        cx,
+                    )),
+            );
+        let (count, title) = match &preview.state {
+            State::Loading(_task) => {
+                return pane.child(div().p(px(16.)).child(tr!("files.loading_file")));
+            }
+            State::Failed(error) => {
+                return pane.child(
+                    div()
+                        .p(px(16.))
+                        .child(format!("{}\n{error}", tr!("files.office_failed"))),
+                );
+            }
+            State::Word { pages, .. } => (pages.len(), tr!("files.office_section")),
+            State::Excel { sheets, .. } => (sheets.len(), sheets[index].name.clone()),
+        };
+        if count > 1 || matches!(preview.state, State::Excel { .. }) {
+            pane = pane.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .h(px(34.))
+                    .bg(theme.overlay)
+                    .when(index > 0, |d| {
+                        d.child(self.office_button("office-prev", "‹".into(), Action::Previous, cx))
+                    })
+                    .child(div().min_w_0().truncate().child(title))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.text_secondary)
+                            .child(format!("{} / {count}", index + 1)),
+                    )
+                    .when(index + 1 < count, |d| {
+                        d.child(self.office_button("office-next", "›".into(), Action::Next, cx))
+                    }),
+            );
+        }
+        match &preview.state {
+            State::Word { view, images, .. } => {
+                let palette = MarkdownPalette::from_theme(&theme);
+                let ctx = MarkdownCtx::new(
+                    format!("word-{path}-{index}"),
+                    &palette,
+                    MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size),
+                    self.file_preview_selection.clone(),
+                )
+                .with_math_enabled(false)
+                .with_link_handler(self.markdown_link_handler.clone())
+                .with_images(md::image_path::ImageBase::directory("/"), images.clone());
+                let document = md::render::markdown(view, &ctx);
+                let focus = self.transcript_control_focus("word-body", cx);
+                pane.child(
+                    div()
+                        .id("word-body")
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .track_focus(&focus)
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_1().border_color(theme.accent))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            let handle = &this.file_preview_scroll_handle;
+                            let max = handle.max_offset().y;
+                            let page = handle.bounds().size.height;
+                            let y = handle.offset().y;
+                            let next = match event.keystroke.key.as_str() {
+                                "up" => y + px(32.),
+                                "down" => y - px(32.),
+                                "pageup" => y + page,
+                                "pagedown" | "space" => y - page,
+                                "home" => px(0.),
+                                "end" => -max,
+                                _ => return,
+                            };
+                            handle.set_offset(point(px(0.), next.clamp(-max, px(0.))));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(self.render_document_body(&path, document, cx)),
+                )
+            }
+            State::Excel { sheets, grid } => {
+                pane.child(self.render_sheet(sheets[index].clone(), grid, width, cx))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn render_sheet(
+        &self,
+        sheet: Arc<Sheet>,
+        grid: &Grid,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        let focus = self.transcript_control_focus("excel-grid", cx);
+        let visible = (((width - 62.) / 112.).floor() as usize)
+            .max(1)
+            .min(sheet.cols);
+        let left = grid.left.min(sheet.cols - visible);
+        let selected = (grid.row, grid.col);
+        let value = sheet.cells.get(&selected).map_or("", AsRef::as_ref);
+        let controls = div()
+            .flex()
+            .flex_none()
+            .h(px(34.))
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("{}{}", column(grid.col), grid.row + 1)),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(display(value)))
+            .child(self.office_button("excel-copy", tr!("common.copy"), Action::Copy, cx))
+            .when(left > 0, |d| {
+                d.child(self.office_button("excel-left", "←".into(), Action::Left, cx))
+            })
+            .when(left + visible < sheet.cols, |d| {
+                d.child(self.office_button("excel-right", "→".into(), Action::Right, cx))
+            });
+        let cell = move || {
+            div()
+                .min_w_0()
+                .flex_1()
+                .h(px(26.))
+                .px(px(6.))
+                .line_height(px(26.))
+                .truncate()
+                .border_b_1()
+                .border_r_1()
+                .border_color(theme.border)
+        };
+        let gutter = move || {
+            div()
+                .flex_none()
+                .w(px(56.))
+                .h(px(26.))
+                .line_height(px(26.))
+                .px(px(6.))
+                .bg(theme.overlay)
+                .text_color(theme.text_secondary)
+                .border_b_1()
+                .border_r_1()
+                .border_color(theme.border)
+        };
+        let header = div()
+            .flex()
+            .flex_none()
+            .bg(theme.overlay)
+            .child(gutter())
+            .children((left..left + visible).map(|col| cell().child(column(col))));
+        let weak = cx.weak_entity();
+        let row_focus = focus.clone();
+        let rows = uniform_list("excel-rows", sheet.rows, move |range, _, _| {
+            range
+                .map(|r| {
+                    let mut row = div()
+                        .flex()
+                        .w_full()
+                        .h(px(26.))
+                        .child(gutter().child((r + 1).to_string()));
+                    for col in left..left + visible {
+                        let weak = weak.clone();
+                        let focus = row_focus.clone();
+                        let value = sheet.cells.get(&(r, col)).map_or("", AsRef::as_ref);
+                        row = row.child(
+                            cell()
+                                .id(("excel-cell", r * 16384 + col))
+                                .when(selected == (r, col), |d| {
+                                    d.bg(theme.overlay_strong)
+                                        .border_1()
+                                        .border_color(theme.accent)
+                                        .font_weight(FontWeight::BOLD)
+                                })
+                                .child(display(value))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    window.focus(&focus, cx);
+                                    weak.update(cx, |this, cx| {
+                                        if let Some(CachedPreview {
+                                            state: State::Excel { grid, .. },
+                                            ..
+                                        }) = this.office_preview.as_mut()
+                                        {
+                                            grid.row = r;
+                                            grid.col = col;
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    row
+                })
+                .collect()
+        })
+        .size_full()
+        .track_scroll(&grid.scroll);
+        let scroll = grid.scroll.0.borrow().base_handle.clone();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(controls)
+            .child(
+                div()
+                    .id("excel-grid")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_1().border_color(theme.accent))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        let Some(CachedPreview {
+                            state: State::Excel { grid, sheets },
+                            index,
+                            ..
+                        }) = this.office_preview.as_mut()
+                        else {
+                            return;
+                        };
+                        let sheet = &sheets[*index];
+                        let mods = &event.keystroke.modifiers;
+                        match event.keystroke.key.as_str() {
+                            "c" if mods.control || mods.platform => {
+                                this.office_action(Action::Copy, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "up" => grid.row = grid.row.saturating_sub(1),
+                            "down" => grid.row = (grid.row + 1).min(sheet.rows - 1),
+                            "left" => grid.col = grid.col.saturating_sub(1),
+                            "right" => grid.col = (grid.col + 1).min(sheet.cols - 1),
+                            "home" => {
+                                grid.col = 0;
+                                if mods.control || mods.platform {
+                                    grid.row = 0;
+                                }
+                            }
+                            "end" => {
+                                grid.col = sheet.cols - 1;
+                                if mods.control || mods.platform {
+                                    grid.row = sheet.rows - 1;
+                                }
+                            }
+                            "pageup" => grid.row = grid.row.saturating_sub(20),
+                            "pagedown" => grid.row = (grid.row + 20).min(sheet.rows - 1),
+                            _ => return,
+                        }
+                        grid.left = left
+                            .min(grid.col)
+                            .max((grid.col + 1).saturating_sub(visible));
+                        grid.scroll.scroll_to_item(grid.row, ScrollStrategy::Center);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .on_scroll_wheel(cx.listener(
+                        move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                            let (x, y) = match event.delta {
+                                ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+                                ScrollDelta::Lines(d) => (d.x, d.y),
+                            };
+                            let delta = if event.modifiers.shift && x == 0. {
+                                y
+                            } else {
+                                x
+                            };
+                            if delta != 0. && (event.modifiers.shift || x.abs() > y.abs()) {
+                                this.office_action(
+                                    if delta > 0. {
+                                        Action::Left
+                                    } else {
+                                        Action::Right
+                                    },
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(header)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(rows)
+                            .child(scrollbar::vertical(&scroll, &grid.bar)),
+                    ),
+            )
+    }
+}

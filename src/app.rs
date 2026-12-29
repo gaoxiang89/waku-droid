@@ -639,6 +639,7 @@ pub struct Waku {
     pub(super) right_panel_editor_scrollbar: Rc<ScrollbarState>,
     pub(super) file_preview_markdown: RefCell<Option<(String, md::render::MarkdownView)>>,
     pub(super) file_preview_selection: TranscriptSelection,
+    office_preview: Option<office::CachedPreview>,
     pub(super) file_preview_scroll_handle: ScrollHandle,
     pub(super) file_preview_scrollbar: Rc<ScrollbarState>,
     pub(super) right_panel_pending_tab_reveal: Option<usize>,
@@ -760,6 +761,7 @@ mod header;
 mod hosts;
 mod markdown_images;
 mod notifications;
+mod office;
 mod project_picker;
 mod remote_folder_picker;
 mod render;
@@ -1766,6 +1768,7 @@ impl Waku {
                 right_panel_editor_scrollbar: ScrollbarState::new(),
                 file_preview_markdown: RefCell::new(None),
                 file_preview_selection: TranscriptSelection::default(),
+                office_preview: None,
                 file_preview_scroll_handle: ScrollHandle::new(),
                 file_preview_scrollbar: ScrollbarState::new(),
                 right_panel_pending_tab_reveal: None,

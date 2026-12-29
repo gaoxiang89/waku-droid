@@ -16,7 +16,7 @@ use super::*;
 use crate::md::image_path::{self, ImagePath};
 
 /// Larger images show their URL instead; a screenshot is a few megabytes.
-const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub(super) const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// One image on one host. The host generation is part of the identity, so a
 /// reconnect reads again instead of reusing what the old connection returned.
@@ -102,13 +102,14 @@ impl Waku {
 fn read_host_file(workspace: &waku_client::WorkspaceClient, path: &str) -> anyhow::Result<Vec<u8>> {
     let (root, name) =
         image_path::split_parent(path).ok_or_else(|| anyhow::anyhow!("not a file path: {path}"))?;
-    read_workspace_image(workspace, Path::new(root), name)
+    read_workspace_bytes(workspace, Path::new(root), name, MAX_IMAGE_BYTES)
 }
 
-pub(super) fn read_workspace_image(
+pub(super) fn read_workspace_bytes(
     workspace: &waku_client::WorkspaceClient,
     root: &Path,
     name: &str,
+    limit: u64,
 ) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
@@ -116,7 +117,7 @@ pub(super) fn read_workspace_image(
             root: PathBuf::from(root),
             relative_path: PathBuf::from(name),
             offset: bytes.len() as u64,
-            length: MAX_IMAGE_BYTES,
+            length: limit,
         })?;
         let waku_client::WorkspaceResult::FileChunk {
             bytes: chunk,
@@ -125,8 +126,8 @@ pub(super) fn read_workspace_image(
         else {
             anyhow::bail!("the daemon returned an invalid file response");
         };
-        if total_bytes > MAX_IMAGE_BYTES {
-            anyhow::bail!("{name} is larger than {} MB", MAX_IMAGE_BYTES / 1024 / 1024);
+        if total_bytes > limit {
+            anyhow::bail!("{name} is larger than {} MB", limit / 1024 / 1024);
         }
         let chunk = base64::engine::general_purpose::STANDARD.decode(chunk.trim())?;
         if chunk.is_empty() {

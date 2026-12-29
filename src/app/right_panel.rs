@@ -1476,7 +1476,12 @@ fn read_right_panel_file(
     relative_path: &str,
 ) -> PanelFile {
     if let Some(format) = binary_image_format(relative_path) {
-        return match markdown_images::read_workspace_image(workspace, project_path, relative_path) {
+        return match markdown_images::read_workspace_bytes(
+            workspace,
+            project_path,
+            relative_path,
+            markdown_images::MAX_IMAGE_BYTES,
+        ) {
             Ok(bytes) => PanelFile::Image(Arc::new(gpui::Image::from_bytes(format, bytes))),
             Err(error) => PanelFile::Error(format!("{}\n{error}", tr!("files.image_unavailable"))),
         };
@@ -6216,6 +6221,9 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
+        if office::supports(&relative_path) {
+            return self.render_office_preview(relative_path, panel_width, cx);
+        }
         let (editor_state, writable, _) =
             self.ensure_right_panel_file_editor(&relative_path, window, cx);
 
@@ -6758,7 +6766,16 @@ impl Waku {
             None => ctx,
         };
         let document = md::render::markdown(view, &ctx);
+        self.render_document_body(relative_path, document, cx)
+    }
 
+    pub(super) fn render_document_body(
+        &self,
+        relative_path: &str,
+        document: Option<AnyElement>,
+        cx: &App,
+    ) -> Div {
+        let theme = Theme::current(cx);
         let selection_input = {
             let selection = self.file_preview_selection.clone();
             canvas(

@@ -852,6 +852,10 @@ files.path_copied:
   en: Copied path
 files.invalid_name:
   en: "Names cannot be empty or contain path separators"
+files.office_failed:
+  en: Unable to preview this document
+files.office_section:
+  en: Section
 files.preview_image:
   en: Preview image
 files.image_unavailable:

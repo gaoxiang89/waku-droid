@@ -438,6 +438,8 @@ files.copy_path: パスをコピー
 files.copy_relative_path: 相対パスをコピー
 files.path_copied: パスをコピーしました
 files.invalid_name: "名前を空にすること、パス区切り文字を含めることはできません"
+files.office_failed: この文書をプレビューできません
+files.office_section: セクション
 files.preview_image: 画像をプレビュー
 files.image_unavailable: この画像を表示できません
 files.preview_markdown: Markdown をプレビュー
