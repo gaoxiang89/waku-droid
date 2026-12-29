@@ -8,7 +8,6 @@
 ;   /DAppVersion=<version>  /DArch=<x86_64|aarch64>
 ;   /DStageDir=<dir with the built executables>  /DOutputDir=<dir>
 ;   /DHasRemoteDaemons=<0|1> (optional; defaults to 0)
-;   /DHasComputerUse=<0|1> (optional; defaults to 0)
 
 #ifndef AppVersion
   #error AppVersion must be defined (ISCC /DAppVersion=...)
@@ -25,10 +24,6 @@
 #ifndef HasRemoteDaemons
   #define HasRemoteDaemons 0
 #endif
-#ifndef HasComputerUse
-  #define HasComputerUse 0
-#endif
-
 ; An x64 build is worth allowing on Arm, where it runs emulated; an arm64
 ; build on x64 is not, so refuse it up front rather than installing something
 ; that cannot start.
@@ -92,13 +87,6 @@ Source: "{#StageDir}\narel.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Console-subsystem CLI binary; `{app}\bin` is what gets registered on PATH.
 Source: "{#StageDir}\bin\narel.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#StageDir}\narel-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
-#if Int(HasComputerUse, 0) != 0
-Source: "{#StageDir}\narel_js_repl.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\narel_computer_use.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\cua_driver_sdk.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\cua-driver-uia.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\resources\*"; DestDir: "{app}\resources"; Flags: ignoreversion recursesubdirs createallsubdirs
-#endif
 ; Linux daemons for WSL and SSH hosts. A local build may package without them.
 Source: "{#StageDir}\remote\*"; DestDir: "{app}\remote"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -109,7 +97,8 @@ Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 #if Int(HasRemoteDaemons, 0) != 0
 Type: filesandordirs; Name: "{app}\remote"
 #endif
-#if Int(HasComputerUse, 0) == 0
+; Remove helper binaries and skills from installs that predate the
+; terminal-first build.
 Type: files; Name: "{app}\narel_js_repl.exe"
 Type: files; Name: "{app}\narel_computer_use.exe"
 Type: files; Name: "{app}\cua_driver_sdk.dll"
@@ -117,7 +106,6 @@ Type: files; Name: "{app}\cua-driver-uia.exe"
 Type: files; Name: "{app}\resources\computer-use\pi-extension.ts"
 Type: files; Name: "{app}\resources\computer-use\CUA-LICENSE"
 Type: filesandordirs; Name: "{app}\resources\skills\narel-computer-use"
-#endif
 
 [Icons]
 Name: "{group}\Narel"; Filename: "{app}\narel.exe"

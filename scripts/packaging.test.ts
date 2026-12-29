@@ -1,17 +1,34 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { extractReleaseNotes } from "./changelog";
 
 const root = resolve(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 
-test("macOS release checks match the bundler's executable and skill paths", () => {
+test("release notes stop at the next version on Windows and Unix checkouts", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const changelog = [
+      "## [Unreleased]",
+      "## [1.2.3]",
+      "",
+      "- First",
+      "- Second",
+      "",
+      "## [1.2.2]",
+      "- Older",
+    ].join(newline);
+    expect(extractReleaseNotes(changelog, "1.2.3")).toBe("- First\n- Second");
+  }
+});
+
+test("macOS release checks match the terminal workspace executables", () => {
   const release = read("scripts/release.ts");
   const bundle = read("scripts/bundle.sh");
   expect(release).toContain('const releaseExecutable = join(releaseDirectory, "narel");');
   expect(release).not.toContain('"waku-computer-use"');
-  expect(release.match(/"narel-computer-use"/g)?.length).toBe(2);
-  expect(bundle).toContain('Resources/skills/narel-computer-use');
+  expect(release).not.toContain('narel_js_repl');
+  expect(bundle).not.toContain('narel_js_repl');
   expect(bundle).toContain('$cargo_target_dir/$profile/narel');
 });
 
@@ -22,13 +39,15 @@ test("Windows installer redirects an occupied default without overwriting Waku",
   expect(installer).toContain("if IsWakuInstallDir(WizardDirValue) then");
 });
 
-test("Windows packaging keeps Computer Use opt-in and cleans stale artifacts", () => {
+test("Windows packaging drops legacy Computer Use artifacts", () => {
   const bundler = read("scripts/bundle-windows.ts");
   const installer = read("resources/windows/narel.iss");
-  expect(bundler).toContain('process.env.WAKU_BUNDLE_COMPUTER_USE === "1"');
-  expect(bundler).toContain('/DHasComputerUse=${includeComputerUse ? 1 : 0}');
-  expect(installer).toContain("#if Int(HasComputerUse, 0) != 0");
-  expect(installer).toContain("#if Int(HasComputerUse, 0) == 0");
+  expect(bundler).not.toContain("cua-driver");
+  expect(bundler).not.toContain("narel_js_repl");
+  expect(bundler).not.toContain("narel_computer_use");
+  expect(installer).not.toContain("HasComputerUse");
+  expect(installer).toContain('Name: "{app}\\narel_js_repl.exe"');
+  expect(installer).toContain('Name: "{app}\\narel_computer_use.exe"');
   expect(installer).toContain('Name: "{app}\\cua_driver_sdk.dll"');
   expect(installer).toContain('Name: "{app}\\cua-driver-uia.exe"');
   expect(installer).toContain('Name: "{app}\\resources\\computer-use\\pi-extension.ts"');

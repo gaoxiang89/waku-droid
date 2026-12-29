@@ -64,7 +64,6 @@ async function existingTargets(): Promise<Target[]> {
 
 // Checkout-local state and build artifacts. Keep the release cache intact.
 addCandidate(join(projectRoot, "temp"));
-addCandidate(join(projectRoot, ".waku-cache", "computer-use", "debug"));
 addCandidate(join(projectRoot, "target", "debug", "Narel Debug.app"));
 addCandidate(join(projectRoot, "target", "debug", "Waku Debug.app"));
 

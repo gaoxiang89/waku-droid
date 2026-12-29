@@ -2,7 +2,6 @@
 
 import { $ } from "bun";
 import { humanBytes, pruneIncrementalSessions } from "./clean-cache";
-import { bundleComputerUse } from "./cua-driver";
 import { watch, type FSWatcher } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -318,27 +317,12 @@ async function build(target: BuildTarget): Promise<boolean> {
     );
     return false;
   }
-  const includeComputerUse = process.env.WAKU_BUNDLE_COMPUTER_USE === "1";
   const result = isMacOS
     ? await $`${join(root, "scripts/bundle.sh")} debug`.nothrow()
-    : includeComputerUse
-      ? await $`cargo build --package waku --bin narel --bin narel_js_repl --package waku-computer-use --bin narel_computer_use`.nothrow()
-      : await $`cargo build --package waku --bin narel`.nothrow();
+    : await $`cargo build --package waku --bin narel`.nothrow();
   if (result.exitCode !== 0) {
     console.error("[waku-dev] Build failed; keeping the current app open.");
     return false;
-  }
-  if (!isMacOS && includeComputerUse) {
-    try {
-      await bundleComputerUse(
-        join(targetDir, "debug"),
-        join(targetDir, "debug", "resources"),
-        "debug",
-      );
-    } catch (error) {
-      console.error("[waku-dev] Computer Use SDK packaging failed:", error);
-      return false;
-    }
   }
   return true;
 }

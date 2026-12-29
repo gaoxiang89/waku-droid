@@ -14,12 +14,10 @@ staging="$(mktemp -d)"
 trap 'rm -rf -- "$staging"' EXIT
 
 cargo build --locked --release \
-  --package waku --bin narel --bin narel-updater --bin narel_js_repl \
-  --package waku-daemon --bin narel-daemon \
-  --package waku-computer-use --bin narel_computer_use
+  --package waku --bin narel --bin narel-updater \
+  --package waku-daemon --bin narel-daemon
 
 package_dir="$staging/$package"
-bun scripts/cua-driver.ts bundle "$package_dir/bin" "$package_dir/share/narel" release
 install -Dm755 "$target_dir/release/narel" "$package_dir/bin/narel"
 install -Dm755 "$target_dir/release/narel-updater" "$package_dir/bin/narel-updater"
 install -Dm755 "$target_dir/release/narel-daemon" "$package_dir/bin/narel-daemon"

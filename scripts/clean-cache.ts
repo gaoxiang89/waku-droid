@@ -7,8 +7,7 @@
 // per crate and never prunes the directories left by an older profile or
 // metadata hash, so a long-running checkout still accumulates gigabytes. The
 // prune below keeps the newest sessions of each crate cache, which are the ones
-// the next build reuses, and drops everything else; the Cua SDK's release target
-// is only needed while the SDK is being built. `target/debug/deps` (the
+// the next build reuses, and drops everything else. `target/debug/deps` (the
 // expensive part) is deliberately left alone.
 //
 //   bun run clean:cache -- --dry-run       show what would be removed
@@ -27,8 +26,6 @@ const targetRoot = resolve(
   projectRoot,
   process.env.CARGO_TARGET_DIR || "target",
 );
-const cuaHostTarget = join(projectRoot, ".waku-cache", "cua-host", "target");
-
 /** rustc names incremental session directories `s-<session>-<timestamp>-...`. */
 const SESSION_PREFIX = "s-";
 
@@ -261,8 +258,7 @@ function usage(): void {
   console.log(`Usage: bun run clean:cache -- [options]
 
 Prunes the incremental caches under ${relative(projectRoot, targetRoot) || "."}/
-to their two newest sessions and removes the Cua SDK release target in
-.waku-cache/cua-host/target.
+to their two newest sessions.
 
 Options:
   -n, --dry-run        List what would be deleted, delete nothing
@@ -348,11 +344,6 @@ async function main(): Promise<void> {
   type Candidate = { path: string; bytes: number; files: number };
 
   const candidates: Candidate[] = [];
-
-  if (existsSync(cuaHostTarget)) {
-    const { bytes, files } = await measure(cuaHostTarget);
-    if (files > 0) candidates.push({ path: cuaHostTarget, bytes, files });
-  }
 
   if (removeAll) {
     for (const path of await incrementalDirectories()) {

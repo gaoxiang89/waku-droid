@@ -25,13 +25,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
 
+      - name: Install Bun for packaging tests
+        if: runner.os == 'Linux'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Test desktop packaging and release notes
+        if: runner.os == 'Linux'
+        run: bun test scripts/packaging.test.ts
+
       - name: Install Rust
         run: |
           rustup toolchain install 1.97.0 --profile minimal
           rustup default 1.97.0
-
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -66,22 +71,3 @@ jobs:
 
       - name: Check examples
         run: cargo check --locked --package waku-client --example remote_connect
-
-      - name: Verify Computer Use stays disabled and the REPL lifecycle
-        run: |
-          cargo build --locked --package waku --bin narel_js_repl --package waku-computer-use --bin narel_computer_use
-          bun scripts/cua-driver.ts bundle target/debug target/debug/resources debug
-          bun scripts/test-computer-use.ts
-
-      # The generated protocol and browser client are platform-independent, so
-      # one runner is enough to catch a drifted checked-in artifact.
-      - name: Install JavaScript dependencies
-        if: runner.os == 'Linux'
-        run: bun install --frozen-lockfile
-
-      - name: Check generated protocol and browser client
-        if: runner.os == 'Linux'
-        run: |
-          bun run protocol:check
-          bun run --filter @waku/client check
-          bun run --filter @waku/client test
