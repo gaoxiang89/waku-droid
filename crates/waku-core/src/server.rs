@@ -165,6 +165,18 @@ impl EventSink {
     }
 }
 
+/// Remove the subscription even if the handshake write or a socket read fails.
+struct ConnectionSubscription<'a> {
+    hub: &'a Hub,
+    id: u64,
+}
+
+impl Drop for ConnectionSubscription<'_> {
+    fn drop(&mut self) {
+        self.hub.unsubscribe(self.id);
+    }
+}
+
 /// One connected client's delivery state.
 struct Subscriber {
     messages: Sender<ServerMessage>,
@@ -1079,13 +1091,6 @@ fn handle_connection(
         }
         _ => bail!("first daemon message was not a hello"),
     };
-    write_json(
-        &mut socket,
-        &ServerMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            daemon_version: env!("CARGO_PKG_VERSION").into(),
-        },
-    )?;
     socket.set_config(|config| {
         config.max_message_size = Some(MAX_WIRE_MESSAGE_BYTES);
         config.max_frame_size = Some(MAX_WIRE_MESSAGE_BYTES);
@@ -1102,6 +1107,19 @@ fn handle_connection(
     let (outgoing, outgoing_rx) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
     let (subscriber, kicked) = Subscriber::with_identity(outgoing.clone(), client_kind, client_pid);
     let subscriber_id = hub.subscribe(&resume_from, subscriber);
+    let _subscription = ConnectionSubscription {
+        hub: &hub,
+        id: subscriber_id,
+    };
+    // Hello promises that broadcasts are already queued for this client.
+    // Write it directly before draining replay or live events from the queue.
+    write_json(
+        &mut socket,
+        &ServerMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: env!("CARGO_PKG_VERSION").into(),
+        },
+    )?;
 
     let mut last_inbound = Instant::now();
     let mut last_ping_sent = Instant::now();
@@ -1221,7 +1239,6 @@ fn handle_connection(
             break 'connection;
         }
     }
-    hub.unsubscribe(subscriber_id);
     Ok(())
 }
 
