@@ -16,9 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
-- Turn Narel into a terminal-first workspace for terminals, files, and Git
-- Support multiple host connections (local, WSL, and SSH) with per-host project catalogs and terminal layouts
-- Remove AI agent, session, transcript, composer, provider, computer-use, and JS REPL features
+## [0.1.68]
+
+- Open projects directly in the terminal. Keep the project sidebar, split terminals, file browser and editor, Git graph, changes, and browser panels available alongside it.
+- Manage local, WSL, and SSH projects with separate project lists and terminal layouts. Existing projects are imported from the previous database. Refreshing the project list keeps your active terminal and editor tabs open.
+- Open Settings from the sidebar or command palette without a crash. Use the arrow keys to navigate filtered settings and Ctrl+J to focus the main terminal.
+- Remove built-in AI chat, ACP and provider integrations, chat history views, Computer Use, and the JavaScript REPL. Agent CLIs can still run directly in the terminal.
+
+**Before updating**, finish important commands in local and remote terminals. The new protocol requires replacing older daemons, which can interrupt running shells.
 
 ## [0.1.67]
 
