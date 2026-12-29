@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.69]
+
+- Preview images directly in the file panel for local, WSL, and SSH projects. Switch between an SVG preview and its editable source, including unsaved changes.
+- Open Excel workbooks (.xlsx) in a read-only grid. Switch worksheets, navigate with the keyboard, and copy cell values. Formulas show their saved results when available.
+- Read Word documents (.docx) with headings, lists, tables, links, and embedded images. Long documents are split into sections. Use Refresh to reload an Office file after it changes.
+
 ## [0.1.68]
 
 - Open projects directly in the terminal. Keep the project sidebar, split terminals, file browser and editor, Git graph, changes, and browser panels available alongside it.
