@@ -114,6 +114,40 @@ pub fn classify<'a>(url: &'a str, base: &ImageBase) -> ImageTarget<'a> {
     }
 }
 
+/// Resolve a relative link clicked inside a Markdown document against the
+/// document's directory, returning an absolute host path with any `:line` or
+/// `#Lline` location suffix preserved. Returns `None` for non-relative targets
+/// (web/`file:` URLs, `#anchor`s, `/` or Windows absolute paths, `~`, UNC paths)
+/// or when `base` has no document directory, so callers can fall back to
+/// ordinary workspace-root transcript link routing.
+pub fn resolve_relative_link(base: &ImageBase, url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_matches(['"', '\'', '`']);
+    if trimmed.is_empty()
+        || trimmed.starts_with(['#', '/', '\\', '~'])
+        || is_windows_absolute(trimmed)
+        || has_any_scheme(trimmed)
+    {
+        return None;
+    }
+    let dir = base.dir.as_deref()?;
+    let (path, location) = crate::md::parser::parse_file_location(trimmed);
+    // Drop `?query` and non-location `#section` fragments; encode literal
+    // spaces because downstream file-reference parsing rejects raw spaces and
+    // percent-decodes once when routing.
+    let path = strip_query(path).replace(' ', "%20");
+    if path.is_empty() {
+        return None;
+    }
+    let mut resolved = join(dir, &path);
+    if let Some((line, column)) = location {
+        match column {
+            Some(column) => resolved.push_str(&format!(":{line}:{column}")),
+            None => resolved.push_str(&format!(":{line}")),
+        }
+    }
+    Some(resolved)
+}
+
 /// Split an absolute host path into its directory and file name.
 pub fn split_parent(path: &str) -> Option<(&str, &str)> {
     let separators: &[char] = if is_windows_base(path) {
@@ -332,6 +366,54 @@ mod tests {
         ] {
             assert_eq!(classify(url, &base), ImageTarget::Unsupported, "{url}");
         }
+    }
+
+    #[test]
+    fn relative_links_resolve_against_the_document_directory() {
+        let base = ImageBase::document(r"C:\repo", r"Docs\Architecture\架构与模块分析.md");
+        assert_eq!(
+            resolve_relative_link(&base, "previews/01_system_architecture.png").as_deref(),
+            Some(r"C:\repo\Docs\Architecture\previews\01_system_architecture.png")
+        );
+        assert_eq!(
+            resolve_relative_link(&base, "../images/My%20Img.png").as_deref(),
+            Some(r"C:\repo\Docs\images\My%20Img.png")
+        );
+        assert_eq!(
+            resolve_relative_link(&base, "my image.png").as_deref(),
+            Some(r"C:\repo\Docs\Architecture\my%20image.png")
+        );
+
+        let posix = ImageBase::document("/home/me/repo", "Docs/Architecture/design.md");
+        assert_eq!(
+            resolve_relative_link(&posix, "../src/main.rs#L12C4").as_deref(),
+            Some("/home/me/repo/Docs/src/main.rs:12:4")
+        );
+        assert_eq!(
+            resolve_relative_link(&posix, "./other.md:7").as_deref(),
+            Some("/home/me/repo/Docs/Architecture/other.md:7")
+        );
+        assert_eq!(
+            resolve_relative_link(&posix, "other.md#section?x=1").as_deref(),
+            Some("/home/me/repo/Docs/Architecture/other.md")
+        );
+
+        for non_relative in [
+            "",
+            "#section",
+            "https://example.com/a.png",
+            "file:///C:/a.png",
+            "/abs/a.png",
+            "~/a.png",
+            r"C:\a.png",
+            r"\\server\share\a.png",
+        ] {
+            assert_eq!(resolve_relative_link(&posix, non_relative), None, "{non_relative}");
+        }
+        assert_eq!(
+            resolve_relative_link(&ImageBase::default(), "img/a.png"),
+            None
+        );
     }
 
     #[test]

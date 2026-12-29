@@ -2257,6 +2257,37 @@ mod tests {
     }
 
     #[test]
+    fn document_relative_links_route_to_the_document_directory() {
+        let target = "previews/01_system_architecture.png";
+
+        let win_root = Path::new(r"C:\Users\me\SWM34S_LanData");
+        let win_base = crate::md::image_path::ImageBase::document(
+            &win_root.to_string_lossy(),
+            r"Docs\Architecture\架构与模块分析.md",
+        );
+        let resolved = crate::md::image_path::resolve_relative_link(&win_base, target).unwrap();
+        assert_eq!(
+            transcript_link_route_for_host(&resolved, Some(win_root), false),
+            TranscriptLinkRoute::ProjectFile(
+                r"Docs\Architecture\previews\01_system_architecture.png".into()
+            )
+        );
+
+        let posix_root = Path::new("/home/me/SWM34S_LanData");
+        let posix_base = crate::md::image_path::ImageBase::document(
+            &posix_root.to_string_lossy(),
+            "Docs/Architecture/架构与模块分析.md",
+        );
+        let resolved = crate::md::image_path::resolve_relative_link(&posix_base, target).unwrap();
+        assert_eq!(
+            transcript_link_route_for_host(&resolved, Some(posix_root), true),
+            TranscriptLinkRoute::ProjectFile(
+                "Docs/Architecture/previews/01_system_architecture.png".into()
+            )
+        );
+    }
+
+    #[test]
     fn remote_posix_workspaces_route_with_forward_slashes_on_every_desktop() {
         let workspace = Path::new("/home/me/proj");
 
@@ -6760,6 +6791,31 @@ impl Waku {
         }
         let (_, view) = cache.as_mut().expect("entry ensured above");
         view.set_text(editor_state.read(cx).content(), false);
+        // Links and images resolve the way VS Code's preview resolves them:
+        // relative paths against the document's directory, not the workspace
+        // root. The shared markdown_link_handler is transcript-scoped and only
+        // knows the workspace root, so wrap it for relative file references.
+        let base = self.selected_workspace_path().map(|workspace| {
+            md::image_path::ImageBase::document(&workspace.to_string_lossy(), relative_path)
+        });
+        let link_handler: md::render::LinkHandler = {
+            let owner = cx.entity().downgrade();
+            let base = base.clone();
+            let fallback = self.markdown_link_handler.clone();
+            Rc::new(move |target, window, cx| {
+                let resolved = base
+                    .as_ref()
+                    .and_then(|base| md::image_path::resolve_relative_link(base, target));
+                let handled = resolved.and_then(|resolved| {
+                    owner
+                        .upgrade()
+                        .map(|owner| owner.update(cx, |this, cx| this.open_transcript_link(&resolved, cx)))
+                });
+                if !handled.unwrap_or(false) {
+                    fallback(target, window, cx);
+                }
+            })
+        };
         let ctx = MarkdownCtx::new(
             format!("file-preview-{relative_path}"),
             &palette,
@@ -6769,19 +6825,13 @@ impl Waku {
         .with_math_enabled(self.state.render_math)
         .with_math_context_menu(self.menu_handle("file-preview-math", cx))
         .with_image_handler(Self::image_preview_handler(cx))
-        .with_link_handler(self.markdown_link_handler.clone());
-        // Images resolve the way VS Code's preview resolves them: next to the
-        // file, and `/`-leading against the workspace root.
-        let images = self.selected_workspace_path().and_then(|workspace| {
-            let loader = self.markdown_image_loader(&self.selected_host_key())?;
-            Some((
-                md::image_path::ImageBase::document(&workspace.to_string_lossy(), relative_path),
-                loader,
-            ))
-        });
-        let ctx = match images {
-            Some((base, loader)) => ctx.with_images(base, loader),
-            None => ctx,
+        .with_link_handler(link_handler);
+        let loader = self
+            .selected_workspace_path()
+            .and_then(|_| self.markdown_image_loader(&self.selected_host_key()));
+        let ctx = match (base, loader) {
+            (Some(base), Some(loader)) => ctx.with_images(base, loader),
+            _ => ctx,
         };
         let document = md::render::markdown(view, &ctx);
         self.render_document_body(relative_path, document, cx)
