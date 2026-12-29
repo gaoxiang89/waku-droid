@@ -1,7 +1,7 @@
-//! Modal Git commit/push flow opened from the Environment summary.
+//! Modal Git commit/push flow opened from the workspace header.
 //!
-//! Git inspection, mutation, and one-shot agent CLI generation all run on the
-//! background executor. UI surfaces only paint the cached state below.
+//! Git inspection and mutation run on the background executor. UI surfaces
+//! only paint the cached state below.
 
 use gpui::{KeyBinding, actions};
 
@@ -36,7 +36,6 @@ enum CommitAction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommitPending {
-    Generating(CommitAction),
     Git(CommitAction),
 }
 
@@ -46,15 +45,8 @@ pub(super) struct CommitOperationState {
     pending: CommitPending,
 }
 
-impl CommitOperationState {
-    fn status_label(&self) -> String {
-        commit_pending_status_label(self.pending)
-    }
-}
-
 fn commit_pending_status_label(pending: CommitPending) -> String {
     match pending {
-        CommitPending::Generating(_) => tr!("commit.generating_message"),
         CommitPending::Git(CommitAction::Commit) => tr!("commit.committing"),
         CommitPending::Git(CommitAction::CommitAndPush) => {
             tr!("commit.committing_and_pushing")
@@ -66,7 +58,6 @@ fn commit_pending_status_label(pending: CommitPending) -> String {
 pub(super) struct CommitDialogState {
     id: Uuid,
     scope: PanelScope,
-    invocation: Option<crate::git_commit::AgentInvocation>,
     message: Entity<TextInput>,
     include_unstaged: bool,
     snapshot: crate::git_commit::Snapshot,
@@ -101,52 +92,15 @@ impl CommitDialogState {
 }
 
 impl Waku {
-    pub(super) fn commit_operation_status_label(&self) -> Option<String> {
-        self.commit_operation
-            .as_ref()
-            .map(CommitOperationState::status_label)
-    }
-
     pub(super) fn open_commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.commit_operation.is_some() {
             return;
         }
-        let Some((workspace, provider, model, reasoning_effort, config_dir, account_binary)) =
-            self.selected_session().and_then(|session| {
-                let host = self.hosts.ownership.session(session.id);
-                let account_binary = self
-                    .account_for_host(&host, session.provider, session.account_id.as_deref())
-                    .and_then(|account| account.binary_override.as_deref())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from);
-                Some((
-                    self.workspace_path_for_session(session)?.to_path_buf(),
-                    session.provider,
-                    self.model_for_session(session).map(str::to_owned),
-                    session.reasoning_effort.clone(),
-                    self.effective_config_dir_for_session(session),
-                    account_binary,
-                ))
-            })
-        else {
-            self.show_toast(tr!("commit.no_task"));
+        let Some(workspace) = self.selected_workspace_path().map(Path::to_path_buf) else {
+            self.show_toast(tr!("files.no_project_open"));
             cx.notify();
             return;
         };
-
-        let invocation = account_binary
-            .or_else(|| {
-                self.provider_probe(provider)
-                    .and_then(|probe| probe.path.clone())
-            })
-            .map(|binary| crate::git_commit::AgentInvocation {
-                provider,
-                binary,
-                model,
-                reasoning_effort,
-                config_dir,
-            });
         let host = self.selected_host_key();
         let workspace_client = self.workspace_client_for_host(&host);
         let scope = PanelScope {
@@ -177,7 +131,6 @@ impl Waku {
         self.commit_dialog = Some(CommitDialogState {
             id,
             scope,
-            invocation,
             message,
             include_unstaged: true,
             snapshot,
@@ -276,38 +229,13 @@ impl Waku {
         let id = dialog.id;
         let scope = dialog.scope.clone();
         let include_unstaged = dialog.include_unstaged;
-        let invocation = dialog.invocation.clone();
         let message = dialog.message.read(cx).content().trim().to_owned();
         let window_handle = window.window_handle();
 
         if action != CommitAction::Push && message.is_empty() {
-            let Some(invocation) = invocation else {
-                if let Some(dialog) = self.commit_dialog.as_mut() {
-                    dialog.error = Some(tr!("commit.agent_unavailable"));
-                }
-                cx.notify();
-                return;
-            };
             if let Some(dialog) = self.commit_dialog.as_mut() {
-                dialog.error = None;
-                dialog
-                    .message
-                    .update(cx, |message, _| message.set_read_only(true));
+                dialog.error = Some(tr!("commit.message_required"));
             }
-            self.commit_operation = Some(CommitOperationState {
-                id,
-                scope: scope.clone(),
-                pending: CommitPending::Generating(action),
-            });
-            self.spawn_commit_message_generation(
-                id,
-                action,
-                scope,
-                include_unstaged,
-                invocation,
-                window_handle,
-                cx,
-            );
             cx.notify();
             return;
         }
@@ -345,88 +273,6 @@ impl Waku {
             .map(|entry| entry.daemon.clone())
             .unwrap_or_else(|| self.selected_daemon().clone());
         waku_client::WorkspaceClient::for_daemon(daemon)
-    }
-
-    fn spawn_commit_message_generation(
-        &mut self,
-        id: Uuid,
-        action: CommitAction,
-        scope: PanelScope,
-        include_unstaged: bool,
-        invocation: crate::git_commit::AgentInvocation,
-        window_handle: gpui::AnyWindowHandle,
-        cx: &mut Context<Self>,
-    ) {
-        let workspace_client = self.workspace_client_for_host(&scope.host);
-        cx.spawn(async move |waku, cx| {
-            let generation_workspace = scope.workspace.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match workspace_client.request(
-                        waku_client::WorkspaceOperation::GenerateCommitMessage {
-                            cwd: generation_workspace,
-                            include_unstaged,
-                            invocation,
-                        },
-                    ) {
-                        Ok(waku_client::WorkspaceResult::CommitMessage { message }) => Ok(message),
-                        Ok(_) => {
-                            Err("the daemon returned an invalid commit message response".into())
-                        }
-                        Err(error) => Err(error.to_string()),
-                    }
-                })
-                .await;
-            let _ = waku.update(cx, |waku, cx| {
-                let current = waku.commit_operation.as_ref().is_some_and(|operation| {
-                    operation.id == id
-                        && operation.scope == scope
-                        && operation.pending == CommitPending::Generating(action)
-                });
-                if !current {
-                    return;
-                }
-                match result {
-                    Ok(message) => {
-                        if let Some(operation) = waku.commit_operation.as_mut() {
-                            operation.pending = CommitPending::Git(action);
-                        }
-                        if let Some(dialog) =
-                            waku.commit_dialog.as_mut().filter(|dialog| dialog.id == id)
-                        {
-                            dialog
-                                .message
-                                .update(cx, |input, cx| input.set_content(message.clone(), cx));
-                        }
-                        waku.spawn_git_action(
-                            id,
-                            action,
-                            scope,
-                            message,
-                            include_unstaged,
-                            window_handle,
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        waku.commit_operation = None;
-                        if let Some(dialog) =
-                            waku.commit_dialog.as_mut().filter(|dialog| dialog.id == id)
-                        {
-                            dialog.error = Some(error);
-                            dialog
-                                .message
-                                .update(cx, |message, _| message.set_read_only(false));
-                        } else {
-                            waku.show_toast(error);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn spawn_git_action(
@@ -653,9 +499,7 @@ impl Waku {
         };
 
         let commit_active = pending.is_some_and(|pending| match pending {
-            CommitPending::Generating(action) | CommitPending::Git(action) => {
-                action == CommitAction::Commit
-            }
+            CommitPending::Git(action) => action == CommitAction::Commit,
         });
         let commit = render_commit_action_row(
             "commit-dialog-commit",
@@ -676,9 +520,7 @@ impl Waku {
             &theme,
         );
         let commit_and_push_active = pending.is_some_and(|pending| match pending {
-            CommitPending::Generating(action) | CommitPending::Git(action) => {
-                action == CommitAction::CommitAndPush
-            }
+            CommitPending::Git(action) => action == CommitAction::CommitAndPush,
         });
         let commit_and_push = render_commit_action_row(
             "commit-dialog-commit-and-push",

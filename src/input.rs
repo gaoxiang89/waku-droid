@@ -3047,186 +3047,9 @@ impl Focusable for TextInput {
     }
 }
 
-/// What the composer tells its owner. `Submit` and `SubmitSteer` carry the
-/// trimmed prompt; the remaining events report composer-level interactions
-/// or mirror [`InputEvent`] from the embedded field.
-#[derive(Clone)]
-pub enum ComposerEvent {
-    /// Enter: send the prompt, or queue it behind the running turn.
-    Submit(String),
-    /// Primary modifier + Enter: deliver the prompt into the running turn
-    /// instead of queueing it behind the turn.
-    SubmitSteer(String),
-    /// Primary modifier + Enter in an empty composer: activate the oldest
-    /// queued follow-up's Steer control.
-    SteerQueued,
-    Focus,
-    Edited,
-    /// Backspace in an already-empty composer — the chat idiom for "remove
-    /// the last staged attachment".
-    BackspaceOnEmpty,
-}
-
-/// An image or file paste, re-emitted from the embedded field's
-/// [`MediaPaste`]. The owning view persists the entries and presents them as
-/// attachment chips.
-#[derive(Clone)]
-pub struct ComposerAttachmentPaste(pub Vec<ClipboardEntry>);
-
-/// The prompt composer, built on [`TextInput`]: a self-sizing multi-line
-/// field where Enter submits the trimmed prompt and clears, the primary
-/// modifier + Enter steers it into the running turn instead, and image or
-/// file pastes surface as attachments rather than text. Everything textual —
-/// editing, IME, undo, selection — is the embedded field's; this component
-/// owns only the prompt policy on top.
-pub struct ComposerInput {
-    input: Entity<TextInput>,
-    /// Clone of the embedded field's handle, so `focus()` needs no `cx`.
-    focus_handle: FocusHandle,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl ComposerInput {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .multi_line()
-                .submit_on_enter()
-                .auto_height()
-                .media_paste()
-                .placeholder(tr!("input.do_anything"))
-        });
-        let focus_handle = input.read(cx).focus();
-        let _subscriptions = vec![
-            cx.subscribe(&input, |composer, _, event: &InputEvent, cx| match event {
-                InputEvent::Submit(raw) => {
-                    // The prompt is consumed by sending it, and whitespace
-                    // alone is nothing to send.
-                    let value = raw.trim().to_owned();
-                    if !value.is_empty() {
-                        composer.input.update(cx, |input, cx| input.clear(cx));
-                        cx.emit(ComposerEvent::Submit(value));
-                    }
-                }
-                InputEvent::Focus => cx.emit(ComposerEvent::Focus),
-                InputEvent::Edited => cx.emit(ComposerEvent::Edited),
-                InputEvent::BackspaceOnEmpty => cx.emit(ComposerEvent::BackspaceOnEmpty),
-            }),
-            cx.subscribe(&input, |_, _, event: &MediaPaste, cx| {
-                cx.emit(ComposerAttachmentPaste(event.0.clone()));
-            }),
-        ];
-        Self {
-            input,
-            focus_handle,
-            _subscriptions,
-        }
-    }
-
-    /// Forwarded [`TextInput::set_padding_x`], for the embedded field the
-    /// constructor already created.
-    pub fn padding_x(self, padding: Pixels, cx: &mut Context<Self>) -> Self {
-        self.input
-            .update(cx, |input, _| input.set_padding_x(padding));
-        self
-    }
-
-    pub fn focus(&self) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-
-    pub fn content<'a>(&self, cx: &'a App) -> &'a str {
-        self.input.read(cx).content()
-    }
-
-    /// Caret byte offset, for the autocomplete's trigger detection.
-    pub fn cursor(&self, cx: &App) -> usize {
-        self.input.read(cx).cursor()
-    }
-
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.input.update(cx, |input, cx| input.clear(cx));
-    }
-
-    pub fn set_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_content(content, cx));
-    }
-
-    pub fn set_placeholder(
-        &mut self,
-        placeholder: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        self.input
-            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
-    }
-
-    /// Splice `text` over `range`, as the `@`/`/` autocomplete accepts a row.
-    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.replace_range(range, text, cx));
-    }
-
-    pub fn preserve_visual_focus_for_context_menu(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.input.update(cx, |input, cx| {
-            input.preserve_visual_focus_for_context_menu(window, cx)
-        })
-    }
-
-    pub fn release_visual_focus_for_context_menu(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.input.update(cx, |input, cx| {
-            input.release_visual_focus_for_context_menu(window, cx)
-        });
-    }
-
-    /// Whether the embedded field's right-click menu is open.
-    pub fn context_menu_open(&self, cx: &App) -> bool {
-        self.input.read(cx).context_menu_open()
-    }
-}
-
-impl Render for ComposerInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w_full()
-            // The embedded field propagates SubmitSteer; this ancestor
-            // handler is where steering becomes a composer event.
-            .on_action(cx.listener(|composer, _: &SubmitSteer, _, cx| {
-                let value = composer.content(cx).trim().to_owned();
-                if value.is_empty() {
-                    cx.emit(ComposerEvent::SteerQueued);
-                    return;
-                }
-                composer.input.update(cx, |input, cx| input.clear(cx));
-                cx.emit(ComposerEvent::SubmitSteer(value));
-            }))
-            .child(self.input.clone())
-    }
-}
-
-impl Focusable for ComposerInput {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl EventEmitter<ComposerEvent> for ComposerInput {}
-impl EventEmitter<ComposerAttachmentPaste> for ComposerInput {}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::path::PathBuf;
-    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use gpui::{
@@ -3237,11 +3060,11 @@ mod tests {
 
     use super::TokenClass;
     use super::{
-        ComposerEvent, ComposerInput, DeleteToLineEnd, DeleteToLineStart, DeleteToParagraphEnd,
-        EditHistory, FieldMode, SearchPaint, TextInput, UNDO_GROUP_INTERVAL, UNDO_HISTORY_CAP,
-        cursor_should_be_visible, input_text_runs, media_paste_entries, next_word_boundary,
-        pasted_text_for_mode, previous_word_boundary, single_line_scroll, trimmed_splice,
-        visual_row_count, word_range_at,
+        DeleteToLineEnd, DeleteToLineStart, DeleteToParagraphEnd, EditHistory, FieldMode,
+        SearchPaint, TextInput, UNDO_GROUP_INTERVAL, UNDO_HISTORY_CAP, cursor_should_be_visible,
+        input_text_runs, media_paste_entries, next_word_boundary, pasted_text_for_mode,
+        previous_word_boundary, single_line_scroll, trimmed_splice, visual_row_count,
+        word_range_at,
     };
 
     struct InputHarness {
@@ -3252,16 +3075,6 @@ mod tests {
     impl Render for InputHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().w(self.width).child(self.input.clone())
-        }
-    }
-
-    struct ComposerHarness {
-        composer: Entity<ComposerInput>,
-    }
-
-    impl Render for ComposerHarness {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(300.)).child(self.composer.clone())
         }
     }
 
@@ -3284,51 +3097,6 @@ mod tests {
         cx.update(|window, cx| window.focus(&input.read(cx).focus(), cx));
         cx.run_until_parked();
         (input, cx)
-    }
-
-    fn setup_composer<'a>(
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<ComposerInput>, &'a mut gpui::VisualTestContext) {
-        cx.update(super::init);
-        let (harness, cx) = cx.add_window_view(|window, cx| {
-            let composer = cx.new(|cx| ComposerInput::new(window, cx));
-            ComposerHarness { composer }
-        });
-        let composer = cx.read_entity(&harness, |harness, _| harness.composer.clone());
-        cx.update(|window, cx| window.focus(&composer.read(cx).focus(), cx));
-        cx.run_until_parked();
-        (composer, cx)
-    }
-
-    #[gpui::test]
-    fn secondary_enter_steers_text_or_activates_the_queue(cx: &mut TestAppContext) {
-        let (composer, cx) = setup_composer(cx);
-        let events: Rc<RefCell<Vec<ComposerEvent>>> = Rc::default();
-        let sink = events.clone();
-        cx.update(|_, cx| {
-            cx.subscribe(&composer, move |_, event: &ComposerEvent, _| {
-                sink.borrow_mut().push(event.clone());
-            })
-            .detach();
-        });
-
-        cx.simulate_keystrokes("secondary-enter");
-        assert!(matches!(
-            events.borrow().last(),
-            Some(ComposerEvent::SteerQueued)
-        ));
-
-        composer.update(cx, |composer, cx| composer.set_content("hold on", cx));
-        events.borrow_mut().clear();
-        cx.simulate_keystrokes("secondary-enter");
-        assert!(
-            events.borrow().iter().any(
-                |event| matches!(event, ComposerEvent::SubmitSteer(text) if text == "hold on")
-            )
-        );
-        cx.read_entity(&composer, |composer, cx| {
-            assert_eq!(composer.content(cx), "")
-        });
     }
 
     #[gpui::test]

@@ -91,7 +91,7 @@ struct ClientInner {
     pending: Mutex<HashMap<Uuid, Sender<Result<ResponsePayload, RpcError>>>>,
     sessions: Mutex<HashMap<(Uuid, Uuid), Sender<SequencedEvent>>>,
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
-    task_state_subscribers: Mutex<Vec<Sender<u64>>>,
+    projects_changed_subscribers: Mutex<Vec<Sender<u64>>>,
     open_workspace_subscribers: Mutex<Vec<Sender<OpenWorkspaceRequest>>>,
     pending_open_workspaces: Mutex<VecDeque<OpenWorkspaceRequest>>,
     last_sequences: Mutex<HashMap<(Uuid, Uuid), LastSequence>>,
@@ -193,7 +193,7 @@ impl DaemonClient {
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
-            task_state_subscribers: Mutex::new(Vec::new()),
+            projects_changed_subscribers: Mutex::new(Vec::new()),
             open_workspace_subscribers: Mutex::new(Vec::new()),
             pending_open_workspaces: Mutex::new(VecDeque::new()),
             last_sequences: Mutex::new(last_sequences),
@@ -258,9 +258,9 @@ impl DaemonClient {
         self.inner.sessions.lock().remove(&(session_id, runtime_id));
     }
 
-    pub fn subscribe_task_state(&self) -> Receiver<u64> {
+    pub fn subscribe_projects_changed(&self) -> Receiver<u64> {
         let (events, receiver) = unbounded();
-        self.inner.task_state_subscribers.lock().push(events);
+        self.inner.projects_changed_subscribers.lock().push(events);
         receiver
     }
 
@@ -540,11 +540,7 @@ fn parse_shutdown_reply(text: &str) -> Option<ShutdownWaitOutcome> {
 fn await_shutdown_response(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
 ) -> ShutdownWaitOutcome {
-    let _ = set_client_timeouts(
-        socket,
-        Some(READ_POLL_INTERVAL),
-        Some(WRITE_STALL_TIMEOUT),
-    );
+    let _ = set_client_timeouts(socket, Some(READ_POLL_INTERVAL), Some(WRITE_STALL_TIMEOUT));
     let started = Instant::now();
     let mut last_progress = Instant::now();
     while started.elapsed() < SHUTDOWN_DRAIN_MAX_TIMEOUT
@@ -640,9 +636,9 @@ fn shutdown_with_protocol(
     write_json(&mut socket, &ClientMessage::Shutdown)?;
     let _ = socket.flush();
     match await_shutdown_response(&mut socket) {
-        ShutdownWaitOutcome::Rejected(message) => {
-            Ok(ShutdownStep::Outcome(ShutdownProbeOutcome::Rejected(message)))
-        }
+        ShutdownWaitOutcome::Rejected(message) => Ok(ShutdownStep::Outcome(
+            ShutdownProbeOutcome::Rejected(message),
+        )),
         ShutdownWaitOutcome::ShuttingDown
         | ShutdownWaitOutcome::Closed
         | ShutdownWaitOutcome::TimedOut => {
@@ -778,9 +774,9 @@ fn run_client(
                                     }
                                 }
                             }
-                            ServerMessage::TaskStateChanged { revision } => {
+                            ServerMessage::ProjectsChanged { revision } => {
                                 inner
-                                    .task_state_subscribers
+                                    .projects_changed_subscribers
                                     .lock()
                                     .retain(|subscriber| subscriber.send(revision).is_ok());
                             }
@@ -849,7 +845,7 @@ fn run_client(
     // runtime still exists. Real provider exits arrive through the replayable
     // `processExited` event emitted by the daemon.
     drop(std::mem::take(&mut *inner.sessions.lock()));
-    inner.task_state_subscribers.lock().clear();
+    inner.projects_changed_subscribers.lock().clear();
     inner.open_workspace_subscribers.lock().clear();
 }
 
@@ -974,7 +970,7 @@ mod tests {
                 pending: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 pending_events: Mutex::new(HashMap::new()),
-                task_state_subscribers: Mutex::new(Vec::new()),
+                projects_changed_subscribers: Mutex::new(Vec::new()),
                 open_workspace_subscribers: Mutex::new(Vec::new()),
                 pending_open_workspaces: Mutex::new(VecDeque::new()),
                 last_sequences: Mutex::new(HashMap::new()),
@@ -1203,7 +1199,7 @@ mod tests {
                 runtime_id: Uuid::new_v4(),
                 epoch: Uuid::new_v4(),
                 sequence: 1,
-                event: waku_protocol::WireDriverEvent::new(
+                event: waku_protocol::WireEvent::new(
                     "textDelta",
                     serde_json::Value::String("x".repeat(2048)),
                 ),
@@ -1260,7 +1256,7 @@ mod tests {
                         runtime_id: Uuid::new_v4(),
                         epoch: Uuid::new_v4(),
                         sequence: 1,
-                        event: waku_protocol::WireDriverEvent::new(
+                        event: waku_protocol::WireEvent::new(
                             "textDelta",
                             serde_json::Value::String(
                                 "literal \"shuttingDown\" and \"rejected\" inside event".into(),

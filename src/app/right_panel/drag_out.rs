@@ -166,8 +166,7 @@ impl RemoteSource for DaemonSource {
                 length,
             }
         };
-        let WorkspaceResult::FileChunk { bytes, total_bytes } =
-            self.client().request(operation)?
+        let WorkspaceResult::FileChunk { bytes, total_bytes } = self.client().request(operation)?
         else {
             bail!("the daemon returned an invalid file response");
         };
@@ -219,9 +218,9 @@ impl StreamReader {
             if self.expected == Some(self.offset) {
                 return Ok(0);
             }
-            let length = out
-                .len()
-                .clamp(MIN_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_BYTES) as u64;
+            let length =
+                out.len()
+                    .clamp(MIN_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_BYTES) as u64;
             let (mut chunk, total_bytes) =
                 self.source
                     .read_chunk(&self.path, self.follow_links, self.offset, length)?;
@@ -383,9 +382,7 @@ mod windows {
     fn do_drag_drop(data: &IDataObject) -> anyhow::Result<()> {
         match unsafe { SHDoDragDrop(None, data, None::<&IDropSource>, DROPEFFECT_COPY) } {
             Ok(_) => Ok(()),
-            Err(error)
-                if error.code() == DRAGDROP_S_DROP || error.code() == DRAGDROP_S_CANCEL =>
-            {
+            Err(error) if error.code() == DRAGDROP_S_DROP || error.code() == DRAGDROP_S_CANCEL => {
                 Ok(())
             }
             Err(error) => Err(error.into()),
@@ -547,10 +544,7 @@ mod windows {
         Ok(handle)
     }
 
-    fn build_descriptor_hglobal(
-        entries: &[VirtualEntry],
-        shared: &Shared,
-    ) -> WinResult<HGLOBAL> {
+    fn build_descriptor_hglobal(entries: &[VirtualEntry], shared: &Shared) -> WinResult<HGLOBAL> {
         let header_bytes = std::mem::offset_of!(FILEGROUPDESCRIPTORW, fgd);
         let item_bytes = std::mem::size_of::<FILEDESCRIPTORW>();
         let total_bytes = header_bytes + entries.len() * item_bytes;
@@ -582,7 +576,10 @@ mod windows {
                 let utf16: Vec<u16> = entry.descriptor_path.encode_utf16().collect();
                 let mut file_name = [0u16; super::MAX_DESCRIPTOR_UTF16_UNITS];
                 if utf16.len() >= file_name.len() {
-                    shared.report_error(&format!("{} is too long to drag out", entry.descriptor_path));
+                    shared.report_error(&format!(
+                        "{} is too long to drag out",
+                        entry.descriptor_path
+                    ));
                     error_out = Some(E_FAIL.into());
                     break;
                 }
@@ -772,12 +769,7 @@ mod windows {
             unsafe { SHCreateStdEnumFmtEtc(&formats) }
         }
 
-        fn DAdvise(
-            &self,
-            _: *const FORMATETC,
-            _: u32,
-            _: Ref<'_, IAdviseSink>,
-        ) -> WinResult<u32> {
+        fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<'_, IAdviseSink>) -> WinResult<u32> {
             Err(OLE_E_ADVISENOTSUPPORTED.into())
         }
 
@@ -812,9 +804,7 @@ mod windows {
         }
 
         fn InOperation(&self) -> WinResult<BOOL> {
-            Ok(BOOL::from(
-                self.shared.in_operation.load(Ordering::Acquire),
-            ))
+            Ok(BOOL::from(self.shared.in_operation.load(Ordering::Acquire)))
         }
 
         fn EndOperation(
@@ -887,7 +877,9 @@ mod windows {
             let pos = reader.position();
             let supported = (dworigin == STREAM_SEEK_CUR && dlibmove == 0)
                 || (dworigin == STREAM_SEEK_SET && dlibmove >= 0 && dlibmove as u64 == pos)
-                || (dworigin == STREAM_SEEK_END && dlibmove == 0 && self.expected_size == Some(pos));
+                || (dworigin == STREAM_SEEK_END
+                    && dlibmove == 0
+                    && self.expected_size == Some(pos));
             if !supported {
                 return Err(STG_E_INVALIDFUNCTION.into());
             }
@@ -901,13 +893,7 @@ mod windows {
             Err(E_NOTIMPL.into())
         }
 
-        fn CopyTo(
-            &self,
-            _: Ref<'_, IStream>,
-            _: u64,
-            _: *mut u64,
-            _: *mut u64,
-        ) -> WinResult<()> {
+        fn CopyTo(&self, _: Ref<'_, IStream>, _: u64, _: *mut u64, _: *mut u64) -> WinResult<()> {
             Err(E_NOTIMPL.into())
         }
 
@@ -1020,9 +1006,18 @@ mod tests {
     fn drag_threshold_uses_euclidean_distance() {
         let origin = Point::new(px(10.0), px(20.0));
         assert!(!drag_threshold_exceeded(origin, origin));
-        assert!(!drag_threshold_exceeded(origin, Point::new(px(14.0), px(24.0))));
-        assert!(drag_threshold_exceeded(origin, Point::new(px(16.0), px(20.0))));
-        assert!(drag_threshold_exceeded(origin, Point::new(px(14.5), px(24.5))));
+        assert!(!drag_threshold_exceeded(
+            origin,
+            Point::new(px(14.0), px(24.0))
+        ));
+        assert!(drag_threshold_exceeded(
+            origin,
+            Point::new(px(16.0), px(20.0))
+        ));
+        assert!(drag_threshold_exceeded(
+            origin,
+            Point::new(px(14.5), px(24.5))
+        ));
     }
 
     #[test]
@@ -1058,10 +1053,8 @@ mod tests {
         let err = reader.read_into(&mut buf).unwrap_err();
         assert!(err.to_string().contains("changed size"));
 
-        let mut eof_source = FakeRemoteSource::new(
-            vec![],
-            HashMap::from([("short.bin".into(), vec![1u8; 10])]),
-        );
+        let mut eof_source =
+            FakeRemoteSource::new(vec![], HashMap::from([("short.bin".into(), vec![1u8; 10])]));
         eof_source.reported_size_override = Some(20);
         eof_source.truncate_after_first_read = true;
         let mut reader = StreamReader::new(Arc::new(eof_source), "short.bin".into(), false, None);
@@ -1074,8 +1067,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_local_and_virtual_drag_objects_expose_expected_formats() {
-        use std::ffi::c_void;
-        use uuid::Uuid;
         use ::windows::Win32::Foundation::{E_FAIL, S_OK};
         use ::windows::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -1087,6 +1078,8 @@ mod tests {
         use ::windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
         use ::windows::Win32::System::Ole::{CF_HDROP, OleInitialize, ReleaseStgMedium};
         use ::windows::Win32::UI::Shell::{FILEDESCRIPTORW, FILEGROUPDESCRIPTORW};
+        use std::ffi::c_void;
+        use uuid::Uuid;
 
         let _ = unsafe { OleInitialize(None) };
 

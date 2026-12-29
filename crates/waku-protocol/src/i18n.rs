@@ -176,12 +176,6 @@ mod tests {
     #[test]
     fn translations_are_complete_and_interpolate_naturally() {
         assert_eq!(&*rust_i18n::t!("settings.daemon", locale = "en"), "Daemon");
-        assert_eq!(&*rust_i18n::t!("user_input.yes", locale = "en"), "Yes");
-        assert_eq!(&*rust_i18n::t!("user_input.no", locale = "en"), "No");
-        assert_eq!(&*rust_i18n::t!("user_input.yes", locale = "zh-CN"), "是");
-        assert_eq!(&*rust_i18n::t!("user_input.no", locale = "zh-CN"), "否");
-        assert_eq!(&*rust_i18n::t!("user_input.yes", locale = "ja"), "はい");
-        assert_eq!(&*rust_i18n::t!("user_input.no", locale = "ja"), "いいえ");
         assert_eq!(
             &*rust_i18n::t!("daemon.expose_title", locale = "en"),
             "Expose managed daemon"
@@ -192,37 +186,36 @@ mod tests {
         );
         assert_eq!(
             &*rust_i18n::t!(
-                "computer_use.allow_control",
+                "connections.test_succeeded",
                 locale = "zh-CN",
-                app = "Finder"
+                name = "build"
             ),
-            "允许 Narel 控制“Finder”吗？"
+            "已连接到 build"
         );
         assert_eq!(
-            &*rust_i18n::t!("session.rewound", locale = "zh-CN", turn = 3),
-            "已回退到第 3 轮任务之前"
+            &*rust_i18n::t!("terminal.command_failed", locale = "zh-CN", code = 3),
+            "命令失败（退出码 3）"
         );
         assert_eq!(&*rust_i18n::t!("settings.general", locale = "ja"), "一般");
         assert_eq!(
-            &*rust_i18n::t!("computer_use.allow_control", locale = "ja", app = "Finder"),
-            "Narel に「Finder」の操作を許可しますか？"
+            &*rust_i18n::t!("connections.test_succeeded", locale = "ja", name = "build"),
+            "build に接続しました"
         );
         assert_eq!(
-            &*rust_i18n::t!("session.rewound", locale = "ja", turn = 3),
-            "タスクをターン 3 の前まで巻き戻しました"
+            &*rust_i18n::t!("terminal.command_failed", locale = "ja", code = 3),
+            "コマンドが失敗しました（終了コード 3）"
         );
     }
 
     #[test]
-    fn task_creation_copy_uses_task_terminology() {
-        assert_eq!(&*rust_i18n::t!("menu.new_task", locale = "en"), "New Task");
+    fn palette_and_terminal_refer_to_projects() {
         assert_eq!(
-            &*rust_i18n::t!("command_palette.new_task", locale = "en"),
-            "New task"
+            &*rust_i18n::t!("command_palette.placeholder", locale = "en"),
+            "Search projects or run a command…"
         );
         assert_eq!(
-            &*rust_i18n::t!("providers.disabled_for_new_tasks", locale = "en"),
-            "Disabled for new tasks"
+            &*rust_i18n::t!("terminal.no_workspace_description", locale = "en"),
+            "Select a project before opening a terminal."
         );
     }
 }

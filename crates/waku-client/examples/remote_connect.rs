@@ -5,9 +5,9 @@
 //! cargo run -p waku-client --example remote_connect -- ssh:devbox
 //! ```
 //!
-//! It installs or reuses the daemon, prints its settings and task counts,
-//! lists the remote home directory, and with `--drop` kills the bridge once to
-//! confirm the supervisor reconnects to the same daemon.
+//! It installs or reuses the daemon, prints its project count, lists the
+//! remote home directory, and with `--drop` kills the bridge once to confirm
+//! the supervisor reconnects to the same daemon.
 
 use std::time::{Duration, Instant};
 
@@ -60,22 +60,11 @@ fn main() -> anyhow::Result<()> {
 
 fn report(daemon: &DaemonSupervisor) -> anyhow::Result<()> {
     let client = daemon.client();
-    let settings = daemon.settings();
-    println!(
-        "settings: {} top-level keys",
-        serde_json::to_value(&settings)?
-            .as_object()
-            .map_or(0, |map| map.len())
-    );
-    match client.request(Uuid::nil(), Uuid::nil(), Command::LoadTaskState)? {
-        ResponsePayload::TaskState {
-            projects, sessions, ..
-        } => println!(
-            "tasks: {} projects, {} sessions",
-            projects.len(),
-            sessions.len()
-        ),
-        other => bail!("unexpected task state response: {other:?}"),
+    match client.request(Uuid::nil(), Uuid::nil(), Command::LoadProjects)? {
+        ResponsePayload::Projects { projects } => {
+            println!("projects: {}", projects.len())
+        }
+        other => bail!("unexpected project catalog response: {other:?}"),
     }
     let workspace = waku_client::WorkspaceClient::new(client);
     match workspace.request(WorkspaceOperation::BrowseDirectory { path: None })? {

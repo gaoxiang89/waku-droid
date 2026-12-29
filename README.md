@@ -1,6 +1,6 @@
 # Narel
 
-> **English below — 简体中文说明见下。**
+> **English and 简体中文**
 >
 > Narel is a community fork of [egoist/waku](https://github.com/egoist/waku) by
 > [EGOIST](https://github.com/egoist), licensed under the same
@@ -27,38 +27,32 @@
 > [egoist/waku](https://github.com/egoist/waku) 获取官方签名的 macOS、Linux
 > 和 Windows 版本。
 >
-> 本 fork 打包带 WSL 与 SSH 主机支持的 Windows 版本。窗口标题、菜单和命令
-> 使用 **Narel**。`narel --version` 会标明基于 egoist/waku、GPL-3.0。
-> 完整源代码位于本仓库。
+> 本 fork 以终端为主界面，保留项目侧边栏、文件编辑、Git 和内嵌浏览器，
+> 移除了内置 AI 对话和 ACP。你可以在本地、WSL 或 SSH 主机的终端中运行命令行工具。
+> 从[最新版本](https://github.com/gaoxiang89/waku-droid/releases/latest)下载
+> Windows x86_64 安装包或便携版。窗口标题、菜单和命令使用 **Narel**。
 
-Narel is a fast, native desktop app for working with local coding agents. It is
-built in Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
-and keeps projects, sessions, transcripts on your machine.
+Narel is a fast, native desktop workspace for terminals, files, and Git on
+local, WSL, and SSH hosts. It is built in Rust with
+[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) and keeps
+projects and terminals on their respective hosts. This fork removes the
+built-in chat interface and ACP integration. You can still run command-line
+tools directly in the terminal.
 
 ## Install
 
-On macOS, [download the signed `.dmg`](https://waku.sh) from the original
-project. It updates itself.
-
-On Linux:
-
-```sh
-curl -fsSL https://waku.sh/install.sh | sh
-```
-
-The script installs into `~/.local` without root. See
-[docs/linux.md](docs/linux.md) for requirements, manual installation, and
-uninstalling. This script comes from the original project.
-
-On Windows, run `Narel-<version>-<arch>-Setup.exe` from the
+On Windows, run `Narel-<version>-x86_64-Setup.exe` from the
 [latest fork release](https://github.com/gaoxiang89/waku-droid/releases/latest).
 It installs per-user and updates itself. A portable `.zip` is published
-alongside it. See
-[docs/windows.md](docs/windows.md) for requirements and what is not available
-there yet.
+alongside it. Both include Linux daemons for x86_64 and aarch64 hosts.
+See [docs/windows.md](docs/windows.md) for requirements and data locations.
 
-To run agents where your code lives, open a WSL distribution or SSH host from
-Settings → Connections; see [docs/remote.md](docs/remote.md).
+This fork publishes Windows desktop packages only. For local builds, follow
+the [Linux instructions](docs/linux.md) or the
+[macOS development setup](CONTRIBUTING.md#development-setup).
+
+To work on a remote machine, open a WSL distribution or SSH host from
+**Settings → Connections**. See [docs/remote.md](docs/remote.md).
 
 ### Command line
 
@@ -83,93 +77,63 @@ narel --host wsl:Ubuntu-24.04 ~/src/app  # open a folder in a WSL distribution
   `~/.local/bin` for other shells
   ([docs/remote.md](docs/remote.md#opening-workspaces-from-the-command-line)).
 
-## Supported agents
-
-Narel works with:
-
-- [Amp](https://ampcode.com/)
-- Antigravity
-- Claude Code
-- Codex CLI
-- Cursor CLI
-- [Fx](https://fx.sh/)
-- Grok Build
-- Kimi Code
-- OpenCode
-- Pi
-
-Install and authenticate at least one supported agent CLI before starting Narel.
-Narel detects available CLIs automatically and uses each provider's native
-structured protocol and session continuity.
-
 ## Highlights
 
-- Keep projects and independent agent sessions in one native app.
-- Switch models, reasoning effort, and access modes from a shared interface.
-- Queue or steer follow-up messages while an agent is working.
-- Rewind Git-backed tasks with conversation-aware checkpoints.
-- Store app state locally, with no Narel account or remote service required.
+- Terminal-first layout with tabs, splits, persistent daemon-backed terminals,
+  and per-workspace terminal layouts.
+- Files pane with file tree, editor, find and replace, upload/download, rename,
+  create, delete, and Markdown preview.
+- Git graph, commit details, working-tree diff with multiple sources, branch
+  switching and creation, stage/unstage/discard, and commit/push.
+- Multiple connections in one window: local, WSL distributions, and SSH hosts,
+  each with its own project catalog and terminal sessions.
+- Embedded browser tab and open-in app shortcuts on the local host.
+- Store app and project state locally, with no Narel account or remote service
+  required.
 
 ## Architecture
 
 The native desktop is an RPC client of the standalone `narel-daemon` process.
-Provider sessions run in [`waku-core`](crates/waku-core), behind the
-authenticated, versioned WebSocket contract in
-[`waku-protocol`](crates/waku-protocol). Narel Desktop depends on
-[`waku-client`](crates/waku-client), not on the daemon implementation. The
-daemon owns task SQLite data, uploaded attachments, provider-native session
-forks, and all workspace filesystem and Git operations; paths returned by it
-always refer to the daemon host. The desktop retains only presentation state
-and a disposable preview cache.
-
-The browser client lives at [`apps/web`](apps/web) and uses the generated
-browser transport in [`packages/waku-client`](packages/waku-client). Its
-checked-in types are generated directly from the Rust protocol, while its
-WebSocket client implements the same handshake, request IDs, subscriptions,
-sequence deduplication, and replay cursors as the Rust client. Run
-`bun run protocol:generate` after changing a wire type and
-`bun run protocol:check` to verify that generated files are current.
-
-Projectless task workspaces live on the daemon host under
-`~/.narel/projects/<date>/<slug>`. The daemon moves workspaces created by the
-older `~/.narel/<date>/<slug>` layout on first load.
+Terminals, workspace filesystem and Git operations, and the per-host project
+catalog run in [`waku-core`](crates/waku-core), behind the authenticated,
+versioned WebSocket contract in [`waku-protocol`](crates/waku-protocol). Narel
+Desktop depends on [`waku-client`](crates/waku-client), not on the daemon
+implementation. Paths returned by the daemon always refer to the daemon host.
+The desktop retains only presentation state.
 
 Configuration ownership is separate too: the Release desktop writes
-`~/.narel/app.json`, while Debug stays isolated at `temp/app.json`. Daemon
-provider and Computer Use settings live in `~/.narel/settings.json`. The
-desktop's Settings → Daemon page can explicitly
-expose the child daemon on a fixed port, configure exact browser origins, and
-copy its stable authentication token. It remains loopback-only by default.
+`~/.narel/app.json`, while Debug stays isolated at `temp/app.json`. Each host
+stores its project catalog (`projects.json`) beside its daemon data. The
+desktop's Settings → Daemon page can explicitly expose the child daemon on a
+fixed port, configure exact browser origins, and copy its stable
+authentication token. It remains loopback-only by default.
 
 When connected to a daemon managed outside the desktop process, Narel never
-interprets daemon paths on the client machine. The local folder picker and PTY
-are therefore unavailable until the protocol gains daemon-host picker and
-terminal-stream endpoints; files, diffs, Git, skills, usage, task state, and
-attachments already use daemon RPC.
+interprets daemon paths on the client machine: files, diffs, Git, projects, and
+terminals all use daemon RPC.
 
-Release apps bundle and sign `narel-daemon`. Development keeps the daemon at
-`target/debug/narel-debug-daemon`, allowing provider-only edits to rebuild and
+Release apps bundle `narel-daemon`. Development keeps the daemon at
+`target/debug/narel-debug-daemon`, allowing daemon-only edits to rebuild and
 replace the daemon without relaunching Narel Debug (`Narel Debug.app`).
 
 ## Development
 
 Development is supported on macOS, Linux, and Windows and requires
-[Rust 1.96 or newer](https://www.rust-lang.org/tools/install) and
-[Bun](https://bun.sh/). Linux supports both Wayland and X11, and Windows needs
-the MSVC toolchain; install the native build prerequisites listed in
+[Rust](https://www.rust-lang.org/tools/install) and [Bun](https://bun.sh/).
+CI uses Rust 1.97.0. Linux supports both Wayland and X11, and Windows needs
+the MSVC toolchain. Install the native build prerequisites listed in
 [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ```sh
-bun install
 bun run dev
 ```
 
-The embedded browser and experimental computer-use integration currently
-remain macOS-only. Agent sessions, projects, transcripts, skills, usage,
-diffs, file editing, and the terminal run natively on Linux and Windows.
+The embedded browser uses WebView2 on Windows and WKWebView on macOS.
+Projects, terminals, files, diffs, Git, and file editing run on all three platforms.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and checks.
-Release maintainers should also read [RELEASING.md](RELEASING.md).
+The [release workflow](.github/workflows/release.yml) builds the Windows
+installer, portable archive, and signed update feed for this fork.
 
 ## Sponsorship
 

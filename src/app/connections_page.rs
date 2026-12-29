@@ -467,9 +467,10 @@ impl Waku {
                 host_name,
                 daemon,
             );
-            let snapshot = runtime::load_remote_task_state(&host.daemon.client())?;
-            let drafts = host.drafts.load().unwrap_or_default();
-            Ok::<_, anyhow::Error>((host, drafts, snapshot))
+            let projects = host.store.load_projects().map_err(|error| {
+                anyhow::anyhow!("could not load the host project catalog: {error}")
+            })?;
+            Ok::<_, anyhow::Error>((host, projects))
         });
 
         cx.spawn(async move |this, cx| {
@@ -477,15 +478,13 @@ impl Waku {
             let _ = this.update(cx, |this, cx| {
                 this.connections.pending.remove(&id);
                 match result {
-                    Ok((host, drafts, snapshot)) => {
+                    Ok((host, projects)) => {
                         let key = host.key.clone();
                         let identity = host.daemon.daemon_identity();
-                        if let Some(existing_key) = this.hosts.find_duplicate_host(
-                            &key,
-                            identity.as_ref(),
-                            &snapshot.projects,
-                            &snapshot.sessions,
-                        ) {
+                        if let Some(existing_key) =
+                            this.hosts
+                                .find_duplicate_host(&key, identity.as_ref(), &projects)
+                        {
                             let existing_disconnected =
                                 existing_key != waku_client::hosts::HostKey::Local
                                     && (this.host_disconnected.contains(&existing_key)
@@ -493,13 +492,7 @@ impl Waku {
                                             existing.daemon.is_disconnected()
                                         }));
                             if existing_disconnected {
-                                this.replace_disconnected_host(
-                                    &existing_key,
-                                    host,
-                                    drafts,
-                                    snapshot,
-                                    cx,
-                                );
+                                this.replace_disconnected_host(&existing_key, host, projects, cx);
                             } else {
                                 let existing_name =
                                     if existing_key == waku_client::hosts::HostKey::Local {
@@ -523,16 +516,9 @@ impl Waku {
                                 }
                             }
                         } else {
-                            this.composer_drafts
-                                .new_sessions
-                                .extend(drafts.new_sessions);
-                            this.composer_drafts.sessions.extend(drafts.sessions);
-                            host.store.mark_task_state_loaded();
                             this.hosts.hosts.push(host);
-                            this.sync_host_provider_settings(&key);
-                            this.apply_remote_task_state(key.clone(), snapshot, cx);
-                            this.refresh_host_catalog(key.clone(), None, true);
-                            this.start_host_task_state_sync(key);
+                            this.register_host_events(key.clone());
+                            this.apply_host_projects(key.clone(), projects, cx);
                         }
                     }
                     Err(error) => {
@@ -558,19 +544,8 @@ impl Waku {
                         }
                     }
                 }
-                if this.connections.pending.is_empty() && this.pending_host_session.is_some() {
-                    this.pending_host_session = None;
-                    this.state.selected_session = None;
-                    this.state.selected_project = None;
-                    if let Some(id) = this
-                        .state
-                        .sessions
-                        .iter()
-                        .max_by_key(|session| session.updated_at)
-                        .map(|session| session.id)
-                    {
-                        this.select_session(id, cx);
-                    }
+                if this.connections.pending.is_empty() {
+                    this.process_pending_open_requests(cx);
                 }
                 cx.notify();
             });
@@ -1087,10 +1062,9 @@ impl Waku {
                 .insert(connection.id.clone());
         }
         self.connections.file.upsert(connection.clone());
-        if let Some(host) = self
-            .hosts
-            .get(&waku_client::hosts::HostKey::Connection(connection.id.clone()))
-        {
+        if let Some(host) = self.hosts.get(&waku_client::hosts::HostKey::Connection(
+            connection.id.clone(),
+        )) {
             host.daemon.update_connection(connection);
         }
         if self.connections.startup_loaded {

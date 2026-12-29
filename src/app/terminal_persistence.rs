@@ -59,8 +59,7 @@ fn cwd_within_workspace(cwd: &Path, workspace: &Path) -> bool {
     else {
         return false;
     };
-    let Some(ws_parsed) = waku_protocol::lexical_path::parse(ws_str).map(|p| p.normalized())
-    else {
+    let Some(ws_parsed) = waku_protocol::lexical_path::parse(ws_str).map(|p| p.normalized()) else {
         return false;
     };
     cwd_parsed.strip_prefix(&ws_parsed).is_some()

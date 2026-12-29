@@ -2,7 +2,7 @@
 name = "waku-daemon"
 version.workspace = true
 edition = "2024"
-description = "Headless Narel provider daemon"
+description = "Narel daemon for terminals, files, and Git"
 license = "GPL-3.0-only"
 readme = "README.md"
 

@@ -1,8 +1,8 @@
 # Text field key bindings
 
 Every chord `TextInput` binds ([`input::init`](../src/input.rs)), what it
-does, and where that behaviour comes from. The composer is a multi-line field,
-so most chords are defined by the unit they operate on:
+does, and where that behaviour comes from. In multi-line fields such as the
+Git commit message, each chord operates on a specific unit of text.
 
 | Unit | Meaning |
 | --- | --- |
@@ -80,21 +80,21 @@ layout to read a row from, so a stale row can never cost more than the line.
 
 | Chord | Does |
 | --- | --- |
-| `enter` | submits; while a turn is running, queues a follow-up |
+| `enter` | submits single-line fields and inserts a line break in the commit message |
 | `shift-enter`, `ctrl-enter`, `alt-enter` | insert a line break (`insertLineBreak:` / `insertNewlineIgnoringFieldEditor:`) |
-| `cmd-enter` | steers with the draft, or injects the oldest queued follow-up |
+| `cmd-enter` | confirms the Git commit dialog |
 | `cmd-z` / `cmd-shift-z` | undo / redo |
 | `cmd-c` / `cmd-x` / `cmd-v` | copy / cut / paste |
-| `escape` | clears fields that opt in via `clear_on_escape` (the search fields); otherwise propagates. The composer does not opt in: its clear also drops undo history, so Escape stops the turn or dismisses a popup instead |
+| `escape` | clears fields that opt in via `clear_on_escape`, otherwise propagates |
 
 ### Deliberately unbound
 
 | Chord | Why |
 | --- | --- |
-| `pageup` / `pagedown` | native views only scroll on these; leaving them unbound lets the transcript page |
+| `pageup` / `pagedown` | left to the enclosing scroll view |
 | `shift-pageup` / `shift-pagedown`, `alt-pageup` / `alt-pagedown`, `ctrl-v` | page-wise caret motion needs the field's viewport height; not implemented yet |
 | `ctrl-o`, `ctrl-t`, `ctrl-y`, `ctrl-l` | open-line, transpose, yank, centre; rare, and yank needs a kill ring |
-| `ctrl-j` | AppKit's `insertNewline:`, the same selector as Enter, which would send |
+| `ctrl-j` | AppKit's `insertNewline:`, the same selector as Enter |
 
 ## Windows and Linux
 
@@ -115,19 +115,16 @@ applies here too.
 
 ## Popup contexts
 
-While the composer's autocomplete popup is open (`ComposerAutocomplete >
-TextInput`), `up`, `down`, `ctrl-p` and `ctrl-n` move its highlight, `enter`
-and `tab` accept, and `escape` dismisses. The command palette, skills, model,
-branch and settings search fields bind their list navigation the same way at
-their own contexts.
+The command palette, branch picker, and settings search fields can override
+text-field bindings to navigate their own lists.
 
 ## Checking by hand
 
-Paste three paragraphs into the composer, the first long enough to soft-wrap
-onto three rows, the second a few characters, and narrow the window:
+Paste three paragraphs into the commit message field. Narrow the window
+until the first paragraph wraps onto three rows.
 
 ```
-The quick brown fox jumps over the lazy dog while the composer wraps this first paragraph across several rendered rows in a narrow window
+The quick brown fox jumps over the lazy dog while the field wraps this first paragraph across several rendered rows in a narrow window
 short line
 Third paragraph ends the draft
 ```

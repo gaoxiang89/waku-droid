@@ -2322,52 +2322,6 @@ fn paste_image_as_png(format: ImageFormat, bytes: Vec<u8>) -> (ImageFormat, Vec<
     }
 }
 
-fn save_pasted_image(
-    launcher: TerminalLauncher,
-    format: ImageFormat,
-    bytes: Vec<u8>,
-) -> Result<PathBuf> {
-    let (format, bytes) = paste_image_as_png(format, bytes);
-    // A daemon terminal's shell runs on the daemon host, so the image has to
-    // land there. A desktop temp path would mean nothing to that shell, so a
-    // failed upload is an error rather than a local fallback.
-    if let TerminalLauncher::Daemon(daemon) = launcher {
-        let response = daemon.client().request(
-            uuid::Uuid::nil(),
-            uuid::Uuid::nil(),
-            waku_client::Command::StoreBlob {
-                mime_type: format.mime_type().to_owned(),
-                bytes,
-            },
-        )?;
-        return match response {
-            waku_client::ResponsePayload::BlobStored { path, .. } => Ok(path),
-            _ => anyhow::bail!("Waku daemon returned an invalid blob response"),
-        };
-    }
-
-    let ext = match format {
-        ImageFormat::Png => "png",
-        ImageFormat::Jpeg => "jpg",
-        ImageFormat::Webp => "webp",
-        ImageFormat::Gif => "gif",
-        ImageFormat::Svg => "svg",
-        ImageFormat::Bmp => "bmp",
-        ImageFormat::Tiff => "tiff",
-        _ => "png",
-    };
-    let file_name = format!(
-        "waku-paste-{}-{}.{}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S"),
-        &uuid::Uuid::new_v4().simple().to_string()[..6],
-        ext
-    );
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join(file_name);
-    std::fs::write(&temp_path, bytes)?;
-    Ok(temp_path)
-}
-
 fn join_shell_paths_for_target(paths: &[PathBuf], windows_target: bool) -> String {
     paths
         .iter()
@@ -2401,31 +2355,182 @@ struct UploadedPastePaths {
     skipped: usize,
 }
 
-fn save_pasted_attachment(launcher: TerminalLauncher, path: &Path) -> Result<PathBuf> {
-    let (name, upload, _) = crate::app::attachment_upload_from_path(path)?;
-    if let TerminalLauncher::Daemon(daemon) = launcher {
-        let response = daemon.client().request(
-            uuid::Uuid::nil(),
-            uuid::Uuid::nil(),
-            waku_client::Command::ImportAttachment { name, upload },
-        )?;
-        return match response {
-            waku_client::ResponsePayload::AttachmentStored { attachment } => Ok(attachment.path),
-            _ => anyhow::bail!("Waku daemon returned an invalid attachment response"),
-        };
+const MAX_PASTED_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound on files uploaded for one pasted directory.
+const MAX_PASTED_UPLOAD_FILES: usize = 256;
+
+fn stage_pasted_file_on_daemon(
+    daemon: &waku_client::DaemonSupervisor,
+    batch_id: uuid::Uuid,
+    name: &str,
+    relative_path: &str,
+    bytes: Vec<u8>,
+) -> Result<PathBuf> {
+    let response = daemon.client().request(
+        uuid::Uuid::nil(),
+        uuid::Uuid::nil(),
+        waku_client::Command::StagePastedFile {
+            batch_id,
+            name: name.to_owned(),
+            relative_path: relative_path.to_owned(),
+            bytes,
+        },
+    )?;
+    match response {
+        waku_client::ResponsePayload::PastedFile { path } => Ok(path),
+        _ => anyhow::bail!("Waku daemon returned an invalid pasted file response"),
     }
-    Ok(path.to_path_buf())
+}
+
+fn save_pasted_image(
+    launcher: TerminalLauncher,
+    format: ImageFormat,
+    bytes: Vec<u8>,
+) -> Result<PathBuf> {
+    let (format, bytes) = paste_image_as_png(format, bytes);
+    let ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        _ => "png",
+    };
+    let file_name = format!(
+        "narel-paste-{}-{}.{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        &uuid::Uuid::new_v4().simple().to_string()[..6],
+        ext
+    );
+    // A daemon terminal's shell runs on the daemon host, so the image has to
+    // land there. A desktop temp path would mean nothing to that shell, so a
+    // failed upload is an error rather than a local fallback.
+    if let TerminalLauncher::Daemon(daemon) = launcher {
+        return stage_pasted_file_on_daemon(
+            &daemon,
+            uuid::Uuid::new_v4(),
+            &file_name,
+            &file_name,
+            bytes,
+        );
+    }
+    let temp_path = std::env::temp_dir().join(file_name);
+    std::fs::write(&temp_path, bytes)?;
+    Ok(temp_path)
+}
+
+fn join_relative_slash_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn save_pasted_attachment(launcher: TerminalLauncher, path: &Path) -> Result<PathBuf> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("could not read pasted file {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!("symbolic links cannot be pasted: {}", path.display());
+    }
+    let TerminalLauncher::Daemon(daemon) = launcher else {
+        anyhow::ensure!(
+            metadata.is_file() || metadata.is_dir(),
+            "pasted item is not a file or directory: {}",
+            path.display()
+        );
+        return Ok(path.to_path_buf());
+    };
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("pasted item has no file name: {}", path.display()))?
+        .to_owned();
+    if metadata.is_file() {
+        anyhow::ensure!(
+            metadata.len() <= MAX_PASTED_UPLOAD_BYTES,
+            "pasted file is larger than 32 MB: {}",
+            path.display()
+        );
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("could not read pasted file {}", path.display()))?;
+        return stage_pasted_file_on_daemon(&daemon, uuid::Uuid::new_v4(), &name, &name, bytes);
+    }
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "pasted item is not a file or directory: {}",
+        path.display()
+    );
+    let batch_id = uuid::Uuid::new_v4();
+    let mut pending = vec![path.to_path_buf()];
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .with_context(|| format!("could not read pasted folder {}", directory.display()))?
+        {
+            let entry = entry?;
+            let entry_path = entry.path();
+            let entry_metadata = std::fs::symlink_metadata(&entry_path)?;
+            if entry_metadata.file_type().is_symlink() {
+                continue;
+            }
+            if entry_metadata.is_dir() {
+                pending.push(entry_path);
+                continue;
+            }
+            if !entry_metadata.is_file() {
+                continue;
+            }
+            anyhow::ensure!(
+                entries.len() < MAX_PASTED_UPLOAD_FILES,
+                "pasted folder has too many files: {}",
+                path.display()
+            );
+            total_bytes = total_bytes.saturating_add(entry_metadata.len());
+            anyhow::ensure!(
+                total_bytes <= MAX_PASTED_UPLOAD_BYTES,
+                "pasted folder is larger than 32 MB: {}",
+                path.display()
+            );
+            let relative = entry_path
+                .strip_prefix(path)
+                .map(join_relative_slash_path)
+                .unwrap_or_else(|_| String::new());
+            anyhow::ensure!(
+                !relative.is_empty(),
+                "pasted folder entry has no relative path: {}",
+                entry_path.display()
+            );
+            entries.push((entry_path, format!("{name}/{relative}")));
+        }
+    }
+    anyhow::ensure!(
+        !entries.is_empty(),
+        "pasted folder is empty: {}",
+        path.display()
+    );
+    let mut staged = None;
+    for (entry_path, relative) in entries {
+        let bytes = std::fs::read(&entry_path)
+            .with_context(|| format!("could not read pasted file {}", entry_path.display()))?;
+        staged = Some(stage_pasted_file_on_daemon(
+            &daemon, batch_id, &name, &relative, bytes,
+        )?);
+    }
+    staged.ok_or_else(|| anyhow::anyhow!("pasted folder is empty: {}", path.display()))
 }
 
 /// Copied files and directories live on this machine, not on the daemon host.
-/// Images route through `StoreBlob` (so BMP/TIFF re-encodes to PNG); all other
-/// files and directories upload through `ImportAttachment`.
+/// Images are re-encoded to PNG and staged as files; directories upload their
+/// file tree under one staged folder.
 fn upload_pasted_paths(launcher: TerminalLauncher, paths: Vec<PathBuf>) -> UploadedPastePaths {
     let mut uploaded = UploadedPastePaths::default();
-    let max_image_bytes = waku_client::attachments::MAX_ATTACHMENT_BYTES as u64;
     for path in paths {
         let is_uploadable_image = std::fs::symlink_metadata(&path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= max_image_bytes)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_PASTED_UPLOAD_BYTES)
             && image_format_for_path(&path).is_some();
         let stored = if is_uploadable_image {
             image_format_for_path(&path).and_then(|format| {
@@ -2477,17 +2582,6 @@ impl EventEmitter<TerminalOpenFile> for TerminalView {}
 pub struct TerminalFocused;
 
 impl EventEmitter<TerminalFocused> for TerminalView {}
-
-/// A selected terminal excerpt handed to the composer as agent context.
-#[derive(Clone)]
-pub struct TerminalSelectionContext {
-    pub label: String,
-    pub line_start: usize,
-    pub line_end: usize,
-    pub text: String,
-}
-
-impl EventEmitter<TerminalSelectionContext> for TerminalView {}
 
 pub struct TerminalView {
     pub(crate) persistent_id: uuid::Uuid,
@@ -3925,7 +4019,10 @@ impl TerminalView {
             let (selection_type, phase) = match event.click_count {
                 2 => (SelectionType::Semantic, SelectionPhase::Selecting),
                 count if count >= 3 => (SelectionType::Lines, SelectionPhase::Selecting),
-                _ => (SelectionType::Simple, SelectionPhase::Pending(event.position)),
+                _ => (
+                    SelectionType::Simple,
+                    SelectionPhase::Pending(event.position),
+                ),
             };
             term.selection = Some(Selection::new(selection_type, point, side));
             phase
@@ -4107,29 +4204,6 @@ impl TerminalView {
             .lock_unfair()
             .selection_to_string()
             .filter(|text| !text.is_empty())
-    }
-
-    /// The current selection plus its scrollback line numbers, for the
-    /// composer's context block. `None` when nothing useful is selected.
-    fn selection_context(&self) -> Option<TerminalSelectionContext> {
-        let session = self.session.as_ref()?;
-        let term = session.term.lock_unfair();
-        let selection = term.selection.clone()?;
-        let range = selection.to_range(&term)?;
-        let text = term
-            .selection_to_string()
-            .filter(|text| !text.trim().is_empty())?;
-        // Line zero is the top of the live screen; history sits at negative
-        // lines, so scrollback numbering starts above it.
-        let history = term.grid().history_size();
-        let line_start = scrollback_line_number(range.start.line.0, history);
-        let line_end = scrollback_line_number(range.end.line.0, history).max(line_start);
-        Some(TerminalSelectionContext {
-            label: self.title.clone(),
-            line_start,
-            line_end,
-            text,
-        })
     }
 
     fn copy_selection(&self, cx: &mut App) {
@@ -4727,7 +4801,6 @@ impl Render for TerminalView {
                 let can_restart = view.exited || view.error.is_some();
 
                 let copy_terminal = context_terminal.clone();
-                let context_selection_terminal = context_terminal.clone();
                 let paste_terminal = context_terminal.clone();
                 let select_all_terminal = context_terminal.clone();
                 let mut items = vec![
@@ -4736,14 +4809,6 @@ impl Render for TerminalView {
                         if let Some(text) = selected_text {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
-                    })
-                    .disabled(!has_selection),
-                    MenuItem::new(tr!("menu.add_to_composer"), move |_, cx| {
-                        context_selection_terminal.update(cx, |terminal, cx| {
-                            if let Some(context) = terminal.selection_context() {
-                                cx.emit(context);
-                            }
-                        });
                     })
                     .disabled(!has_selection),
                     MenuItem::new(tr!("menu.paste"), move |_, cx| {
@@ -5538,44 +5603,6 @@ fn terminal_uses_text_input(event: &KeyDownEvent) -> bool {
             && !modifiers.control
             && !modifiers.alt
             && !modifiers.platform)
-}
-
-/// The composer block for a terminal excerpt. Output is fenced, and the
-/// fence grows past any backtick run in the text so shell output cannot
-/// close the block early.
-pub(crate) fn terminal_context_block(context: &TerminalSelectionContext) -> String {
-    let label = context
-        .label
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let label = if label.is_empty() {
-        tr!("right_panel.terminal")
-    } else {
-        label
-    };
-    let range = if context.line_start == context.line_end {
-        format!("line {}", context.line_start)
-    } else {
-        format!("lines {}-{}", context.line_start, context.line_end)
-    };
-    let text = context.text.trim_end();
-    let fence = "`".repeat(longest_backtick_run(text).saturating_add(1).max(3));
-    format!("Terminal output from \"{label}\" ({range}):\n{fence}text\n{text}\n{fence}")
-}
-
-fn longest_backtick_run(text: &str) -> usize {
-    text.split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0)
-}
-
-/// One-based line number counted from the oldest scrollback line. Grid line
-/// zero is the top of the live screen and history occupies negative lines.
-fn scrollback_line_number(line: i32, history: usize) -> usize {
-    let history = i32::try_from(history).unwrap_or(i32::MAX);
-    line.saturating_add(history).saturating_add(1).max(1) as usize
 }
 
 /// A split, close, or resize chord for a terminal pane tree.
@@ -8827,38 +8854,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_context_block_fences_selected_output() {
-        let block = terminal_context_block(&TerminalSelectionContext {
-            label: "zsh\n~/project".into(),
-            line_start: 12,
-            line_end: 14,
-            text: "one\n```\ntwo\n".into(),
-        });
-        assert!(block.starts_with("Terminal output from \"zsh ~/project\" (lines 12-14):\n"));
-        assert!(block.contains("\n````text\none\n```\ntwo\n````"));
-    }
-
-    #[test]
-    fn terminal_context_block_names_a_single_line() {
-        let block = terminal_context_block(&TerminalSelectionContext {
-            label: String::new(),
-            line_start: 7,
-            line_end: 7,
-            text: "only".into(),
-        });
-        assert!(block.contains("(line 7):"));
-        assert!(block.ends_with("```text\nonly\n```"));
-    }
-
-    #[test]
-    fn scrollback_line_numbers_start_above_the_live_screen() {
-        assert_eq!(scrollback_line_number(-3, 3), 1);
-        assert_eq!(scrollback_line_number(0, 3), 4);
-        assert_eq!(scrollback_line_number(5, 0), 6);
-        assert_eq!(scrollback_line_number(-10, 0), 1);
-    }
-
-    #[test]
     fn wide_characters_do_not_emit_trailing_spacer_spaces_in_snapshot() {
         let (sender, _written) = unbounded();
         let dirty = Arc::new(TerminalDamage::new(true));
@@ -9316,7 +9311,9 @@ mod tests {
                 assert_eq!(view.selected_text().as_deref(), Some("alpha"));
             });
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("alpha")
             );
 
@@ -9346,7 +9343,9 @@ mod tests {
                 );
             });
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("external-clip")
             );
 
@@ -9376,7 +9375,9 @@ mod tests {
                 assert!(view.selected_text().is_none());
             });
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("external-clip")
             );
 
@@ -9405,7 +9406,9 @@ mod tests {
                 );
             });
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("beta")
             );
 
@@ -9434,7 +9437,9 @@ mod tests {
                 );
             });
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("beta gamma")
             );
 
@@ -9507,7 +9512,9 @@ mod tests {
                 assert_eq!(view.selected_text().as_deref(), Some("alpha"));
             });
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("keep-me")
             );
         });
@@ -9605,7 +9612,9 @@ mod tests {
                 );
             });
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("keep-sentinel")
             );
             assert_eq!(written.try_recv().unwrap(), b"\x03");
@@ -9627,27 +9636,53 @@ mod tests {
                     .unwrap();
                 view.poll(cx);
                 feed_view(view, b"\x1b[?1004h");
-                assert!(view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+                assert!(
+                    view.session
+                        .as_ref()
+                        .unwrap()
+                        .mode()
+                        .contains(TermMode::FOCUS_IN_OUT)
+                );
 
                 ui.send(TerminalUiEvent::ShellMark(ShellMark::CommandFinished(
                     Some(130),
                 )))
                 .unwrap();
                 view.poll(cx);
-                assert!(!view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+                assert!(
+                    !view
+                        .session
+                        .as_ref()
+                        .unwrap()
+                        .mode()
+                        .contains(TermMode::FOCUS_IN_OUT)
+                );
 
                 // ClearFocusMode clears leaked 1004h when win32_input is off, and
                 // preserves it when win32_input is on.
                 feed_view(view, b"\x1b[?1004h");
                 ui.send(TerminalUiEvent::ClearFocusMode).unwrap();
                 view.poll(cx);
-                assert!(!view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+                assert!(
+                    !view
+                        .session
+                        .as_ref()
+                        .unwrap()
+                        .mode()
+                        .contains(TermMode::FOCUS_IN_OUT)
+                );
 
                 ui.send(TerminalUiEvent::Win32InputMode(true)).unwrap();
                 feed_view(view, b"\x1b[?1004h");
                 ui.send(TerminalUiEvent::ClearFocusMode).unwrap();
                 view.poll(cx);
-                assert!(view.session.as_ref().unwrap().mode().contains(TermMode::FOCUS_IN_OUT));
+                assert!(
+                    view.session
+                        .as_ref()
+                        .unwrap()
+                        .mode()
+                        .contains(TermMode::FOCUS_IN_OUT)
+                );
             });
         });
     }
@@ -9766,14 +9801,6 @@ mod tests {
                                                 continue;
                                             };
                                             let outcome = match request.command {
-                                                waku_client::Command::GetSettings => {
-                                                    waku_protocol::ResponseOutcome::Ok {
-                                                        payload:
-                                                            waku_protocol::ResponsePayload::Settings {
-                                                                settings: Default::default(),
-                                                            },
-                                                    }
-                                                }
                                                 waku_client::Command::OpenTerminal {
                                                     cwd, ..
                                                 } => {
@@ -9969,11 +9996,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
 
-        let recorded_open_colors =
-            Arc::new(Mutex::new(Vec::<Option<waku_protocol::TerminalThemeColors>>::new()));
-        let recorded_attach_colors =
-            Arc::new(Mutex::new(Vec::<Option<waku_protocol::TerminalThemeColors>>::new()));
-        let recorded_set_colors = Arc::new(Mutex::new(Vec::<waku_protocol::TerminalThemeColors>::new()));
+        let recorded_open_colors = Arc::new(Mutex::new(Vec::<
+            Option<waku_protocol::TerminalThemeColors>,
+        >::new()));
+        let recorded_attach_colors = Arc::new(Mutex::new(Vec::<
+            Option<waku_protocol::TerminalThemeColors>,
+        >::new()));
+        let recorded_set_colors =
+            Arc::new(Mutex::new(Vec::<waku_protocol::TerminalThemeColors>::new()));
         let recorded_writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10019,13 +10049,6 @@ mod tests {
                                             continue;
                                         };
                                         let outcome = match request.command {
-                                            waku_client::Command::GetSettings => {
-                                                waku_protocol::ResponseOutcome::Ok {
-                                                    payload: waku_protocol::ResponsePayload::Settings {
-                                                        settings: Default::default(),
-                                                    },
-                                                }
-                                            }
                                             waku_client::Command::OpenTerminal { colors, .. } => {
                                                 open_colors_srv.lock().push(colors);
                                                 waku_protocol::ResponseOutcome::Ok {

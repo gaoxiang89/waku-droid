@@ -1,6 +1,6 @@
 //! ConPTY sessions owned by the daemon, never by the desktop window.
 use crate::terminal_state::TerminalEvents;
-use crate::{EventSink, WireDriverEvent};
+use crate::{EventSink, WireEvent};
 use anyhow::Context as _;
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::Mutex;
@@ -140,7 +140,8 @@ impl DaemonTerminal {
         let job = shell_pid.and_then(|pid| crate::process_tree::KillOnCloseJob::adopt(pid).ok());
         let child = Arc::new(Mutex::new(child));
         drop(pair.slave);
-        let output = TerminalEvents::new_with_colors(events, cols, rows, colors.unwrap_or_default());
+        let output =
+            TerminalEvents::new_with_colors(events, cols, rows, colors.unwrap_or_default());
         let master = Arc::new(Mutex::new(Some(pair.master)));
         let (input, rx) = unbounded::<DaemonTerminalInput>();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -174,8 +175,8 @@ impl DaemonTerminal {
                     },
                     |error| {
                         let stopped_now = writer_stopped.load(Ordering::Acquire);
-                        let child_exited = !stopped_now
-                            && writer_child.lock().try_wait().ok().flatten().is_some();
+                        let child_exited =
+                            !stopped_now && writer_child.lock().try_wait().ok().flatten().is_some();
                         match classify_input_write_error(stopped_now, &error, child_exited) {
                             InputWriteErrorAction::Ignore => {}
                             InputWriteErrorAction::Exit => {
@@ -183,7 +184,7 @@ impl DaemonTerminal {
                                 report_exit(&writer_events, &writer_exit_reported);
                             }
                             InputWriteErrorAction::Error => {
-                                let _ = writer_events.send_ephemeral(WireDriverEvent::new(
+                                let _ = writer_events.send_ephemeral(WireEvent::new(
                                     "terminalError",
                                     serde_json::Value::String(error.to_string()),
                                 ));
@@ -324,10 +325,7 @@ fn close_master(master: &SharedMaster) {
 
 fn report_exit(output: &TerminalEvents, reported: &AtomicBool) {
     if !reported.swap(true, Ordering::AcqRel) {
-        let _ = output.send_ephemeral(WireDriverEvent::new(
-            "terminalExited",
-            serde_json::Value::Null,
-        ));
+        let _ = output.send_ephemeral(WireEvent::new("terminalExited", serde_json::Value::Null));
     }
 }
 fn size(cols: u16, rows: u16) -> PtySize {

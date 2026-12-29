@@ -24,10 +24,9 @@ If even the default Narel folder contains Waku, Setup selects a separate
 `narel-<version>-<target>.zip` is the same build without an installer. Unpack it
 anywhere and run `narel.exe` (or `<dir>\bin\narel.exe` from a terminal).
 
-**Keep the installation folder intact.** Narel launches its daemon and
-Computer Use helpers from this directory and loads the bundled SDK DLL and
-`resources/` files. Moving `narel.exe` out on its own leaves those unavailable.
-A shortcut is fine.
+**Keep the installation folder intact.** Narel looks for `narel-daemon.exe`
+beside the desktop executable and the Linux daemons under `remote/` for
+WSL and SSH connections. Create a shortcut if you want to launch it elsewhere.
 
 A portable copy still updates itself: the updater passes the running
 directory to the installer, so it replaces that copy in place rather than
@@ -96,34 +95,23 @@ tampered download cannot install anything. The preference itself lives in
 
 | What | Path |
 | --- | --- |
-| Tasks, sessions, transcripts | `%LOCALAPPDATA%\Narel\app.db` |
-| Attachments and blobs | `%LOCALAPPDATA%\Narel\blobs` |
+| Local projects | `%LOCALAPPDATA%\Narel\projects.json` |
+| Window and panel state | `%LOCALAPPDATA%\Narel\state.json` |
+| Terminal layouts | `%LOCALAPPDATA%\Narel\terminal-layouts.json` |
 | Settings | `%USERPROFILE%\.narel\app.json` |
+| Saved hosts | `%USERPROFILE%\.narel\connections.json` |
 
 Unpacking a new release over the old directory leaves all of it untouched.
 
 On the first release-build launch, Narel imports missing Waku configuration
 from `%USERPROFILE%\.waku` and data from `%LOCALAPPDATA%\Waku`. It never
-overwrites existing Narel files or removes Waku's originals. The daemon takes
-a consistent SQLite snapshot, including committed WAL history; a failed import
-stops startup and can be retried. SSH passwords remain available through a
+overwrites existing Narel files or removes Waku's originals. SSH passwords remain available through a
 read-only fallback to Waku's credential-store entries. Clearing one in Narel
 disables that fallback without deleting Waku's password.
-See [upgrade behavior](migration.md) before running both products in parallel.
 
-## Agent CLIs
-
-Narel detects the provider CLIs on `PATH` and, because a fresh `PATH` may
-predate an install, also looks in the usual per-user prefixes:
-`%APPDATA%\npm`, `%USERPROFILE%\.bun\bin`, `%USERPROFILE%\.cargo\bin`,
-`%USERPROFILE%\scoop\shims`, and `%LOCALAPPDATA%\Microsoft\WindowsApps`.
-
-Bare names resolve through `PATHEXT`, so the `claude.cmd` shim npm installs is
-found the same way `claude` would be in a shell. Nothing is spawned with a
-console window attached.
-
-If a CLI is installed but not detected, set its path explicitly in
-**Settings → Providers**.
+When upgrading from an earlier Narel version, the daemon imports the project
+list from its existing `app.db` into `projects.json` once. The database stays
+on disk. The terminal workspace has no built-in chat history viewer.
 
 ## Terminal
 
@@ -156,26 +144,10 @@ Differences worth knowing:
   Keyboard and IME are unaffected — those still reach the page directly once
   it holds focus.
 
-## Computer Use
-
-Computer Use is prohibited. No build starts the bundled Cua Driver SDK, so
-Narel does not inject pointer or keyboard input into the Windows desktop.
-See [Computer Use](computer-use.md).
-
-## What is not available yet
-
-- **Terminals over the daemon's browser client.** The desktop terminal works;
-  a remote browser client connected to a Windows daemon cannot open one.
-
 ## Troubleshooting
 
 **The window opens black, or the app exits at startup.** Narel needs a working
 Direct3D 11 device. Update the GPU driver; in a VM, enable 3D acceleration.
-
-**A provider is listed as not installed.** Open a new PowerShell window and run
-the CLI by name. If the shell cannot find it either, the install did not put a
-shim on `PATH`. If the shell finds it but Narel does not, set the binary path in
-**Settings → Providers** and file an issue with the install method.
 
 **Git-backed features do nothing.** Narel shells out to `git`. Install Git for
 Windows and make sure `git --version` works in a new terminal.

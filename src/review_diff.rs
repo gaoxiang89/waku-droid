@@ -6,8 +6,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use uuid::Uuid;
-
 use crate::md::highlight::{Carry, Lang, Token, lang_for_tag, tokenize_line};
 
 const COLLAPSED_CONTEXT_LINES: usize = 3;
@@ -22,11 +20,6 @@ const MAX_RENDERED_DIFF_LINES: usize = 50_000;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Source {
-    LastTurn {
-        session_id: Uuid,
-        turn_id: Uuid,
-        turn_count: usize,
-    },
     #[default]
     Uncommitted,
     Unstaged,
@@ -295,51 +288,8 @@ pub fn parse_collected(
 /// already understands. `Source` is meaningless here — nothing reads it on a
 /// tool-call diff — and context is never complete, because the provider sent
 /// hunks rather than whole files.
-pub fn from_file_changes(changes: &[crate::model::ActivityFileChange]) -> Snapshot {
-    let mut numstat = String::new();
-    let mut patch = String::new();
-    for change in changes {
-        let Some(body) = change.diff.as_deref() else {
-            continue;
-        };
-        numstat.push_str(&format!(
-            "{}\t{}\t{}\n",
-            change.additions.unwrap_or(0),
-            change.deletions.unwrap_or(0),
-            change.path
-        ));
-        patch.push_str(&format!(
-            "diff --git a/{path} b/{path}\n",
-            path = change.path
-        ));
-        match change.status {
-            Some(crate::model::ActivityFileChangeStatus::Added) => {
-                patch.push_str("new file mode 100644\n");
-            }
-            Some(crate::model::ActivityFileChangeStatus::Deleted) => {
-                patch.push_str("deleted file mode 100644\n");
-            }
-            _ => {}
-        }
-        patch.push_str(body);
-        if !body.ends_with('\n') {
-            patch.push('\n');
-        }
-    }
-    parse(Source::default(), &numstat, &patch, false)
-}
-
 pub fn wire_source(source: Source) -> waku_client::workspace::ReviewDiffSource {
     match source {
-        Source::LastTurn {
-            session_id,
-            turn_id,
-            turn_count,
-        } => waku_client::workspace::ReviewDiffSource::LastTurn {
-            session_id,
-            turn_id,
-            turn_count,
-        },
         Source::Uncommitted => waku_client::workspace::ReviewDiffSource::Uncommitted,
         Source::Unstaged => waku_client::workspace::ReviewDiffSource::Unstaged,
         Source::Staged => waku_client::workspace::ReviewDiffSource::Staged,

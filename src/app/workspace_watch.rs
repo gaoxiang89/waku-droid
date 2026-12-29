@@ -59,9 +59,6 @@ fn review_changed(
     before: Option<&WorkspaceWatchState>,
     after: &WorkspaceWatchState,
 ) -> bool {
-    if matches!(source, ReviewDiffSource::LastTurn { .. }) {
-        return false;
-    }
     let Some(before) = before.filter(|before| before.epoch == after.epoch) else {
         return true;
     };
@@ -83,11 +80,7 @@ impl Waku {
                 Some(RightPanelSurface::Files | RightPanelSurface::File(_))
             );
         let editor = matches!(surface, Some(RightPanelSurface::File(_)));
-        let review = matches!(surface, Some(RightPanelSurface::Diff))
-            && !matches!(
-                self.right_panel_diff_source,
-                ReviewDiffSource::LastTurn { .. }
-            );
+        let review = matches!(surface, Some(RightPanelSurface::Diff));
         (files, editor, review)
     }
 
@@ -303,15 +296,6 @@ mod tests {
         after.git += 1;
         assert!(review_changed(
             ReviewDiffSource::Staged,
-            Some(&before),
-            &after
-        ));
-        assert!(!review_changed(
-            ReviewDiffSource::LastTurn {
-                session_id: Uuid::new_v4(),
-                turn_id: Uuid::new_v4(),
-                turn_count: 1
-            },
             Some(&before),
             &after
         ));

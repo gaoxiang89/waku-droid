@@ -1,14 +1,11 @@
 //! Rust transport and lifecycle support for clients of `waku-daemon`.
 //!
 //! This crate intentionally depends only on [`waku_protocol`], so GUI and CLI
-//! clients cannot accidentally reach daemon-owned filesystem, Git, database,
-//! or provider implementations.
+//! clients cannot accidentally reach daemon-owned filesystem, Git, terminal,
+//! or project-catalog implementations.
 
 mod client;
 pub mod command_env;
-pub mod composer_complete;
-pub mod computer_use;
-pub mod driver;
 pub mod hosts;
 pub mod persistence;
 pub mod pid;
@@ -32,10 +29,5 @@ pub mod git_branch {
 }
 
 pub mod git_commit {
-    pub use waku_protocol::git::AgentInvocation;
     pub use waku_protocol::git::CommitSnapshot as Snapshot;
-}
-
-pub mod worktree {
-    pub use waku_protocol::git::CreatedWorktree;
 }

@@ -10,29 +10,11 @@ use crate::ui::ActivationExt;
 const BOTTOM_PANEL_TAB_STRIP_HEIGHT: f32 = 34.0;
 
 impl Waku {
-    /// The header toggle. Mirrors the right panel's toggle in size and
-    /// treatment so the two read as a pair. Wears the terminal glyph and the
-    /// panel's open state, and stays up whether the panel is open or closed —
-    /// the mouse way both in and out.
+    /// The main terminal is always visible when a project is selected.
     pub(super) fn render_bottom_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        let terminal_primary = self.is_terminal_primary_active();
-        let restore_terminal = self.is_terminal_first_mode()
-            && self.chat_surface_override
-            && self.has_real_selected_project();
-        let active = !terminal_primary && !restore_terminal && self.bottom_panel_visible;
-        let needs_attention = !terminal_primary && !active && self.bottom_panel_needs_attention(cx);
-        let tooltip_label = if terminal_primary {
-            tr!("settings.show_chat")
-        } else if restore_terminal && needs_attention {
-            format!(
-                "{} · {}",
-                tr!("settings.show_terminal"),
-                tr!("terminal.needs_attention")
-            )
-        } else if restore_terminal {
-            tr!("settings.show_terminal")
-        } else if needs_attention {
+        let needs_attention = self.bottom_panel_needs_attention(cx);
+        let tooltip_label = if needs_attention {
             format!(
                 "{} · {}",
                 tr!("bottom_panel.toggle"),
@@ -41,11 +23,7 @@ impl Waku {
         } else {
             tr!("bottom_panel.toggle")
         };
-        let icon_path = if terminal_primary {
-            "icons/compose.svg"
-        } else {
-            "icons/terminal.svg"
-        };
+        let icon_path = "icons/terminal.svg";
         let focus = self.transcript_control_focus("toggle-bottom-panel", cx);
         div()
             .id("toggle-bottom-panel")
@@ -66,20 +44,9 @@ impl Waku {
                     .border_1()
                     .border_color(theme.accent)
             })
-            .when(active, |element| element.bg(theme.overlay_strong))
-            .when(!active, |element| {
-                element.hover(|element| element.bg(theme.overlay))
-            })
+            .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
-            .child(icon(
-                icon_path,
-                14.0,
-                if active {
-                    theme.text
-                } else {
-                    theme.text_tertiary
-                },
-            ))
+            .child(icon(icon_path, 14.0, theme.text_tertiary))
             .when(needs_attention, |element| {
                 element.child(
                     div()
@@ -99,15 +66,15 @@ impl Waku {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.toggle_bottom_panel_or_center(cx);
+                this.focus_primary_workspace(window, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !event.keystroke.modifiers.modified()
                     && matches!(event.keystroke.key.as_str(), "enter" | "space")
                 {
-                    this.toggle_bottom_panel_or_center(cx);
+                    this.focus_primary_workspace(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -171,7 +138,10 @@ impl Waku {
                     .into_any_element()
             }
             None if !self.terminal_layouts.loaded && self.selected_workspace_path().is_some() => {
-                div().flex_1().bg(Theme::current(cx).surface).into_any_element()
+                div()
+                    .flex_1()
+                    .bg(Theme::current(cx).surface)
+                    .into_any_element()
             }
             None => self
                 .render_right_panel_empty_message(
@@ -620,9 +590,6 @@ impl Waku {
         let split_down_weak = cx.entity().downgrade();
         let split_pane = self.active_bottom_panel_terminal();
         let maximized = self.is_bottom_panel_maximized();
-        let terminal_primary = self.is_terminal_primary_active();
-        let switch_to_chat_focus =
-            self.transcript_control_focus("switch-to-chat-mode-from-terminal", cx);
         let maximize_focus = self.transcript_control_focus("maximize-bottom-panel-terminal", cx);
         div()
             .id("bottom-panel-tab-strip")
@@ -731,33 +698,6 @@ impl Waku {
                                     });
                                 }),
                             )
-                    })
-                    .when(terminal_primary, |actions| {
-                        actions.child(
-                            div()
-                                .id("switch-to-chat-mode-from-terminal")
-                                .track_focus(&switch_to_chat_focus)
-                                .tab_index(0)
-                                .size(px(22.0))
-                                .rounded(px(6.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_default()
-                                .focus_visible(|style| {
-                                    style
-                                        .bg(theme.overlay)
-                                        .border_1()
-                                        .border_color(theme.accent)
-                                })
-                                .hover(|element| element.bg(theme.overlay))
-                                .active(|element| element.bg(theme.overlay_strong))
-                                .child(icon("icons/compose.svg", 13.0, theme.text_tertiary))
-                                .tooltip(Tooltip::text(tr!("settings.show_chat")))
-                                .on_activation(cx, |this, _, cx| {
-                                    this.show_chat_surface(true, cx);
-                                }),
-                        )
                     })
                     .child(
                         div()
@@ -940,14 +880,7 @@ impl Waku {
             self.reveal_bottom_panel_tab(active);
             self.bottom_panel_pending_terminal_focus = true;
         }
-        if self.is_terminal_first_mode()
-            && self.has_real_selected_project()
-            && self.chat_surface_override
-        {
-            self.show_terminal_surface(cx);
-        } else if !self.is_terminal_primary_active() {
-            self.set_bottom_panel_visible(true, cx);
-        }
+        self.set_bottom_panel_visible(true, cx);
         self.save_terminal_layouts(cx, None);
         cx.notify();
     }
@@ -1082,13 +1015,6 @@ impl Waku {
         .detach();
         cx.subscribe(
             terminal,
-            |this, _, context: &crate::terminal::TerminalSelectionContext, cx| {
-                this.add_terminal_context(context.clone(), cx);
-            },
-        )
-        .detach();
-        cx.subscribe(
-            terminal,
             |this, _, open_file: &crate::terminal::TerminalOpenFile, cx| {
                 this.open_terminal_file(
                     &open_file.path,
@@ -1105,70 +1031,11 @@ impl Waku {
     /// what `store_selected_right_panel_state` saves. Terminal entities move
     /// into the map, so their processes keep running off screen.
     pub(super) fn store_selected_bottom_panel_state(&mut self) {
-        let Some(scope) = self
-            .state
-            .selected_session
-            .and_then(|id| self.panel_scope_for_session(id))
-        else {
+        let Some(scope) = self.selected_panel_scope() else {
             return;
         };
         let state = self.take_active_bottom_panel_state();
         self.bottom_panel_workspace_states.insert(scope, state);
-    }
-
-    /// Swap in the newly selected workspace's panel state. A workspace never
-    /// seen before opens closed, exactly as the right panel does.
-    pub(super) fn restore_bottom_panel_state(&mut self, session_id: Uuid) {
-        let state = self
-            .panel_scope_for_session(session_id)
-            .map(|scope| {
-                BottomPanelWorkspaceState::take_or_closed(
-                    &mut self.bottom_panel_workspace_states,
-                    &scope,
-                )
-            })
-            .unwrap_or_else(|| BottomPanelWorkspaceState::empty(false));
-        self.replace_active_bottom_panel_state(state);
-        // The persisted layout flag follows whichever workspace is on screen,
-        // so relaunching restores the panel the way it was left.
-        self.state.bottom_panel_visible = self.bottom_panel_visible;
-        if self.bottom_panel_visible && self.bottom_panel_active_group.is_some() {
-            self.bottom_panel_pending_terminal_focus = true;
-        }
-    }
-
-    /// Remove a session's share of the bottom panel. Terminal groups belong
-    /// to the workspace, so they outlive the session while any other session
-    /// still opens into it. Host disconnects detach those groups but preserve
-    /// their saved layouts for reconnect.
-    pub(super) fn remove_bottom_panel_session_state(
-        &mut self,
-        session_id: Uuid,
-        preserve_saved_layout: bool,
-    ) {
-        let Some(scope) = self.panel_scope_for_session(session_id) else {
-            return;
-        };
-        let workspace_still_open = self.state.sessions.iter().any(|session| {
-            session.id != session_id
-                && self.panel_scope_for_session(session.id).as_ref() == Some(&scope)
-        });
-        let removed = if self.state.selected_session == Some(session_id) {
-            let removed = self.take_active_bottom_panel_state();
-            self.replace_active_bottom_panel_state(BottomPanelWorkspaceState::empty(false));
-            Some(removed)
-        } else {
-            self.bottom_panel_workspace_states.remove(&scope)
-        };
-        if workspace_still_open {
-            if let Some(removed) = removed {
-                self.bottom_panel_workspace_states.insert(scope, removed);
-            }
-        } else if !preserve_saved_layout {
-            self.remove_workspace_terminal_layouts(&scope);
-        }
-        // Dropping the last workspace session's groups detaches their views;
-        // the daemon shells remain available until CloseTerminal.
     }
 
     pub(super) fn clear_bottom_panel_state(&mut self) {
@@ -1190,7 +1057,7 @@ impl Waku {
         }
     }
 
-    fn replace_active_bottom_panel_state(&mut self, state: BottomPanelWorkspaceState) {
+    pub(super) fn replace_active_bottom_panel_state(&mut self, state: BottomPanelWorkspaceState) {
         self.bottom_panel_visible = state.visible;
         self.bottom_panel_maximized = state.maximized;
         self.bottom_panel_terminal_groups = state.groups;
@@ -1403,11 +1270,7 @@ impl Waku {
                 self.bottom_panel_pending_tab_reveal = None;
                 self.bottom_panel_pending_terminal_focus = false;
                 self.bottom_panel_maximized = false;
-                if self.is_terminal_primary_active() {
-                    self.show_chat_surface(true, cx);
-                } else {
-                    self.set_bottom_panel_visible(false, cx);
-                }
+                self.set_bottom_panel_visible(false, cx);
             }
         }
         cx.notify();

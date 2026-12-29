@@ -213,18 +213,6 @@ fn revealed_scroll_offset(
 }
 
 impl Waku {
-    pub(super) fn refresh_file_search_localized_text(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = &self.file_search else {
-            return;
-        };
-        search
-            .query
-            .update(cx, |input, cx| input.set_placeholder(tr!("input.find"), cx));
-        search.replace.update(cx, |input, cx| {
-            input.set_placeholder(tr!("input.replace"), cx)
-        });
-    }
-
     fn file_search_open(&self) -> bool {
         self.file_search.as_ref().is_some_and(|search| search.open)
     }
@@ -364,10 +352,10 @@ impl Waku {
         cx.notify();
     }
 
-    /// Drops search state that a session switch made meaningless: the editors
+    /// Drops search state that a project switch made meaningless: the editors
     /// it pointed into were swapped out wholesale. Restored editors also get
     /// their washes cleared, in case they were stored mid-search.
-    pub(super) fn reset_file_search_for_session(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reset_file_search_for_project(&mut self, cx: &mut Context<Self>) {
         if let Some(search) = self.file_search.as_mut() {
             search.open = false;
             search.path = String::new();
@@ -681,15 +669,9 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         if self.file_search_target_focused(window, cx) {
-            if self.transcript_search_open() {
-                self.close_transcript_search(false, window, cx);
-            }
             self.open_file_search(false, window, cx);
         } else {
-            if self.file_search_open() {
-                self.close_file_search_with_focus(false, window, cx);
-            }
-            self.open_transcript_search(window, cx);
+            cx.propagate();
         }
     }
 
@@ -699,10 +681,11 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transcript_search_open() {
-            self.close_transcript_search(false, window, cx);
+        if self.file_search_target_focused(window, cx) {
+            self.open_file_search(true, window, cx);
+        } else {
+            cx.propagate();
         }
-        self.open_file_search(true, window, cx);
     }
 
     pub(super) fn close_find_action(
@@ -711,13 +694,9 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transcript_search_open() {
-            self.close_transcript_search(true, window, cx);
-        } else if self.file_search_open() {
+        if self.file_search_open() {
             self.close_file_search(window, cx);
         } else {
-            // Unhandled, so the keystroke falls through to the next binding —
-            // escape reaches CancelTurn when no find bar is up.
             cx.propagate();
         }
     }
@@ -728,9 +707,7 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transcript_search_open() {
-            self.navigate_transcript_search(false, cx);
-        } else if self.file_search_open() {
+        if self.file_search_open() {
             self.file_search_navigate(false, cx);
         } else {
             cx.propagate();
@@ -743,9 +720,7 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transcript_search_open() {
-            self.navigate_transcript_search(true, cx);
-        } else if self.file_search_open() {
+        if self.file_search_open() {
             self.file_search_navigate(true, cx);
         } else {
             cx.propagate();

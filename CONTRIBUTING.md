@@ -1,6 +1,6 @@
-# Contributing to Waku
+# Contributing to Narel
 
-Thanks for helping improve Waku. Bug reports, focused fixes, tests, and
+Thanks for helping improve Narel. Bug reports, focused fixes, tests, and
 well-scoped features are welcome.
 
 ## Development setup
@@ -8,16 +8,15 @@ well-scoped features are welcome.
 The debug app requires:
 
 - macOS, Linux (Wayland or X11), or Windows 10 1809 and newer
-- Rust 1.96 or newer
+- Rust (CI uses 1.97.0)
 - Bun
-- A supported agent CLI when testing a provider integration
 
 On Ubuntu and Debian, install the Linux compiler and GPUI runtime
 prerequisites with:
 
 ```sh
 sudo apt install build-essential clang cmake pkg-config libfontconfig-dev \
-  libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan1 \
+  libwayland-dev libx11-xcb-dev libxi-dev libxtst-dev libxkbcommon-x11-dev libvulkan1 \
   xdg-desktop-portal
 ```
 
@@ -32,17 +31,15 @@ bun install
 bun run dev
 ```
 
-On macOS the watcher builds and signs `target/debug/Waku Debug.app`; on Linux
-and Windows it builds `target/debug/waku`. In both cases the provider daemon remains an
-external `target/debug/waku-debug-daemon`: provider-only edits rebuild and
-hot-swap that process without relaunching the app, while desktop edits rebuild
-and relaunch the app normally. Keep that watcher running while you work. Do
+On macOS the watcher builds and signs `target/debug/Narel Debug.app`. On Linux
+and Windows it builds `target/debug/narel` or `target/debug/narel.exe`.
+The separate `narel-debug-daemon` owns terminals, files, and Git operations.
+Daemon-only edits rebuild that process. Live terminals may delay replacement.
+Desktop edits rebuild and relaunch the app. Keep the watcher running while you work. Do
 not start a second watcher or manually relaunch the debug app. Press `Ctrl-C`,
 or quit the app, to stop it.
 
-The embedded browser and experimental computer-use integration are currently
-macOS-only. On Linux and Windows the browser reports that it is unavailable,
-while the computer-use UI and runtime stay disabled.
+The embedded browser is available on macOS and Windows.
 
 Windows needs the MSVC toolchain (Visual Studio Build Tools with the C++
 workload and the Windows SDK) so Cargo can link and so the resource compiler
@@ -62,12 +59,10 @@ The archive is written under `target/release` with an install-prefix layout
 not bundle system graphics libraries; distribution packages should declare
 those runtime dependencies normally.
 
-`website/public/install.sh` (served at `https://waku.sh/install.sh`) is what
-users run to install that archive. Point it at a local build to exercise it
-without publishing:
+Install the local build with the script from this checkout.
 
 ```sh
-WAKU_BUNDLE_PATH=target/release/waku-<version>-<target>.tar.gz \
+WAKU_BUNDLE_PATH=target/release/narel-<version>-<target>.tar.gz \
   sh website/public/install.sh
 ```
 
@@ -81,16 +76,17 @@ To produce the portable archive and the installer, on Windows:
 bun scripts/bundle-windows.ts
 ```
 
-Both land under `target/release`. The zip holds the two executables side by
-side beneath one versioned directory — the layout Waku needs to find its
-daemon — and the installer is built from
-[`resources/windows/waku.iss`](resources/windows/waku.iss), so Inno Setup 6.3
+Both land under `target/release`. The zip contains `narel.exe`,
+`narel-daemon.exe`, and the console CLI at `bin/narel.exe`. Set
+`WAKU_REMOTE_DAEMONS_DIR` to include Linux daemons for WSL and SSH.
+The installer is built from
+[`resources/windows/narel.iss`](resources/windows/narel.iss), so Inno Setup 6.3
 or newer must be installed (`choco install innosetup`) — the architecture
 gate uses identifiers added in 6.3. Set `WINDOWS_CERTIFICATE`
 (base64 `.pfx`) and `WINDOWS_CERTIFICATE_PASSWORD` to Authenticode-sign them;
 without those the script packages unsigned binaries and says so.
 [docs/windows.md](docs/windows.md) documents installing for users, and
-[RELEASING.md](RELEASING.md) the signed update feed.
+the [release workflow](.github/workflows/release.yml) generates the signed update feed.
 
 ## Making changes
 
@@ -103,8 +99,7 @@ without those the script packages unsigned binaries and says so.
   content.
 - Make every mouse control keyboard-operable, preserve visible focus, honor
   reduce-motion settings, and do not communicate state with color alone.
-- Prefer provider-neutral behavior when a change applies to every agent, while
-  preserving provider-native event order and session semantics.
+- Keep workspace features consistent across local, WSL, and SSH hosts.
 - Add or update tests for behavior that can be verified without the UI.
 
 ## Checks
@@ -115,14 +110,13 @@ before opening a pull request:
 ```sh
 cargo fmt --package waku --package waku-protocol --package waku-client --package waku-core --package waku-daemon -- --check
 cargo check
-cargo test
-bun run protocol:check
-bun run --filter @waku/client check
-bun run --filter @waku/client test
+cargo test --locked
+cargo check --locked --package waku-client --example remote_connect
+bun test scripts/packaging.test.ts
 ```
 
-When a Rust wire type changes, run `bun run protocol:generate` and commit the
-updated files under `packages/waku-client/src/generated`.
+When a Rust wire type changes, bump `PROTOCOL_VERSION` when the change is
+breaking and update both the desktop client and daemon in the same change.
 
 For user-visible changes, wait for the watcher to report a successful rebuild
 and validate the freshly relaunched app. Include screenshots or a short

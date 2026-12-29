@@ -1,9 +1,8 @@
 # Remote hosts: WSL and SSH
 
-Narel can run its daemon inside a WSL distribution or on an SSH host, so
-agents (Claude Code, Pi, Codex, and every other provider), file access, Git,
-checkpoints, and terminals all run where the code lives. The desktop only
-renders; nothing is synced.
+Narel can run its daemon inside a WSL distribution or on an SSH host.
+Terminals, file operations, and Git run where the code lives. The desktop
+displays the workspace without syncing a local copy of the project.
 
 ## How it works
 
@@ -17,9 +16,8 @@ DaemonClient ─TCP─▶ loopback relay
                                                   └─ relays bytes ⇄ 127.0.0.1:<daemon port>
 ```
 
-- **Same daemon everywhere.** The remote side is the ordinary `narel-daemon`
-  speaking the ordinary WebSocket protocol. Nothing about providers or the
-  wire contract is remote-specific.
+- **Same daemon everywhere.** Local and remote installations of `narel-daemon`
+  use the same WebSocket protocol.
 - **Transport is the user's own `wsl.exe` or `ssh`.** `~/.ssh/config`,
   ssh-agent, `ProxyJump`, and known hosts apply as in a terminal. No port is
   opened on the remote host's network; the daemon binds its loopback only.
@@ -31,20 +29,21 @@ DaemonClient ─TCP─▶ loopback relay
 - **The remote daemon outlives the connection.** `narel-daemon bridge` starts
   the daemon in its own session (`setsid`) on Unix and records its address and
   token in `~/.cache/narel/server/daemon.json` (mode `0600`, or an owner-only
-  DACL on Windows). A dropped network
-  only kills the bridge; the desktop starts a new one and resumes every
-  runtime from its replay cursor, so a running agent keeps going. On Windows
+  DACL on Windows). If the network drops, the desktop starts a new bridge
+  and reattaches [persistent terminals](persistent-terminals.md). On Windows
   the daemon asks to break away from the SSH session's job object with
   `CREATE_BREAKAWAY_FROM_JOB`. If the host's job object does not allow
   breakaway, it falls back to a process inside that job, so closing the SSH
-  session can also stop the daemon and its agents; use a long-lived SSH
+  session can also stop the daemon and its terminals. Use a long-lived SSH
   connection or verify breakaway on your OpenSSH host if reconnect survival
   matters.
-- **Idle exit.** A bridge-managed daemon exits after 30 minutes with no client
-  and no live provider runtime or terminal.
-- **One daemon per host and build.** Bridges serialize on `daemon.lock`. A
-  daemon from another build (different fingerprint) is stopped before the
-  current one starts, so two daemons never share a task database.
+- **Idle exit.** A bridge-managed daemon can exit after 30 minutes with no
+  clients. Active child processes can delay exit for up to two hours from
+  the last disconnect.
+- **Upgrades.** Bridges serialize on `daemon.lock`. An older compatible
+  daemon can stay running while it owns active terminals. For incompatible
+  versions, Narel asks for confirmation before ending the old daemon and its
+  sessions. Save your work first.
 
 ## Deployment
 
@@ -62,10 +61,6 @@ On connect the desktop:
    before the verified temporary binary is moved in;
 4. launches `narel-daemon bridge`. A reused install that reports another
    protocol version is reinstalled once.
-
-Settings → General → About lists the version each connected daemon announced
-in its handshake, so a host still running an older install is visible at a
-glance.
 
 Development builds use `~/.cache/narel-dev/server` (or
 `%USERPROFILE%\.cache\narel-dev\server` on Windows) so they never replace a
@@ -97,9 +92,9 @@ It also carries the package's own `narel-daemon.exe`, which serves a Windows
 x64 host. The current release workflow does not build a Windows ARM64
 daemon, and packages for other desktop platforms do not carry a Windows
 daemon; for those targets, supply one with the environment variable above
-or place it in `remote/`. The bundle scripts stage whatever
-`WAKU_REMOTE_DAEMONS_DIR` holds, and warn about an architecture it does not
-hold rather than failing. Building one by hand: see Development below.
+or place it in `remote/`. The bundle scripts stage remote daemons from
+`WAKU_REMOTE_DAEMONS_DIR`. Local builds warn about missing architectures.
+Release CI requires both Linux daemons.
 
 ## Using it
 
@@ -111,29 +106,23 @@ this computer's daemon remains available even if another host cannot connect.
 is either a `Host` alias from `~/.ssh/config` or `user@host:port`, optionally
 with a private key (offered exclusively). Saving a connection does not contact it.
 
-With several hosts connected, the sidebar shows a row for each host. In
-Project view, projects and tasks appear below their host; Updated view keeps
-a combined recent-task list. Each host row can collapse its tasks, add a
-project, switch the sidebar view, or disconnect/remove a remote connection.
-The local-only sidebar keeps its existing layout.
+The sidebar groups projects by host. Click a host row to collapse or expand
+its projects. Select a project to switch to its terminal workspace.
 
 - The host row reports *Reconnecting* while its transport is down. Its last
   loaded projects remain visible and other hosts keep working.
 - The host's **+** opens its own folder browser. Remote folders are listed
   by that daemon; `~` in the path field means the remote home directory.
-- Task submissions, transcripts, attachments, checkpoints, Git, files, and
-  right-panel terminals use the task's host. Models and CLI availability are
-  cached separately for each host; account meters also stay host-specific.
+- Git, files, and terminals use the selected project's host.
 - Dragging files or folders onto the Files panel (or choosing **Upload**)
   streams them in chunks to the active host's workspace over the daemon RPC.
 - Disconnecting detaches this desktop without deleting daemon data or
-  stopping running agents. Removing a saved connection also disables its
+  ending live terminals. Removing a saved connection also disables its
   next-launch reconnect. Disconnecting alone lasts for this app session.
 - App preferences and the window frame/selection use the local `app.json`
-  and `state.json`. Each daemon receives only its own project/session
-  snapshot. A host that has never loaded successfully cannot be saved.
-- Providers, Skills, Usage history, and Daemon settings currently manage
-  this computer. Remote provider CLIs must be configured on their host.
+  and `state.json`. Each daemon stores its own project list in `projects.json`.
+  Terminal layouts live in the desktop's `terminal-layouts.json`.
+- Daemon settings control this computer's listener.
 
 `WAKU_CONNECTION` (a saved id, `wsl:<distro>`, or `ssh:<Host alias>`) adds a
 host at launch alongside the local daemon and the saved connections. The
@@ -160,9 +149,8 @@ SSH targets are either `configHost` (an alias) or `direct` (`hostname`,
 connection id; ssh reads them back by launching Narel itself as
 `SSH_ASKPASS`, so they never appear on a command line or in a file.
 
-Every provider CLI the remote tasks use — `claude`, `pi`, `codex`, and so on
-— must be installed and signed in **on the remote host**. The daemon resolves
-them from the remote login shell's `PATH`.
+Install the command-line tools you want to use in a remote terminal
+**on the remote host**.
 
 ### Opening workspaces from the command line
 
@@ -219,11 +207,8 @@ the URL to a path in that host's syntax, and `src/app/markdown_images.rs` reads
 the bytes with the daemon's `ReadFileChunk` as a GPUI asset load, so nothing is
 read from the desktop's disk and no frame waits on the network.
 
-| Surface | Relative path | `/`-leading path |
-|---|---|---|
-| Transcript | task workspace | absolute on the host |
-| File preview | the file's directory | workspace root, then absolute |
-| Skills page | the skill's directory (this computer) | absolute |
+The preview resolves relative paths from the file's directory. For paths
+starting with `/`, it tries the workspace root, then the absolute host path.
 
 `file://` URLs and Windows drive paths are absolute paths. `data:` URLs decode
 in place. `http(s)` images are never fetched, and neither are `~` paths; they
@@ -276,10 +261,8 @@ Remote state lives in `~/.cache/narel[-dev]/server/` on Unix and
 
 ## Current limitations
 
-- Features that act on the desktop filesystem stay disabled for remote
-  tasks: "Open in" apps and revealing remote attachments.
-- Settings pages (Providers, Skills, Usage) let you switch between the local
-  host and connected remote hosts; global appearance settings stay local.
+- The **Open in** menu for desktop applications is available only for local
+  projects. Appearance settings apply across hosts.
 - Terminal output produced while a connection is down is replayed from the
   daemon's in-memory scrollback ring buffer (older output beyond the ring
   capacity is dropped while the shell keeps running on the host).

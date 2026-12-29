@@ -1,5 +1,8 @@
 # 终端剪贴板能力审核报告
 
+> 本文记录 2026 年 11 月的历史审核。当前版本已移除对话输入框、网页端和移动端，
+> 远程终端通过 `StagePastedFile` 传输粘贴的文件。
+
 - **项目**：Narel（上游源码与 crate 命名仍为 `waku`）桌面端内嵌终端
 - **审核范围**：`src/terminal.rs`、`src/lib.rs`、`src/input.rs`、`src/app.rs`、`src/app/composer.rs`、`src/app/bottom_panel.rs`、`src/app/right_panel.rs`、`src/app/terminal_split.rs`、`crates/waku-core/src/terminal.rs`、`crates/waku-core/src/terminal/windows.rs`、`crates/waku-core/src/terminal_state.rs`、`crates/waku-core/src/attachments.rs`、`crates/waku-protocol/src/protocol.rs`、`Cargo.toml`
 - **VT 引擎**：GPUI 桌面端为 `alacritty_terminal`；Web 端另用 `@wterm/ghostty`（见 `apps/web/src/components/right-panel.tsx`），移动端（iOS）另用 `libghostty`（见 `patches/expo-libghostty@0.8.1.patch`），后两者不在本报告范围内

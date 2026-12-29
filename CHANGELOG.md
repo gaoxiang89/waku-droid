@@ -14,6 +14,12 @@ Write release notes for the final product users receive, not the development
 history. When a feature is still unreleased, fold its fixes and refinements into
 the original feature bullet instead of adding separate entries for them.
 
+## [Unreleased]
+
+- Turn Narel into a terminal-first workspace for terminals, files, and Git
+- Support multiple host connections (local, WSL, and SSH) with per-host project catalogs and terminal layouts
+- Remove AI agent, session, transcript, composer, provider, computer-use, and JS REPL features
+
 ## [0.1.67]
 
 - Copy terminal text to the clipboard as soon as you release a mouse selection, ignoring jittered clicks so focusing the window or a stray click cannot overwrite the clipboard, and reset leaked focus reporting when a command returns to the prompt

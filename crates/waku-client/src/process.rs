@@ -17,8 +17,8 @@ use uuid::Uuid;
 use crate::DaemonClient;
 use crate::remote::{BridgeError, BridgeSession, BridgeStage, Connection};
 use waku_protocol::{
-    APP_EXECUTABLE_ENV, ClientKind, Command, DAEMON_TOKEN_ENV, DaemonReady, DaemonSettings,
-    PROTOCOL_VERSION, ReplayCursor, ResponsePayload,
+    APP_EXECUTABLE_ENV, ClientKind, Command, DAEMON_TOKEN_ENV, DaemonReady, PROTOCOL_VERSION,
+    ReplayCursor, ResponsePayload,
 };
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -218,12 +218,13 @@ impl DaemonProcess {
                         record.pid
                     );
                 }
-                let graceful_started = desktop_client_address(&record.address).is_ok_and(|address| {
-                    matches!(
-                        crate::client::shutdown_daemon_at(&address, &record.token),
-                        crate::client::ShutdownProbeOutcome::ShuttingDown
-                    )
-                });
+                let graceful_started =
+                    desktop_client_address(&record.address).is_ok_and(|address| {
+                        matches!(
+                            crate::client::shutdown_daemon_at(&address, &record.token),
+                            crate::client::ShutdownProbeOutcome::ShuttingDown
+                        )
+                    });
                 let exited = if graceful_started {
                     wait_or_terminate_resident(record.pid, SHUTDOWN_TIMEOUT)
                 } else {
@@ -246,7 +247,8 @@ impl DaemonProcess {
                 }
             } else if !record.token.trim().is_empty()
                 && let Ok(address) = desktop_client_address(&record.address)
-                && let Ok(client) = connect_desktop_client(&address, record.token.clone(), Vec::new())
+                && let Ok(client) =
+                    connect_desktop_client(&address, record.token.clone(), Vec::new())
             {
                 let tainted = resident_daemon_tainted(record.pid);
                 let needs_exposure_rebind =
@@ -621,12 +623,6 @@ fn daemon_has_live_work_with_timeout(
     {
         return Ok(true);
     }
-    if let ResponsePayload::TaskState { sessions, .. } =
-        client.request_with_timeout(Uuid::nil(), Uuid::nil(), Command::LoadTaskState, timeout)?
-        && sessions.iter().any(|session| session.is_busy())
-    {
-        return Ok(true);
-    }
     Ok(false)
 }
 
@@ -661,9 +657,6 @@ struct SupervisorInner {
     target: Mutex<DaemonTarget>,
     exposure: Mutex<Option<DaemonExposureSettings>>,
     restart: Mutex<()>,
-    settings: Mutex<DaemonSettings>,
-    persisted_settings: Mutex<Option<DaemonSettings>>,
-    settings_updates: Sender<DaemonSettings>,
     client_updates: Mutex<Vec<Sender<DaemonClient>>>,
     running: AtomicBool,
     /// Mirrors the remote client's disconnected flag, refreshed by the
@@ -811,13 +804,11 @@ impl DaemonSupervisor {
     ) -> anyhow::Result<Self> {
         let exposure = exposure.validate()?;
         let process = DaemonProcess::spawn_configured(executable, exposure.clone())?;
-        let settings = read_settings(&process.client())?;
         let initial_stamp = ExecutableStamp::read(executable)?;
         let supervisor = Self::from_target(
             DaemonTarget::Local(process),
             Some(executable.to_owned()),
             Some(exposure),
-            settings,
         )?;
         let weak_inner = Arc::downgrade(&supervisor.inner);
         std::thread::Builder::new()
@@ -831,7 +822,6 @@ impl DaemonSupervisor {
     /// service manager). Dropping the desktop never shuts this daemon down.
     pub fn connect(address: &str, token: String) -> anyhow::Result<Self> {
         let client = connect_desktop_client(address, token.clone(), Vec::new())?;
-        let settings = read_settings(&client)?;
         Self::remote(
             client,
             RemoteEndpoint::Direct {
@@ -839,7 +829,6 @@ impl DaemonSupervisor {
                 token,
             },
             None,
-            settings,
         )
     }
 
@@ -871,7 +860,6 @@ impl DaemonSupervisor {
             Vec::new(),
         )
         .map_err(bridge_error)?;
-        let settings = read_settings(&client).map_err(bridge_error)?;
         Self::remote(
             client,
             RemoteEndpoint::Bridged {
@@ -879,7 +867,6 @@ impl DaemonSupervisor {
                 session: session.clone(),
             },
             Some(connection),
-            settings,
         )
         .map_err(bridge_error)
     }
@@ -888,14 +875,8 @@ impl DaemonSupervisor {
         client: DaemonClient,
         endpoint: RemoteEndpoint,
         connection: Option<Connection>,
-        settings: DaemonSettings,
     ) -> anyhow::Result<Self> {
-        let supervisor = Self::from_target(
-            DaemonTarget::Remote { client, endpoint },
-            None,
-            None,
-            settings,
-        )?;
+        let supervisor = Self::from_target(DaemonTarget::Remote { client, endpoint }, None, None)?;
         *supervisor.inner.connection.lock() = connection;
         let weak_inner = Arc::downgrade(&supervisor.inner);
         std::thread::Builder::new()
@@ -917,10 +898,11 @@ impl DaemonSupervisor {
         *self.inner.connection.lock() = Some(connection.clone());
         let mut target = self.inner.target.lock();
         if let DaemonTarget::Remote {
-            endpoint: RemoteEndpoint::Bridged {
-                connection: target_connection,
-                ..
-            },
+            endpoint:
+                RemoteEndpoint::Bridged {
+                    connection: target_connection,
+                    ..
+                },
             ..
         } = &mut *target
         {
@@ -965,29 +947,17 @@ impl DaemonSupervisor {
         target: DaemonTarget,
         executable: Option<PathBuf>,
         exposure: Option<DaemonExposureSettings>,
-        settings: DaemonSettings,
     ) -> anyhow::Result<Self> {
-        let (settings_updates, settings_update_rx) = unbounded();
         let inner = Arc::new(SupervisorInner {
             executable,
             connection: Mutex::new(None),
             target: Mutex::new(target),
             exposure: Mutex::new(exposure),
             restart: Mutex::new(()),
-            settings: Mutex::new(settings),
-            // The desktop sends one normalized snapshot after it has migrated
-            // the legacy combined settings document into app.json.
-            persisted_settings: Mutex::new(None),
-            settings_updates,
             client_updates: Mutex::new(Vec::new()),
             running: AtomicBool::new(true),
             transport_down: AtomicBool::new(false),
         });
-        let weak_inner = Arc::downgrade(&inner);
-        std::thread::Builder::new()
-            .name("waku-daemon-settings".into())
-            .spawn(move || persist_settings(weak_inner, settings_update_rx))
-            .context("could not start Waku daemon settings writer")?;
         Ok(Self {
             inner,
             handles: Arc::new(AtomicUsize::new(1)),
@@ -1015,10 +985,6 @@ impl DaemonSupervisor {
         self.inner.executable.is_none()
     }
 
-    pub fn settings(&self) -> DaemonSettings {
-        self.inner.settings.lock().clone()
-    }
-
     /// Restart only the desktop-managed daemon with a new listener policy.
     /// The caller should run this off the UI thread.
     pub fn reconfigure(&self, exposure: DaemonExposureSettings) -> anyhow::Result<()> {
@@ -1039,17 +1005,13 @@ impl DaemonSupervisor {
         match replace_local_daemon(&self.inner, &executable, &exposure) {
             Ok(()) => {
                 *self.inner.exposure.lock() = Some(exposure);
-                queue_settings_refresh(&self.inner);
                 Ok(())
             }
             Err(ReplaceError::BeforeStop(error) | ReplaceError::Deferred(error)) => Err(error),
             Err(ReplaceError::AfterStop(error)) => {
                 let restore = replace_local_daemon(&self.inner, &executable, &previous);
                 match restore {
-                    Ok(()) => {
-                        queue_settings_refresh(&self.inner);
-                        Err(error)
-                    }
+                    Ok(()) => Err(error),
                     Err(restore_error) => Err(error.context(format!(
                         "the previous daemon configuration also failed to restart: {:#}",
                         restore_error.into_inner()
@@ -1057,18 +1019,6 @@ impl DaemonSupervisor {
                 }
             }
         }
-    }
-
-    /// Queue a daemon settings update without blocking the desktop UI thread.
-    pub fn update_settings(&self, settings: DaemonSettings) -> anyhow::Result<()> {
-        *self.inner.settings.lock() = settings.clone();
-        if self.inner.persisted_settings.lock().as_ref() == Some(&settings) {
-            return Ok(());
-        }
-        self.inner
-            .settings_updates
-            .send(settings)
-            .map_err(|_| anyhow::anyhow!("Waku daemon settings writer is closed"))
     }
 
     /// Stops monitoring and shuts down the desktop-managed local daemon, if any.
@@ -1315,7 +1265,6 @@ fn monitor_daemon(
                 continue;
             }
         }
-        queue_settings_refresh(&inner);
         if let Some(observed_stamp) = observed_stamp {
             active_stamp = Some(observed_stamp);
         }
@@ -1520,64 +1469,6 @@ unsafe fn handle_enforces_redirection_trust(
     ok != 0 && (flags & ENFORCE_REDIRECTION_TRUST_MASK) != 0
 }
 
-fn queue_settings_refresh(inner: &SupervisorInner) {
-    let settings = inner.settings.lock().clone();
-    *inner.persisted_settings.lock() = None;
-    let _ = inner.settings_updates.send(settings);
-}
-
-fn read_settings(client: &DaemonClient) -> anyhow::Result<DaemonSettings> {
-    match client.request(Uuid::nil(), Uuid::nil(), Command::GetSettings)? {
-        ResponsePayload::Settings { settings } => Ok(settings),
-        _ => bail!("Waku daemon returned an invalid settings response"),
-    }
-}
-
-fn persist_settings(
-    weak_inner: std::sync::Weak<SupervisorInner>,
-    updates: Receiver<DaemonSettings>,
-) {
-    while let Ok(mut settings) = updates.recv() {
-        while let Ok(newer) = updates.try_recv() {
-            settings = newer;
-        }
-        loop {
-            let Some(inner) = weak_inner.upgrade() else {
-                return;
-            };
-            if !inner.running.load(Ordering::Acquire) {
-                return;
-            }
-            let desired = inner.settings.lock().clone();
-            if desired != settings {
-                settings = desired;
-            }
-            let client = inner.target.lock().client();
-            let result = client.request(
-                Uuid::nil(),
-                Uuid::nil(),
-                Command::UpdateSettings {
-                    settings: settings.clone(),
-                },
-            );
-            match result {
-                Ok(ResponsePayload::Ack) => {
-                    *inner.persisted_settings.lock() = Some(settings);
-                    break;
-                }
-                Ok(_) => {
-                    eprintln!("Waku daemon returned an invalid settings update response");
-                }
-                Err(error) => {
-                    eprintln!("could not persist Waku daemon settings: {error:#}");
-                }
-            }
-            drop(inner);
-            std::thread::sleep(REBUILD_POLL_INTERVAL);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1665,13 +1556,9 @@ mod tests {
         });
 
         let client1 = DaemonClient::connect(&addr, "tok".into()).unwrap();
-        let supervisor = DaemonSupervisor::from_target(
-            DaemonTarget::Restarting(client1.clone()),
-            None,
-            None,
-            DaemonSettings::default(),
-        )
-        .unwrap();
+        let supervisor =
+            DaemonSupervisor::from_target(DaemonTarget::Restarting(client1.clone()), None, None)
+                .unwrap();
         // Simulate `monitor_daemon` holding an upgraded `Arc<SupervisorInner>`.
         let active_monitor_arc = Arc::clone(&supervisor.inner);
         let cloned = supervisor.clone();
@@ -1701,13 +1588,8 @@ mod tests {
             pid: std::process::id(),
             needs_replacement: false,
         };
-        let local_supervisor = DaemonSupervisor::from_target(
-            DaemonTarget::Local(process),
-            None,
-            None,
-            DaemonSettings::default(),
-        )
-        .unwrap();
+        let local_supervisor =
+            DaemonSupervisor::from_target(DaemonTarget::Local(process), None, None).unwrap();
         local_supervisor.stop_local();
         assert!(!local_supervisor.inner.running.load(Ordering::Acquire));
         assert!(matches!(
@@ -1845,10 +1727,7 @@ mod tests {
                                             &waku_protocol::ServerMessage::Response {
                                                 request_id: request.request_id,
                                                 outcome: waku_protocol::ResponseOutcome::Ok {
-                                                    payload:
-                                                        waku_protocol::ResponsePayload::Settings {
-                                                            settings: DaemonSettings::default(),
-                                                        },
+                                                    payload: waku_protocol::ResponsePayload::Ack,
                                                 },
                                             },
                                         )
@@ -1883,7 +1762,6 @@ mod tests {
             DaemonTarget::Restarting(direct_client.clone()),
             None,
             None,
-            DaemonSettings::default(),
         )
         .unwrap();
         assert_eq!(restarting.daemon_identity(), None);
@@ -1899,13 +1777,8 @@ mod tests {
             pid: 12345,
             needs_replacement: false,
         };
-        let local = DaemonSupervisor::from_target(
-            DaemonTarget::Local(local_process),
-            None,
-            None,
-            DaemonSettings::default(),
-        )
-        .unwrap();
+        let local =
+            DaemonSupervisor::from_target(DaemonTarget::Local(local_process), None, None).unwrap();
         assert_eq!(
             local.daemon_identity(),
             Some(DaemonIdentity {
@@ -1966,7 +1839,7 @@ mod tests {
 
     #[test]
     fn wait_or_terminate_resident_treats_already_exited_pid_as_success_and_protects_unrelated_live_pid()
-    {
+     {
         #[cfg(windows)]
         let mut exited_child = ProcessCommand::new("cmd.exe")
             .args(["/d", "/c", "exit 0"])

@@ -663,7 +663,10 @@ fn askpass_prompt_allowed(
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or(identity);
-                if lower.contains("for key") && !prompt.contains(identity) && !prompt.contains(key_name) {
+                if lower.contains("for key")
+                    && !prompt.contains(identity)
+                    && !prompt.contains(key_name)
+                {
                     return false;
                 }
             }
@@ -675,7 +678,11 @@ fn askpass_prompt_allowed(
             }
             if let Some(jump_spec) = proxy_jump.map(str::trim).filter(|value| !value.is_empty()) {
                 let target_host = normalize_ssh_host(target.unwrap_or(""));
-                for jump in jump_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for jump in jump_spec
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let jump_host = normalize_ssh_host(jump);
                     if !jump_host.is_empty()
                         && !jump_host.eq_ignore_ascii_case(&target_host)
@@ -700,11 +707,7 @@ fn normalize_ssh_host(spec: &str) -> String {
             return host.to_owned();
         }
     }
-    host_port
-        .split(':')
-        .next()
-        .unwrap_or(host_port)
-        .to_owned()
+    host_port.split(':').next().unwrap_or(host_port).to_owned()
 }
 
 /// Askpass entry point. When ssh launches Waku as `SSH_ASKPASS`, print the

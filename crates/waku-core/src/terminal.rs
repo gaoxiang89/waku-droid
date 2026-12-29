@@ -19,7 +19,7 @@ mod platform {
     use parking_lot::Mutex;
     use polling::{Event as PollEvent, Events, PollMode, Poller};
 
-    use crate::{EventSink, WireDriverEvent};
+    use crate::{EventSink, WireEvent};
 
     const CELL_WIDTH: u16 = 8;
     const CELL_HEIGHT: u16 = 16;
@@ -338,7 +338,7 @@ mod platform {
                         };
                         if let Err(error) = result {
                             if !writer_stopped.load(Ordering::Acquire) {
-                                let _ = writer_events.send_ephemeral(WireDriverEvent::new(
+                                let _ = writer_events.send_ephemeral(WireEvent::new(
                                     "terminalError",
                                     serde_json::Value::String(error.to_string()),
                                 ));
@@ -370,7 +370,7 @@ mod platform {
                                 continue;
                             }
                             if !reader_stopped.load(Ordering::Acquire) {
-                                let _ = reader_events.send_ephemeral(WireDriverEvent::new(
+                                let _ = reader_events.send_ephemeral(WireEvent::new(
                                     "terminalError",
                                     serde_json::Value::String(error.to_string()),
                                 ));
@@ -385,7 +385,7 @@ mod platform {
                             };
                             match read_result {
                                 Ok(0) => {
-                                    let _ = reader_events.send_ephemeral(WireDriverEvent::new(
+                                    let _ = reader_events.send_ephemeral(WireEvent::new(
                                         "terminalExited",
                                         serde_json::Value::Null,
                                     ));
@@ -416,7 +416,7 @@ mod platform {
                                     // attaching or exiting. The registered SIGCHLD
                                     // pipe wakes the poller when the exit is known.
                                     if reader_pty.lock().next_child_event().is_some() {
-                                        let _ = reader_events.send_ephemeral(WireDriverEvent::new(
+                                        let _ = reader_events.send_ephemeral(WireEvent::new(
                                             "terminalExited",
                                             serde_json::Value::Null,
                                         ));
@@ -429,7 +429,7 @@ mod platform {
                                     break;
                                 }
                                 Err(error) => {
-                                    let _ = reader_events.send_ephemeral(WireDriverEvent::new(
+                                    let _ = reader_events.send_ephemeral(WireEvent::new(
                                         "terminalError",
                                         serde_json::Value::String(error.to_string()),
                                     ));
@@ -442,7 +442,7 @@ mod platform {
                         if !reader_stopped.load(Ordering::Acquire)
                             && reader_pty.lock().next_child_event().is_some()
                         {
-                            let _ = reader_events.send_ephemeral(WireDriverEvent::new(
+                            let _ = reader_events.send_ephemeral(WireEvent::new(
                                 "terminalExited",
                                 serde_json::Value::Null,
                             ));

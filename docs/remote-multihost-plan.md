@@ -1,5 +1,8 @@
 # Plan: several hosts in one window, grouped in the sidebar
 
+> Historical design notes from the previous chat-based workspace. For the
+> current host and project workflow, see [Remote hosts](remote.md).
+
 Status: all four implementation phases are complete; automated validation is
 recorded below. Visual/provider interaction testing remains manual (no visual
 test was requested). This replaces "one window per

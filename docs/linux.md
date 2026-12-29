@@ -51,10 +51,9 @@ The archive uses an install-prefix layout (`bin/`, `share/`) beneath one
 versioned directory, so `--strip-components=1` into a prefix such as
 `/usr/local` works too.
 
-**Keep `bin/` and `share/narel/` intact.** Narel launches its daemon, updater,
-and Computer Use helpers from `bin/`; the SDK library and supporting resources
-ship in the same installation. A symlink is fine — Narel resolves it back to
-the real path.
+**Keep `bin/` and `share/narel/` intact.** Narel launches its daemon and
+updater from `bin/` and looks for bundled remote daemons under
+`share/narel/remote/`. A symlink is fine. Narel resolves it back to the real path.
 
 Installing the desktop entry is the part that matters — it is how the app is
 launched normally, and it is what associates the running window with its icon
@@ -101,7 +100,8 @@ updates**. System-wide or package-manager-owned builds should be upgraded
 through their original installation method.
 
 Release builds import missing legacy Waku files once without deleting the
-originals; see [upgrade behavior](migration.md) for retry and coexistence rules.
+originals. When upgrading from an earlier Narel version, the daemon reads
+the project list from its existing `app.db` into `projects.json` once.
 
 ## Uninstalling
 
@@ -116,7 +116,7 @@ and settings remain in `~/.narel` and the platform data directory (normally
 ## Building from source
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for build prerequisites, then
-install Bun for the SDK artifact assembler, then produce a local archive:
+produce a local archive with the bundle script.
 
 ```sh
 ./scripts/bundle-linux.sh
@@ -128,12 +128,6 @@ To exercise the install script against that local build:
 WAKU_BUNDLE_PATH=target/release/narel-<version>-<target>.tar.gz \
   sh website/public/install.sh
 ```
-
-## Computer Use
-
-Computer Use is prohibited. No build starts the bundled Cua Driver SDK, so
-Narel does not inject pointer or keyboard input into the desktop session.
-See [Computer Use](computer-use.md).
 
 ## Running in a virtual machine
 

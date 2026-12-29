@@ -1,8 +1,7 @@
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Hsla, Img, InteractiveElement, Interactivity,
     KeyDownEvent, ParentElement, PathBuilder, Pixels, RenderOnce, ScrollHandle, SharedString,
-    Stateful, StyleRefinement, Styled, Svg, Window, canvas, div, img, point, prelude::*, px, rgb,
-    svg,
+    Stateful, StyleRefinement, Styled, Svg, Window, canvas, div, img, point, prelude::*, px, svg,
 };
 
 pub mod menu;
@@ -11,7 +10,6 @@ pub mod scrollbar;
 pub mod text_field;
 pub mod tooltip;
 
-use crate::model::{ActivityKind, ProviderKind, SessionStatus};
 use crate::theme::{Theme, sp};
 
 /// A monochrome icon from the embedded set, tinted via text color. Sized in
@@ -158,99 +156,6 @@ where
     }
 }
 
-/// Brand hue for each provider's official mark.
-pub fn provider_color(theme: &Theme, provider: ProviderKind) -> Hsla {
-    match provider {
-        ProviderKind::Amp => rgb(0xF34E3F).into(),
-        ProviderKind::Antigravity => rgb(0x4285F4).into(),
-        ProviderKind::Claude => rgb(0xD97757).into(),
-        ProviderKind::DeepSeek => rgb(0x4D6BFE).into(),
-        ProviderKind::Codex
-        | ProviderKind::Cursor
-        | ProviderKind::Fx
-        | ProviderKind::OpenCode
-        | ProviderKind::Grok
-        | ProviderKind::Kimi
-        | ProviderKind::Droid
-        | ProviderKind::OhMyPi
-        | ProviderKind::Pi => {
-            if theme.is_dark {
-                rgb(0xF3F3F3).into()
-            } else {
-                rgb(0x34363B).into()
-            }
-        }
-    }
-}
-
-/// Recognizable provider marks, matching the model picker vocabulary.
-pub fn provider_icon(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::Amp => "icons/provider-amp.svg",
-        ProviderKind::Antigravity => "icons/provider-antigravity.svg",
-        ProviderKind::Claude => "icons/provider-claude.svg",
-        ProviderKind::Codex => "icons/provider-openai.svg",
-        ProviderKind::Cursor => "icons/provider-cursor.svg",
-        ProviderKind::DeepSeek => "icons/provider-deepseek.svg",
-        ProviderKind::Droid => "icons/provider-droid.svg",
-        ProviderKind::Fx => "icons/provider-fx.svg",
-        ProviderKind::OpenCode => "icons/provider-opencode.svg",
-        ProviderKind::Grok => "icons/provider-grok.svg",
-        ProviderKind::Kimi => "icons/provider-kimi.svg",
-        ProviderKind::OhMyPi => "icons/provider-ohmypi.svg",
-        ProviderKind::Pi => "icons/provider-pi.svg",
-    }
-}
-
-/// A provider mark in a fixed square that never shrinks inside a row.
-pub fn provider_mark(provider: ProviderKind, size: f32, color: Hsla) -> Div {
-    div()
-        .w(sp(size))
-        .h(sp(size))
-        .flex_none()
-        .child(icon(provider_icon(provider), size, color))
-}
-
-pub fn status_color(theme: &Theme, status: SessionStatus) -> Hsla {
-    match status {
-        SessionStatus::Idle => theme.text_ghost,
-        SessionStatus::Connecting | SessionStatus::Working => theme.accent,
-        SessionStatus::Background => theme.text_secondary,
-        SessionStatus::Waiting => theme.warning,
-        SessionStatus::Failed => theme.danger,
-    }
-}
-
-pub fn activity_icon(kind: ActivityKind) -> &'static str {
-    match kind {
-        ActivityKind::Reasoning => "icons/sparkle.svg",
-        ActivityKind::Command => "icons/terminal.svg",
-        ActivityKind::FileChange => "icons/pencil.svg",
-        ActivityKind::FileRead => "icons/file.svg",
-        ActivityKind::FileSearch => "icons/search.svg",
-        ActivityKind::FileList => "icons/folder.svg",
-        ActivityKind::Search => "icons/search.svg",
-        ActivityKind::Plan => "icons/list.svg",
-        ActivityKind::Tool => "icons/wrench.svg",
-        ActivityKind::Compaction => "icons/archive.svg",
-    }
-}
-
-pub fn activity_noun(kind: ActivityKind) -> (String, String) {
-    match kind {
-        ActivityKind::Reasoning => (tr!("activity.thought"), tr!("activity.thoughts")),
-        ActivityKind::Command => (tr!("activity.command"), tr!("activity.commands")),
-        ActivityKind::FileChange => (tr!("activity.file_edit"), tr!("activity.file_edits")),
-        ActivityKind::FileRead => (tr!("activity.file_read"), tr!("activity.file_reads")),
-        ActivityKind::FileSearch => (tr!("activity.file_search"), tr!("activity.file_searches")),
-        ActivityKind::FileList => (tr!("activity.file_list"), tr!("activity.file_lists")),
-        ActivityKind::Search => (tr!("activity.search"), tr!("activity.searches")),
-        ActivityKind::Plan => (tr!("activity.plan_step"), tr!("activity.plan_steps")),
-        ActivityKind::Tool => (tr!("activity.tool_call"), tr!("activity.tool_calls")),
-        ActivityKind::Compaction => (tr!("activity.compaction"), tr!("activity.compactions")),
-    }
-}
-
 /// A compact chip used as a dropdown-menu trigger. `selected` is driven by the
 /// menu's open state and renders as a soft fill.
 #[derive(IntoElement)]
@@ -298,11 +203,6 @@ impl MenuChip {
 
     pub fn icon(mut self, path: &'static str, color: Hsla) -> Self {
         self.icon = Some((path, color));
-        self
-    }
-
-    pub fn provider(mut self, provider: ProviderKind, color: Hsla) -> Self {
-        self.icon = Some((provider_icon(provider), color));
         self
     }
 
@@ -491,10 +391,9 @@ mod tests {
     #[test]
     fn every_referenced_icon_is_embedded() {
         use crate::assets::Assets;
-        use crate::model::{ActivityKind, ProviderKind};
         use gpui::AssetSource;
 
-        let mut paths = vec![
+        let paths = vec![
             "icons/panel-left.svg",
             "icons/plus.svg",
             "icons/arrow-left.svg",
@@ -535,23 +434,6 @@ mod tests {
             "icons/package.svg",
             "icons/trash.svg",
         ];
-        for provider in ProviderKind::ALL {
-            paths.push(provider_icon(provider));
-        }
-        for kind in [
-            ActivityKind::Reasoning,
-            ActivityKind::Command,
-            ActivityKind::FileChange,
-            ActivityKind::FileRead,
-            ActivityKind::FileSearch,
-            ActivityKind::FileList,
-            ActivityKind::Search,
-            ActivityKind::Plan,
-            ActivityKind::Tool,
-            ActivityKind::Compaction,
-        ] {
-            paths.push(activity_icon(kind));
-        }
         for path in paths {
             assert!(
                 Assets.load(path).unwrap().is_some(),

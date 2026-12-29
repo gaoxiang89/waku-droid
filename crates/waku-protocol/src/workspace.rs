@@ -4,13 +4,10 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::antigravity_swarm::AntigravitySwarmSnapshot;
-use crate::composer::{FileEntry, SlashCommand};
 use crate::git::{
-    AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree, GitCommitDetail, GitDiffSpec,
-    GitFileDiff, GitGraphAction, GitGraphFile, GitGraphSnapshot,
+    BranchSnapshot, CommitSnapshot, GitCommitDetail, GitDiffSpec, GitFileDiff, GitGraphAction,
+    GitGraphFile, GitGraphSnapshot,
 };
-use crate::model::{Checkpoint, ProviderKind};
 
 /// File-name prefix of the temporary sibling an upload writes before
 /// `CommitFileUpload` moves it onto its destination.
@@ -37,11 +34,6 @@ pub fn text_fingerprint(content: &str) -> String {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum ReviewDiffSource {
-    LastTurn {
-        session_id: Uuid,
-        turn_id: Uuid,
-        turn_count: usize,
-    },
     Uncommitted,
     Unstaged,
     Staged,
@@ -106,9 +98,7 @@ pub enum WorkspaceOperation {
     /// Resolve a user-supplied workspace path on the daemon host (expanding
     /// leading `~`, resolving a file to its parent directory, canonicalizing,
     /// and stripping any Windows verbatim prefix).
-    ResolvePath {
-        path: String,
-    },
+    ResolvePath { path: String },
     ReadTextFile {
         #[ts(type = "string")]
         root: PathBuf,
@@ -230,27 +220,6 @@ pub enum WorkspaceOperation {
         #[ts(type = "string")]
         relative_path: PathBuf,
     },
-    ListProjectFiles {
-        #[ts(type = "string")]
-        root: PathBuf,
-        cap: usize,
-    },
-    DiscoverSlashCommands {
-        provider: ProviderKind,
-        #[ts(type = "string")]
-        project_root: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        binary_override: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        config_dir: Option<String>,
-    },
-    CreateProjectlessWorkspace {
-        prompt: Option<String>,
-    },
-    MigrateProjectlessWorkspace {
-        #[ts(type = "string")]
-        path: PathBuf,
-    },
     InspectBranches {
         #[ts(type = "string")]
         cwd: PathBuf,
@@ -261,23 +230,9 @@ pub enum WorkspaceOperation {
         branch: String,
         create: bool,
     },
-    CreateWorktree {
-        #[ts(type = "string")]
-        project_path: PathBuf,
-        project_id: Uuid,
-        session_id: Uuid,
-        prompt: String,
-        base_branch: Option<String>,
-    },
     InspectCommit {
         #[ts(type = "string")]
         cwd: PathBuf,
-    },
-    GenerateCommitMessage {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        include_unstaged: bool,
-        invocation: AgentInvocation,
     },
     Commit {
         #[ts(type = "string")]
@@ -289,62 +244,6 @@ pub enum WorkspaceOperation {
     Push {
         #[ts(type = "string")]
         cwd: PathBuf,
-    },
-    CaptureTurnStart {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-        turn_count: usize,
-    },
-    CaptureTurn {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-        turn_count: usize,
-    },
-    CaptureRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    RestoreRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    HasRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    SessionTurnRefs {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-    },
-    DeleteRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    DeleteTurnRefsAfter {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-        retained_turn_count: usize,
-        previous_turn_count: usize,
-    },
-    DeleteSessionRefs {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-    },
-    CopySessionRefs {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        source_session_id: Uuid,
-        target_session_id: Uuid,
-        through_turn_count: usize,
     },
     CollectReviewDiff {
         #[ts(type = "string")]
@@ -387,14 +286,6 @@ pub enum WorkspaceOperation {
         #[ts(type = "string")]
         cwd: PathBuf,
         action: GitGraphAction,
-    },
-    /// Reads the Antigravity native swarm snapshot for a conversation on the
-    /// daemon host (read-only). `session_id` is strictly validated against
-    /// path traversal before any filesystem access.
-    ReadAntigravitySwarm {
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        config_dir: Option<String>,
     },
 }
 
@@ -439,39 +330,17 @@ pub enum WorkspaceResult {
         #[ts(type = "string[]")]
         relative_paths: Vec<PathBuf>,
     },
-    ProjectFiles {
-        entries: Vec<FileEntry>,
-    },
-    SlashCommands {
-        commands: Vec<SlashCommand>,
-    },
-    ProjectlessWorkspace {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-    },
     Branches {
         snapshot: Option<BranchSnapshot>,
     },
     BranchChanged {
         snapshot: BranchSnapshot,
     },
-    WorktreeCreated {
-        worktree: CreatedWorktree,
-    },
     CommitSnapshot {
         snapshot: CommitSnapshot,
     },
-    CommitMessage {
-        message: String,
-    },
-    Checkpoint {
-        checkpoint: Checkpoint,
-    },
     Bool {
         value: bool,
-    },
-    TurnRefs {
-        turn_counts: Vec<usize>,
     },
     ReviewDiff {
         data: ReviewDiffData,
@@ -487,9 +356,6 @@ pub enum WorkspaceResult {
     },
     GitFileDiff {
         diff: GitFileDiff,
-    },
-    AntigravitySwarm {
-        snapshot: Option<AntigravitySwarmSnapshot>,
     },
 }
 

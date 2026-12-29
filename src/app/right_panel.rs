@@ -39,7 +39,6 @@ const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// and give the delete and upload confirm dialogs their confirm/dismiss keys.
 pub fn init(cx: &mut App) {
     super::git_graph::init(cx);
-    super::swarm_panel::init(cx);
     cx.bind_keys([
         KeyBinding::new(
             "escape",
@@ -401,40 +400,10 @@ fn windows_file_url_path(trimmed: &str) -> Option<String> {
     }
 }
 
-fn windows_parent(path: &str) -> Option<String> {
-    let parsed = lexical_path::parse(path)?;
-    if !parsed.is_windows() {
-        return None;
-    }
-    parsed
-        .normalized()
-        .parent()
-        .map(|parent| parent.to_path_string())
-}
-
 /// Home directory of a Windows daemon host, derived from a registered
 /// projectless root on that host. On non-Windows desktops we must never fall back
 /// to `dirs::home_dir()`, because that would inject the local POSIX path.
-fn daemon_windows_home(workspace: &str) -> Option<String> {
-    let homes = crate::projectless::workspace_roots()
-        .into_iter()
-        .filter_map(|root| {
-            let s = windows_workspace(&root)?;
-            let parent = windows_parent(s)?;
-            windows_parent(&parent)
-        })
-        .collect::<Vec<_>>();
-    if let Some(matched) = homes.iter().find(|home| {
-        normalized_windows_path(workspace).is_some_and(|ws| {
-            home.eq_ignore_ascii_case(&ws)
-                || windows_workspace_relative_file_path(home, &ws).is_some()
-        })
-    }) {
-        return Some(matched.clone());
-    }
-    if let Some(first) = homes.into_iter().next() {
-        return Some(first);
-    }
+fn daemon_windows_home(_workspace: &str) -> Option<String> {
     #[cfg(windows)]
     {
         dirs::home_dir().and_then(|home| normalized_windows_path(&home.to_string_lossy()))
@@ -523,25 +492,18 @@ fn home_relative_path(text: &str) -> Option<&str> {
 /// Home directory of a POSIX daemon host, derived from registered
 /// projectless roots on that host whose home prefixes `workspace` (or, for the
 /// local host, the first POSIX root / local home).
-fn daemon_posix_home_for_host(workspace: &str, is_remote: bool) -> Option<PathBuf> {
-    let homes = crate::projectless::workspace_roots()
-        .into_iter()
-        .filter(|root| root.to_string_lossy().starts_with('/'))
-        .filter_map(|root| root.parent().and_then(Path::parent).map(Path::to_path_buf))
-        .collect::<Vec<_>>();
-    if let Some(matched) = homes.iter().find(|home| {
-        let home_str = home.to_string_lossy();
-        let home_norm = normalized_posix_path(&home_str);
-        normalized_posix_path(workspace) == home_norm
-            || posix_workspace_relative_file_path(&home_norm, &normalized_posix_path(workspace))
-                .is_some()
-    }) {
-        return Some(matched.clone());
-    }
+fn daemon_posix_home_for_host(_workspace: &str, is_remote: bool) -> Option<PathBuf> {
     if is_remote {
         return None;
     }
-    homes.into_iter().next()
+    #[cfg(unix)]
+    {
+        dirs::home_dir().filter(|home| home.to_string_lossy().starts_with('/'))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn posix_workspace_relative_file_path(workspace: &str, target: &str) -> Option<String> {
@@ -1519,65 +1481,18 @@ fn read_right_panel_file(
 }
 
 impl RightPanelSurface {
-    fn new_browser() -> Self {
-        Self::Browser(Uuid::new_v4())
-    }
-
-    pub(super) fn new_terminal() -> Self {
-        Self::Terminal(Uuid::new_v4())
-    }
-
-    pub(super) fn terminal_id(&self) -> Option<Uuid> {
-        match self {
-            Self::Terminal(id) => Some(*id),
-            _ => None,
-        }
-    }
-
-    fn browser_id(&self) -> Option<Uuid> {
-        match self {
-            Self::Browser(id) => Some(*id),
-            _ => None,
-        }
-    }
-
     fn label(&self) -> String {
         match self {
             Self::Browser(_) => tr!("right_panel.browser"),
             Self::Terminal(_) => tr!("right_panel.terminal"),
-            Self::BackgroundWork { key, title } => {
-                if title.is_empty() {
-                    match key.kind {
-                        BackgroundWorkKind::Process => tr!("background.process"),
-                        BackgroundWorkKind::Monitor => tr!("background.monitor"),
-                        BackgroundWorkKind::Subagent => tr!("background.subagent"),
-                    }
-                } else {
-                    title.clone()
-                }
-            }
             Self::Files => tr!("right_panel.files"),
             Self::Diff => tr!("right_panel.diff"),
             Self::GitGraph => tr!("right_panel.git_graph"),
-            Self::Swarm => tr!("right_panel.swarm"),
             Self::File(path) => path
                 .rsplit(['/', '\\'])
                 .find(|segment| !segment.is_empty())
                 .unwrap_or(path)
                 .to_owned(),
-        }
-    }
-
-    pub(super) fn icon_path(&self) -> &'static str {
-        match self {
-            Self::Browser(_) => "icons/globe.svg",
-            Self::Terminal(_) => "icons/terminal.svg",
-            Self::BackgroundWork { key, .. } => work_kind_icon(key.kind),
-            Self::Files => "icons/folder.svg",
-            Self::Diff => "icons/file-diff.svg",
-            Self::GitGraph => "icons/git-commit-horizontal.svg",
-            Self::Swarm => "icons/hexagon.svg",
-            Self::File(path) => file_icon_for_path(path),
         }
     }
 }
@@ -1648,16 +1563,10 @@ fn reusable_surface_index(
 ) -> Option<usize> {
     match requested {
         RightPanelSurface::Browser(_) | RightPanelSurface::Terminal(_) => None,
-        RightPanelSurface::BackgroundWork { key, .. } => surfaces.iter().position(|surface| {
-            matches!(surface, RightPanelSurface::BackgroundWork { key: candidate, .. } if candidate == key)
-        }),
         RightPanelSurface::Files
         | RightPanelSurface::Diff
         | RightPanelSurface::File(_)
-        | RightPanelSurface::GitGraph
-        | RightPanelSurface::Swarm => {
-            surfaces.iter().position(|surface| surface == requested)
-        }
+        | RightPanelSurface::GitGraph => surfaces.iter().position(|surface| surface == requested),
     }
 }
 
@@ -2418,14 +2327,12 @@ mod tests {
     /// positioned fall back to the row index.
     #[test]
     fn diff_row_selection_keys_are_unique_even_without_line_numbers() {
-        let positionless =
-            crate::review_diff::from_file_changes(&[crate::model::ActivityFileChange {
-                path: "a.md".into(),
-                additions: Some(2),
-                deletions: Some(0),
-                status: None,
-                diff: Some("@@\n+one\n+two\n \n+three\n".into()),
-            }]);
+        let positionless = crate::review_diff::parse_collected(
+            ReviewDiffSource::Uncommitted,
+            "0\t3\ta.md\n",
+            "@@\n+one\n+two\n \n+three\n",
+            true,
+        );
         let keys = positionless
             .lines
             .iter()
@@ -2982,33 +2889,18 @@ mod tests {
 
         assert!(header.contains(".truncate()"));
         assert!(!header.contains(".line_clamp(1)"));
-
-        let background = RightPanelSurface::BackgroundWork {
-            key: BackgroundWorkKey::new(BackgroundWorkKind::Process, "process-1"),
-            title: "node -e '\n  const value = 1'".into(),
-        };
-        assert_eq!(
-            right_panel_tab_label(&background, None),
-            "node -e ' const value = 1'"
-        );
     }
 
     #[test]
     fn only_reuses_single_instance_surface_tabs() {
         let browser = RightPanelSurface::new_browser();
         let terminal = RightPanelSurface::new_terminal();
-        let background = RightPanelSurface::BackgroundWork {
-            key: BackgroundWorkKey::new(BackgroundWorkKind::Process, "process-1"),
-            title: "Process one".into(),
-        };
         let surfaces = vec![
             browser,
             terminal,
-            background,
             RightPanelSurface::Files,
             RightPanelSurface::Diff,
             RightPanelSurface::GitGraph,
-            RightPanelSurface::Swarm,
         ];
 
         assert_eq!(
@@ -3020,30 +2912,16 @@ mod tests {
             None
         );
         assert_eq!(
-            reusable_surface_index(
-                &surfaces,
-                &RightPanelSurface::BackgroundWork {
-                    key: BackgroundWorkKey::new(BackgroundWorkKind::Process, "process-1"),
-                    title: "Renamed process".into(),
-                },
-            ),
+            reusable_surface_index(&surfaces, &RightPanelSurface::Files),
             Some(2)
         );
         assert_eq!(
-            reusable_surface_index(&surfaces, &RightPanelSurface::Files),
+            reusable_surface_index(&surfaces, &RightPanelSurface::Diff),
             Some(3)
         );
         assert_eq!(
-            reusable_surface_index(&surfaces, &RightPanelSurface::Diff),
-            Some(4)
-        );
-        assert_eq!(
             reusable_surface_index(&surfaces, &RightPanelSurface::GitGraph),
-            Some(5)
-        );
-        assert_eq!(
-            reusable_surface_index(&surfaces, &RightPanelSurface::Swarm),
-            Some(6)
+            Some(4)
         );
     }
 
@@ -3113,75 +2991,6 @@ mod tests {
         );
         assert_eq!(restored.active_surface, Some(0));
         assert_eq!(restored.file_tree_width, 248.0);
-    }
-
-    #[test]
-    fn closed_session_surfaces_drop_only_session_owned_tabs() {
-        let session = Uuid::new_v4();
-        let other_session = Uuid::new_v4();
-        let work_key = BackgroundWorkKey::new(BackgroundWorkKind::Process, "process-1");
-        let terminal_id = Uuid::new_v4();
-        let mut state = RightPanelWorkspaceState::empty(true);
-        state.surfaces = vec![
-            RightPanelSurface::Files,
-            RightPanelSurface::Diff,
-            RightPanelSurface::BackgroundWork {
-                key: work_key.clone(),
-                title: "Process one".into(),
-            },
-            RightPanelSurface::Terminal(terminal_id),
-        ];
-        state.active_surface = Some(1);
-        state.diff_source = ReviewDiffSource::LastTurn {
-            session_id: session,
-            turn_id: Uuid::new_v4(),
-            turn_count: 3,
-        };
-        let work_keys = HashSet::from([work_key]);
-
-        state.close_session_surfaces(session, &work_keys);
-        // The workspace's Files tab and terminal stay; the session's diff and
-        // background work close with it.
-        assert_eq!(
-            state.surfaces,
-            vec![
-                RightPanelSurface::Files,
-                RightPanelSurface::Terminal(terminal_id)
-            ]
-        );
-        assert!(state.visible);
-        // The active Diff tab closed; the panel steps to a remaining tab.
-        assert_eq!(state.active_surface, Some(0));
-
-        // A diff owned by another session — or a workspace review — stays.
-        state.surfaces = vec![
-            RightPanelSurface::Files,
-            RightPanelSurface::Diff,
-            RightPanelSurface::GitGraph,
-        ];
-        state.active_surface = Some(1);
-        state.diff_source = ReviewDiffSource::LastTurn {
-            session_id: other_session,
-            turn_id: Uuid::new_v4(),
-            turn_count: 1,
-        };
-        state.close_session_surfaces(session, &HashSet::new());
-        assert_eq!(state.surfaces.len(), 3);
-        assert_eq!(state.active_surface, Some(1));
-
-        // Stripping the last tab closes the panel instead of orphaning it.
-        state.surfaces = vec![RightPanelSurface::Diff];
-        state.active_surface = Some(0);
-        state.diff_source = ReviewDiffSource::LastTurn {
-            session_id: session,
-            turn_id: Uuid::new_v4(),
-            turn_count: 2,
-        };
-        state.close_session_surfaces(session, &HashSet::new());
-        assert!(state.surfaces.is_empty());
-        assert!(!state.visible);
-        assert_eq!(state.active_surface, None);
-        assert_eq!(state.pending_tab_reveal, None);
     }
 
     #[test]
@@ -3601,139 +3410,18 @@ impl Waku {
     /// and browser entities move into the map, so their processes keep
     /// running off screen while another workspace is shown.
     pub(super) fn store_selected_right_panel_state(&mut self) {
-        let Some(scope) = self
-            .state
-            .selected_session
-            .and_then(|id| self.panel_scope_for_session(id))
-        else {
+        let Some(scope) = self.selected_panel_scope() else {
             return;
         };
         let state = self.take_active_right_panel_state();
         self.right_panel_workspace_states.insert(scope, state);
     }
 
-    pub(super) fn restore_right_panel_state(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        let state = self
-            .panel_scope_for_session(session_id)
-            .map(|scope| {
-                RightPanelWorkspaceState::take_or_closed(
-                    &mut self.right_panel_workspace_states,
-                    &scope,
-                )
-            })
-            .unwrap_or_else(|| RightPanelWorkspaceState::empty(false));
-        self.replace_active_right_panel_state(state);
-        self.sync_right_panel_diff_tree_rows(cx);
-        // A read in flight when this session was switched away from had its
-        // result dropped, and the flag it left behind would stop the editor
-        // ever asking again. Clear it and read afresh, which also picks up
-        // edits made while another session was on screen.
-        for editor in self.right_panel_file_editors.values_mut() {
-            editor.reading = false;
-        }
-        // The find bar pointed into the editors that were just swapped out;
-        // its match list means nothing here, and restored editors may carry
-        // washes stored mid-search.
-        self.reset_file_search_for_session(cx);
-        self.reload_clean_right_panel_file_editors(cx);
-        self.state.right_panel_visible = self.right_panel_visible;
-        if self.active_right_panel_surface() == Some(&RightPanelSurface::Diff) {
-            self.refresh_right_panel_diff(cx);
-        }
-        if self.files_panel_visible
-            || matches!(
-                self.active_right_panel_surface(),
-                Some(RightPanelSurface::Files | RightPanelSurface::File(_))
-            )
-        {
-            self.refresh_right_panel_working_tree(cx);
-        }
-        self.ensure_right_panel_terminals(cx);
-        self.retain_right_panel_browsers();
-        if self.right_panel_visible {
-            self.request_active_terminal_focus();
-            self.request_active_browser_focus();
-        }
-    }
-
     pub(super) fn clear_right_panel_state(&mut self, cx: &mut Context<Self>) {
         self.replace_active_right_panel_state(RightPanelWorkspaceState::empty(false));
         self.sync_right_panel_diff_tree_rows(cx);
-        self.reset_file_search_for_session(cx);
+        self.reset_file_search_for_project(cx);
         self.state.right_panel_visible = false;
-    }
-
-    /// Remove a deleted session's share of the panel state. A review pinned
-    /// to one of its turns and the background work it reported close with
-    /// it; everything else belongs to the workspace and survives while any
-    /// other session still opens into it. When the last session goes away,
-    /// terminal views detach and browsers close; daemon shells keep running.
-    pub(super) fn remove_right_panel_session_state(&mut self, session_id: Uuid) {
-        let Some(scope) = self.panel_scope_for_session(session_id) else {
-            return;
-        };
-        let work_keys = self.background_work_keys(session_id);
-        let workspace_still_open = self.state.sessions.iter().any(|session| {
-            session.id != session_id
-                && self.panel_scope_for_session(session.id).as_ref() == Some(&scope)
-        });
-        let state = if self.state.selected_session == Some(session_id) {
-            let state = self.take_active_right_panel_state();
-            self.replace_active_right_panel_state(RightPanelWorkspaceState::empty(false));
-            Some(state)
-        } else {
-            self.right_panel_workspace_states.remove(&scope)
-        };
-        let Some(mut state) = state else {
-            // Nothing parked under the scope: its state is live on screen
-            // for another session of the same workspace, so the map held
-            // nothing to take. The deleted session's share of the live
-            // state — a review pinned to one of its turns, background work
-            // it reported — would otherwise survive there as an orphan tab.
-            let live_scope = self
-                .state
-                .selected_session
-                .and_then(|id| self.panel_scope_for_session(id));
-            if workspace_still_open && live_scope.as_ref() == Some(&scope) {
-                self.close_live_session_surfaces(session_id, &work_keys);
-            }
-            return;
-        };
-        if workspace_still_open {
-            state.close_session_surfaces(session_id, &work_keys);
-            self.right_panel_workspace_states.insert(scope, state);
-        } else {
-            for surface in &state.surfaces {
-                if let Some(terminal_id) = surface.terminal_id() {
-                    self.right_panel_terminal_groups.remove(&terminal_id);
-                }
-                if let Some(browser_id) = surface.browser_id() {
-                    self.right_panel_browsers.remove(&browser_id);
-                }
-            }
-        }
-    }
-
-    /// `close_session_surfaces` on the state that is live on screen. Only the
-    /// tab strip moves through it: a full take/replace would also abandon an
-    /// open rename, drop an in-flight diff load and reset the diff view of a
-    /// session the user is still looking at.
-    fn close_live_session_surfaces(
-        &mut self,
-        session_id: Uuid,
-        work_keys: &HashSet<BackgroundWorkKey>,
-    ) {
-        let mut tabs = RightPanelWorkspaceState::empty(self.right_panel_visible);
-        tabs.surfaces = std::mem::take(&mut self.right_panel_surfaces);
-        tabs.active_surface = self.right_panel_active_surface;
-        tabs.pending_tab_reveal = self.right_panel_pending_tab_reveal;
-        tabs.diff_source = self.right_panel_diff_source;
-        tabs.close_session_surfaces(session_id, work_keys);
-        self.right_panel_surfaces = tabs.surfaces;
-        self.right_panel_active_surface = tabs.active_surface;
-        self.right_panel_pending_tab_reveal = tabs.pending_tab_reveal;
-        self.right_panel_visible = tabs.visible;
-        self.state.right_panel_visible = self.right_panel_visible;
     }
 
     fn take_active_right_panel_state(&mut self) -> RightPanelWorkspaceState {
@@ -3758,7 +3446,7 @@ impl Waku {
         }
     }
 
-    fn replace_active_right_panel_state(&mut self, state: RightPanelWorkspaceState) {
+    pub(super) fn replace_active_right_panel_state(&mut self, state: RightPanelWorkspaceState) {
         // The pinned tree must never show paths from the workspace we left
         // while the new workspace's background read is in flight.
         self.right_panel_working_tree.clear();
@@ -3886,7 +3574,6 @@ impl Waku {
                 self.git_graph_snapshots.invalidate(&scope);
             }
         }
-        let opened_swarm = surface == RightPanelSurface::Swarm;
         if matches!(
             surface,
             RightPanelSurface::Files | RightPanelSurface::File(_)
@@ -3910,10 +3597,6 @@ impl Waku {
         self.request_active_terminal_focus();
         self.request_active_browser_focus();
         self.set_right_panel_visible(true, cx);
-        if opened_swarm {
-            self.refresh_selected_antigravity_swarm(cx);
-        }
-        self.sync_antigravity_swarm_polling(cx);
         cx.notify();
     }
 
@@ -3944,27 +3627,6 @@ impl Waku {
         } else {
             self.open_right_panel_surface(surface, cx);
         }
-    }
-
-    pub(super) fn open_turn_diff(&mut self, turn_id: Uuid, cx: &mut Context<Self>) {
-        let Some((session_id, turn_count)) = self.selected_session().and_then(|session| {
-            session
-                .turns
-                .iter()
-                .find(|turn| turn.id == turn_id)
-                .map(|turn| (session.id, turn.turn_count))
-        }) else {
-            return;
-        };
-        self.right_panel_diff_source = ReviewDiffSource::LastTurn {
-            session_id,
-            turn_id,
-            turn_count,
-        };
-        self.right_panel_diff_selection.clear();
-        self.right_panel_diff_snapshot = None;
-        self.right_panel_diff_selected_file = None;
-        self.open_right_panel_surface(RightPanelSurface::Diff, cx);
     }
 
     pub(super) fn open_right_panel_file(&mut self, relative_path: String, cx: &mut Context<Self>) {
@@ -4048,15 +3710,10 @@ impl Waku {
                 }
             }
         }
-        let closing_swarm = self.right_panel_surfaces[index] == RightPanelSurface::Swarm;
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
             self.right_panel_browsers.remove(&browser_id);
         }
         self.right_panel_surfaces.remove(index);
-        if closing_swarm {
-            self.mark_antigravity_swarm_dismissed();
-            self.swarm_panel.clear_board_selection();
-        }
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
             None
         } else {
@@ -4077,7 +3734,6 @@ impl Waku {
             self.right_panel_pending_browser_focus = None;
             self.set_right_panel_visible(false, cx);
         }
-        self.sync_antigravity_swarm_polling(cx);
         cx.notify();
     }
 
@@ -4101,10 +3757,6 @@ impl Waku {
             if self.bottom_panel_terminal_groups.is_empty() {
                 self.focus_primary_workspace(window, cx);
             }
-        } else if !self.is_terminal_primary_active()
-            && let Some(focused_side) = self.chat_split.as_ref().map(|split| split.focused_side)
-        {
-            self.close_chat_pane(focused_side, cx);
         } else {
             self.close_or_hide_window(window);
         }
@@ -4118,23 +3770,11 @@ impl Waku {
     /// then pick-a-tab round trip, and stay visible while the panel is open
     /// so they double as tab switching and as the mouse way out.
     pub(super) fn render_header_surface_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let show_right_terminal = !self.is_terminal_primary_active()
-            || (!self.is_bottom_panel_maximized()
-                && self.right_panel_visible
-                && matches!(
-                    self.active_right_panel_surface(),
-                    Some(RightPanelSurface::Terminal(_))
-                ));
         div()
             .flex()
             .items_center()
             .gap(px(2.0))
-            .when(self.should_show_swarm_header_button(), |buttons| {
-                buttons.child(self.render_header_swarm_button(cx))
-            })
-            .when(show_right_terminal, |buttons| {
-                buttons.child(self.render_header_right_terminal_button(cx))
-            })
+            .child(self.render_header_right_terminal_button(cx))
             .child(self.render_header_surface_button(
                 "header-git-graph-button",
                 RightPanelSurface::GitGraph,
@@ -4442,9 +4082,6 @@ impl Waku {
         }
         let body = match self.active_right_panel_surface().cloned() {
             None => self.render_right_panel_chooser(cx).into_any_element(),
-            Some(RightPanelSurface::BackgroundWork { key, .. }) => self
-                .render_background_work_surface(&key, cx)
-                .into_any_element(),
             Some(RightPanelSurface::Files) => self
                 .render_right_panel_files(width, window, cx)
                 .into_any_element(),
@@ -4452,7 +4089,6 @@ impl Waku {
                 .render_right_panel_diff(width, window, cx)
                 .into_any_element(),
             Some(RightPanelSurface::GitGraph) => self.render_git_graph(width, cx),
-            Some(RightPanelSurface::Swarm) => self.render_swarm_panel(width, window, cx),
             Some(RightPanelSurface::Terminal(terminal_id)) => {
                 let content_height = (f32::from(window.viewport_size().height)
                     - WINDOW_HEADER_HEIGHT
@@ -4560,19 +4196,9 @@ impl Waku {
     /// open. The native webview always draws over GPUI, so while this holds
     /// the live page swaps for a frozen snapshot.
     pub(super) fn any_overlay_open(&self, cx: &App) -> bool {
-        self.view.menus.borrow().values().any(ContextMenuHandle::is_open)
-            || self.selected_runtime().is_some_and(|runtime| {
-                runtime.computer_use_previews.iter().any(|preview| {
-                    preview.visible
-                        && preview.target.is_some()
-                        && preview.phase != ComputerUsePhase::AwaitingApproval
-                })
-            })
-            || self.command_palette.is_open()
-            || self.task_switcher.is_open()
+        self.menus.borrow().values().any(ContextMenuHandle::is_open)
+            || self.command_palette_open
             || self.commit_dialog.is_some()
-            || self.image_preview.is_some()
-            || self.view.composer.read(cx).context_menu_open(cx)
             || self
                 .right_panel_browsers
                 .values()
@@ -5004,13 +4630,6 @@ impl Waku {
                             this.right_panel_active_surface = Some(index);
                             this.reveal_right_panel_tab(index);
                             this.request_active_terminal_focus();
-                            if this.active_right_panel_surface() == Some(&RightPanelSurface::Swarm)
-                            {
-                                this.refresh_selected_antigravity_swarm(cx);
-                            } else {
-                                this.swarm_panel.clear_board_selection();
-                            }
-                            this.sync_antigravity_swarm_polling(cx);
                             cx.notify();
                         });
                     })
@@ -5036,12 +4655,6 @@ impl Waku {
                             this.right_panel_active_surface = Some(target_idx);
                             this.reveal_right_panel_tab(target_idx);
                             this.request_active_terminal_focus();
-                            if this.active_right_panel_surface() == Some(&RightPanelSurface::Swarm)
-                            {
-                                this.refresh_selected_antigravity_swarm(cx);
-                            } else {
-                                this.swarm_panel.clear_board_selection();
-                            }
                             if target_idx != index {
                                 let focus = this.transcript_control_focus(
                                     format!("right-panel-tab-{target_idx}"),
@@ -5049,7 +4662,6 @@ impl Waku {
                                 );
                                 window.focus(&focus, cx);
                             }
-                            this.sync_antigravity_swarm_polling(cx);
                             cx.notify();
                         });
                         cx.stop_propagation();
@@ -5103,15 +4715,12 @@ impl Waku {
         if !self.right_panel_surfaces.is_empty() {
             let weak = cx.entity().downgrade();
             let existing_surfaces = self.right_panel_surfaces.clone();
-            let mut options = vec![
+            let options = vec![
                 RightPanelSurface::new_browser(),
                 RightPanelSurface::new_terminal(),
                 RightPanelSurface::Diff,
                 RightPanelSurface::GitGraph,
             ];
-            if self.should_show_swarm_header_button() {
-                options.push(RightPanelSurface::Swarm);
-            }
             let handle = self.menu_handle("add-right-panel-surface", cx);
             header = header.child(
                 div()
@@ -5294,40 +4903,14 @@ impl Waku {
                                 cx,
                             )),
                     )
-                    .child(
-                        div()
-                            .mt(px(8.0))
-                            .w_full()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(self.render_right_panel_card(
-                                RightPanelSurface::GitGraph,
-                                tr!("right_panel.git_graph_description"),
-                                cx,
-                            ))
-                            .child(if self.should_show_swarm_header_button() {
-                                self.render_right_panel_card(
-                                    RightPanelSurface::Swarm,
-                                    tr!("right_panel.swarm_description"),
-                                    cx,
-                                )
-                            } else {
-                                self.render_right_panel_card_placeholder()
-                            }),
-                    ),
+                    .child(div().mt(px(8.0)).w_full().flex().gap(px(8.0)).child(
+                        self.render_right_panel_card(
+                            RightPanelSurface::GitGraph,
+                            tr!("right_panel.git_graph_description"),
+                            cx,
+                        ),
+                    )),
             )
-    }
-
-    fn render_right_panel_card_placeholder(&self) -> Stateful<Div> {
-        div()
-            .id("right-panel-card-placeholder")
-            .h(px(112.0))
-            .flex_1()
-            .min_w_0()
-            .p(px(14.0))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .invisible()
     }
 
     fn render_right_panel_card(
@@ -6766,8 +6349,7 @@ impl Waku {
         let project_path = self
             .selected_workspace_path()
             .map(std::path::Path::to_path_buf);
-        let (Some(project_path), Some(session_id)) = (project_path, self.state.selected_session)
-        else {
+        let Some(project_path) = project_path else {
             // Nothing to read from. Say so in the editor rather than leaving it
             // looking like an empty file.
             if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
@@ -6802,10 +6384,9 @@ impl Waku {
                 })
                 .await;
             waku.update(cx, |waku, cx| {
-                if waku.state.selected_session != Some(session_id)
-                    || waku
-                        .selected_workspace_path()
-                        .is_none_or(|path| path != project_path)
+                if waku
+                    .selected_workspace_path()
+                    .is_none_or(|path| path != project_path)
                 {
                     // The editor moved into another session's stored state, or
                     // the project changed. Clear the flag so a later reload can
@@ -7180,9 +6761,6 @@ impl Waku {
                 &editor.disk_content,
             ))
         };
-        let Some(session_id) = self.state.selected_session else {
-            return;
-        };
         let epoch = if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
             editor.reading = false;
             editor.read_epoch += 1;
@@ -7212,10 +6790,9 @@ impl Waku {
                 })
                 .await;
             let _ = waku.update(cx, |waku, cx| {
-                if waku.state.selected_session != Some(session_id)
-                    || waku
-                        .selected_workspace_path()
-                        .is_none_or(|path| path != project_path)
+                if waku
+                    .selected_workspace_path()
+                    .is_none_or(|path| path != project_path)
                 {
                     return;
                 }
@@ -7361,9 +6938,6 @@ impl Waku {
                 else {
                     return;
                 };
-                let Some(session_id) = self.state.selected_session else {
-                    return;
-                };
                 let workspace =
                     waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone());
                 cx.spawn(async move |waku, cx| {
@@ -7392,10 +6966,9 @@ impl Waku {
                         })
                         .await;
                     let _ = waku.update(cx, |waku, cx| {
-                        if waku.state.selected_session != Some(session_id)
-                            || waku
-                                .selected_workspace_path()
-                                .is_none_or(|path| path != project_path)
+                        if waku
+                            .selected_workspace_path()
+                            .is_none_or(|path| path != project_path)
                         {
                             return;
                         }
@@ -7406,7 +6979,6 @@ impl Waku {
                                         .insert(join_workspace_path(&project_path, &relative_path));
                                 }
                                 waku.refresh_right_panel_working_tree(cx);
-                                waku.invalidate_composer_sources(cx);
                                 if !is_dir {
                                     waku.open_right_panel_file(relative_path, cx);
                                 }
@@ -7450,9 +7022,6 @@ impl Waku {
                 else {
                     return;
                 };
-                let Some(session_id) = self.state.selected_session else {
-                    return;
-                };
                 let workspace =
                     waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone());
                 let from_relative = relative_path;
@@ -7480,10 +7049,9 @@ impl Waku {
                         })
                         .await;
                     let _ = waku.update(cx, |waku, cx| {
-                        if waku.state.selected_session != Some(session_id)
-                            || waku
-                                .selected_workspace_path()
-                                .is_none_or(|path| path != project_path)
+                        if waku
+                            .selected_workspace_path()
+                            .is_none_or(|path| path != project_path)
                         {
                             return;
                         }
@@ -7632,9 +7200,6 @@ impl Waku {
         let Some(project_path) = self.selected_workspace_path().map(Path::to_path_buf) else {
             return;
         };
-        let Some(session_id) = self.state.selected_session else {
-            return;
-        };
         let workspace = waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone());
         cx.spawn(async move |waku, cx| {
             let result = cx
@@ -7654,10 +7219,9 @@ impl Waku {
                 })
                 .await;
             let _ = waku.update(cx, |waku, cx| {
-                if waku.state.selected_session != Some(session_id)
-                    || waku
-                        .selected_workspace_path()
-                        .is_none_or(|path| path != project_path)
+                if waku
+                    .selected_workspace_path()
+                    .is_none_or(|path| path != project_path)
                 {
                     return;
                 }
@@ -8163,7 +7727,6 @@ impl Waku {
                     }
                     if matches!(outcome, Outcome::Complete) || any_mutated {
                         waku.refresh_right_panel_working_tree(cx);
-                        waku.invalidate_composer_sources(cx);
                         waku.reload_clean_right_panel_file_editors(cx);
                     }
                 }
@@ -8314,7 +7877,6 @@ impl Waku {
     fn render_right_panel_diff_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
         let selected = self.right_panel_diff_source;
-        let latest_turn = self.latest_review_turn_source();
         let source_label = self.review_diff_source_label(selected);
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle("right-panel-diff-source", cx);
@@ -8329,18 +7891,6 @@ impl Waku {
             MenuAlign::BelowLeft,
             move |_| {
                 let mut items = Vec::new();
-                let last_turn_source = latest_turn.unwrap_or_default();
-                let last_turn_weak = weak.clone();
-                items.push(
-                    MenuItem::new(tr!("diff.source_last_turn"), move |_, cx| {
-                        let _ = last_turn_weak.update(cx, |this, cx| {
-                            this.set_right_panel_diff_source(last_turn_source, cx)
-                        });
-                    })
-                    .selected(latest_turn == Some(selected))
-                    .disabled(latest_turn.is_none()),
-                );
-                items.push(MenuItem::Separator);
                 for (choice, label) in [
                     (
                         ReviewDiffSource::Uncommitted,
@@ -9301,9 +8851,6 @@ impl Waku {
                 }
                 cx.notify();
             }
-            Some(RightPanelSurface::Swarm) => {
-                self.refresh_selected_antigravity_swarm(cx);
-            }
             Some(RightPanelSurface::Files | RightPanelSurface::File(_))
                 if !self.files_panel_visible =>
             {
@@ -9412,36 +8959,8 @@ impl Waku {
         }
     }
 
-    fn latest_review_turn_source(&self) -> Option<ReviewDiffSource> {
-        let session = self.selected_session()?;
-        session
-            .turns
-            .iter()
-            .rev()
-            .find(|turn| {
-                turn.turn_count > 0
-                    && turn
-                        .checkpoint
-                        .as_ref()
-                        .is_some_and(|checkpoint| checkpoint.status == CheckpointStatus::Ready)
-            })
-            .map(|turn| ReviewDiffSource::LastTurn {
-                session_id: session.id,
-                turn_id: turn.id,
-                turn_count: turn.turn_count,
-            })
-    }
-
     fn review_diff_source_label(&self, source: ReviewDiffSource) -> String {
         match source {
-            ReviewDiffSource::LastTurn { .. }
-                if self.latest_review_turn_source() == Some(source) =>
-            {
-                tr!("diff.source_last_turn")
-            }
-            ReviewDiffSource::LastTurn { turn_count, .. } => {
-                tr!("diff.source_turn", turn = turn_count)
-            }
             ReviewDiffSource::Uncommitted => tr!("diff.source_uncommitted"),
             ReviewDiffSource::Unstaged => tr!("diff.source_unstaged"),
             ReviewDiffSource::Staged => tr!("diff.source_staged"),
@@ -9474,13 +8993,6 @@ impl Waku {
     /// patch parsing, and syntax tokenization all stay off the UI thread; the
     /// generation check prevents an old source or session from landing late.
     pub(super) fn refresh_right_panel_diff(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.selected_session else {
-            self.right_panel_diff_selection.clear();
-            self.right_panel_diff_snapshot = None;
-            self.right_panel_diff_refresh.reset();
-            self.right_panel_diff_error = Some(tr!("diff.unavailable"));
-            return;
-        };
         let Some(scope) = self.selected_panel_scope() else {
             self.right_panel_diff_selection.clear();
             self.right_panel_diff_snapshot = None;
@@ -9491,10 +9003,7 @@ impl Waku {
 
         let source = self.right_panel_diff_source;
         let project_path = scope.workspace.clone();
-        let Some(generation) = self
-            .right_panel_diff_refresh
-            .begin((session_id, scope, source))
-        else {
+        let Some(generation) = self.right_panel_diff_refresh.begin((scope, source)) else {
             return;
         };
         let had_snapshot = self.right_panel_diff_snapshot.is_some();
@@ -9543,8 +9052,7 @@ impl Waku {
                 let Some(refresh_again) = waku.right_panel_diff_refresh.finish(generation) else {
                     return;
                 };
-                let still_current = waku.state.selected_session == Some(session_id)
-                    && waku.right_panel_diff_source == source
+                let still_current = waku.right_panel_diff_source == source
                     && waku
                         .selected_workspace_path()
                         .is_some_and(|path| path == project_path);

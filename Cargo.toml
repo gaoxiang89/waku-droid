@@ -3,7 +3,7 @@ name = "waku"
 default-run = "narel"
 version.workspace = true
 edition = "2024"
-description = "A fast, native control plane for local coding agents"
+description = "A fast, native terminal-first workspace for terminals, files, and Git"
 license = "GPL-3.0-only"
 
 [[bin]]
@@ -15,22 +15,17 @@ name = "narel_cli"
 path = "src/bin/narel_cli.rs"
 
 [[bin]]
-name = "narel_js_repl"
-path = "src/bin/narel_js_repl.rs"
-
-[[bin]]
 name = "narel-updater"
 path = "src/bin/narel-updater.rs"
 
 [workspace]
-members = ["crates/waku-client", "crates/waku-core", "crates/waku-daemon", "crates/waku-protocol", "crates/waku-computer-use"]
+members = ["crates/waku-client", "crates/waku-core", "crates/waku-daemon", "crates/waku-protocol"]
 default-members = [
   ".",
   "crates/waku-client",
   "crates/waku-core",
   "crates/waku-daemon",
   "crates/waku-protocol",
-  "crates/waku-computer-use",
 ]
 resolver = "2"
 
@@ -60,7 +55,6 @@ parking_lot = "0.12"
 # Alacritty's PTY registration trait names polling types; the terminal wraps
 # its PTY to scan output for desktop notifications.
 polling = "3"
-rquickjs = "0.12.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 unicode-segmentation = "1.12"
@@ -81,9 +75,6 @@ regex = "1"
 rust-i18n = "4"
 smol = "2"
 ropey = "=2.0.0-beta.1"
-futures-lite = "2"
-futures = "0.3"
-nucleo-matcher = "0.3.1"
 
 # `test-support` has to stay test-only. It compiles a loop into gpui's
 # `flush_effects` that draws every dirty window right there, so with the
@@ -273,10 +264,6 @@ incremental = true
 debug = "line-tables-only"
 
 [profile.dev.package.waku-daemon]
-incremental = true
-debug = "line-tables-only"
-
-[profile.dev.package.waku-computer-use]
 incremental = true
 debug = "line-tables-only"
 

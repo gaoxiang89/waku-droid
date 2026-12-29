@@ -37,11 +37,9 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
     let arguments = Arguments::parse(raw_arguments)?;
-    // Finish migration before advertising readiness or opening settings/SQLite.
+    // Finish migration before advertising readiness or opening the state files.
     waku_protocol::identity::import_legacy_user_data()
         .context("could not import Waku files; originals are unchanged")?;
-    waku_core::persistence::import_legacy_database()
-        .context("could not import Waku history; originals are unchanged")?;
     let token =
         std::env::var(DAEMON_TOKEN_ENV).context("Waku daemon authentication token is missing")?;
     // The bearer capability belongs only to this server process. Remove it
@@ -89,14 +87,10 @@ fn main() -> anyhow::Result<()> {
             })?;
     }
 
-    let task_path = waku_core::persistence::StateStore::default_path();
-    let settings = waku_core::DaemonSettingsStore::open_with_legacy(
-        waku_core::DaemonSettings::default_path(),
-        [task_path.with_file_name("settings.json")],
-    )
-    .context("could not load daemon settings")?;
-    let task_store = waku_core::persistence::StateStore::daemon(task_path);
-    let backend = waku_core::daemon::WakuBackend::new(settings, task_store)?
+    let project_store = waku_core::project_store::ProjectStore::new(
+        waku_core::project_store::ProjectStore::default_path(),
+    );
+    let backend = waku_core::daemon::WakuBackend::new(project_store)?
         .with_cli_bin_dir(arguments.cli_bin_dir.clone());
     waku_core::serve(
         listener,
@@ -134,9 +128,7 @@ enum OpenAction {
     },
 }
 
-fn parse_open_arguments(
-    arguments: impl IntoIterator<Item = String>,
-) -> anyhow::Result<OpenAction> {
+fn parse_open_arguments(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<OpenAction> {
     let mut state_dir = None;
     let mut path = None;
     let mut literal_only = false;
@@ -261,54 +253,56 @@ fn run_open_cli(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<(
             } else {
                 waku_protocol::ClientKind::Cli
             };
-            let mut result = if !is_remote_scope && !explicit_state_dir && resident_state != state_file {
-                let first = waku_client::request_open_workspace_as(
-                    &resident_state,
-                    resolved_path.clone(),
-                    None,
-                    waku_protocol::ClientKind::Cli,
-                );
-                match first {
-                    Ok(outcome) if outcome.delivered => Ok(outcome),
-                    _ => waku_client::request_open_workspace_as(
-                        &state_file,
-                        resolved_path.clone(),
-                        None,
-                        waku_protocol::ClientKind::Cli,
-                    ),
-                }
-            } else {
-                let first = waku_client::request_open_workspace_as(
-                    &state_file,
-                    resolved_path.clone(),
-                    None,
-                    primary_kind,
-                );
-                if !explicit_state_dir
-                    && resident_state != state_file
-                    && matches!(
-                        &first,
-                        Ok(outcome) if !outcome.delivered
-                    ) || matches!(
-                        &first,
-                        Err(error)
-                            if !explicit_state_dir
-                                && resident_state != state_file
-                                && error
-                                    .downcast_ref::<waku_client::DaemonUnavailableError>()
-                                    .is_some()
-                    )
-                {
-                    waku_client::request_open_workspace_as(
+            let mut result =
+                if !is_remote_scope && !explicit_state_dir && resident_state != state_file {
+                    let first = waku_client::request_open_workspace_as(
                         &resident_state,
                         resolved_path.clone(),
                         None,
-                        primary_kind,
-                    )
+                        waku_protocol::ClientKind::Cli,
+                    );
+                    match first {
+                        Ok(outcome) if outcome.delivered => Ok(outcome),
+                        _ => waku_client::request_open_workspace_as(
+                            &state_file,
+                            resolved_path.clone(),
+                            None,
+                            waku_protocol::ClientKind::Cli,
+                        ),
+                    }
                 } else {
-                    first
-                }
-            };
+                    let first = waku_client::request_open_workspace_as(
+                        &state_file,
+                        resolved_path.clone(),
+                        None,
+                        primary_kind,
+                    );
+                    if !explicit_state_dir
+                        && resident_state != state_file
+                        && matches!(
+                            &first,
+                            Ok(outcome) if !outcome.delivered
+                        )
+                        || matches!(
+                            &first,
+                            Err(error)
+                                if !explicit_state_dir
+                                    && resident_state != state_file
+                                    && error
+                                        .downcast_ref::<waku_client::DaemonUnavailableError>()
+                                        .is_some()
+                        )
+                    {
+                        waku_client::request_open_workspace_as(
+                            &resident_state,
+                            resolved_path.clone(),
+                            None,
+                            primary_kind,
+                        )
+                    } else {
+                        first
+                    }
+                };
             if !is_remote_scope
                 && state_file != resident_state
                 && matches!(&result, Ok(outcome) if !outcome.delivered)
@@ -488,8 +482,7 @@ mod tests {
 
     #[test]
     fn parses_cli_bin_dir_argument() {
-        let arguments =
-            Arguments::parse(["--cli-bin-dir".into(), "/tmp/waku/bin".into()]).unwrap();
+        let arguments = Arguments::parse(["--cli-bin-dir".into(), "/tmp/waku/bin".into()]).unwrap();
         assert_eq!(arguments.cli_bin_dir, Some(PathBuf::from("/tmp/waku/bin")));
     }
 
@@ -497,8 +490,12 @@ mod tests {
     fn detects_narel_multicall_argv0() {
         assert!(invoked_as_narel_cli(Some("narel")));
         assert!(invoked_as_narel_cli(Some("NAREL.EXE")));
-        assert!(invoked_as_narel_cli(Some("/home/me/.cache/narel/server/bin/narel")));
-        assert!(invoked_as_narel_cli(Some(r"C:\Users\me\.cache\narel\server\bin\narel.exe")));
+        assert!(invoked_as_narel_cli(Some(
+            "/home/me/.cache/narel/server/bin/narel"
+        )));
+        assert!(invoked_as_narel_cli(Some(
+            r"C:\Users\me\.cache\narel\server\bin\narel.exe"
+        )));
         assert!(!invoked_as_narel_cli(Some("waku")));
         assert!(!invoked_as_narel_cli(Some("narel-daemon")));
         assert!(!invoked_as_narel_cli(Some("narel-daemon.exe")));
@@ -525,12 +522,7 @@ mod tests {
             OpenAction::Version
         );
         assert_eq!(
-            parse_open_arguments([
-                "--state-dir".into(),
-                "/tmp/state".into(),
-                ".".into(),
-            ])
-            .unwrap(),
+            parse_open_arguments(["--state-dir".into(), "/tmp/state".into(), ".".into(),]).unwrap(),
             OpenAction::Open {
                 state_dir: Some(PathBuf::from("/tmp/state")),
                 path: Some(".".into()),
@@ -554,10 +546,7 @@ mod tests {
         assert!(parse_open_arguments(["a".into(), "b".into()]).is_err());
 
         let cwd = Path::new(if cfg!(windows) { r"C:\work" } else { "/work" });
-        assert_eq!(
-            resolve_open_cli_path(".", Some(cwd)),
-            cwd.to_string_lossy()
-        );
+        assert_eq!(resolve_open_cli_path(".", Some(cwd)), cwd.to_string_lossy());
         assert_eq!(
             resolve_open_cli_path("sub/dir", Some(cwd)),
             cwd.join("sub/dir").to_string_lossy()

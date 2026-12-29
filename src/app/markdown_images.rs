@@ -67,7 +67,7 @@ impl gpui::Asset for HostImageAsset {
                     None => return Err(error.into()),
                 },
             };
-            let format = super::image_preview::image_format_for_name(&name)
+            let format = image_format_for_name(&name)
                 .or_else(|| sniff_format(&bytes))
                 .ok_or_else(|| anyhow::anyhow!("{name} is not an image"))?;
             Ok(gpui::Image::from_bytes(format, bytes).to_image_data(renderer)?)
@@ -130,6 +130,25 @@ fn read_host_file(workspace: &waku_client::WorkspaceClient, path: &str) -> anyho
         }
     }
     Ok(bytes)
+}
+
+pub(super) fn image_format_for_name(name: &str) -> Option<gpui::ImageFormat> {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some(gpui::ImageFormat::Png),
+        "jpg" | "jpeg" => Some(gpui::ImageFormat::Jpeg),
+        "webp" => Some(gpui::ImageFormat::Webp),
+        "gif" => Some(gpui::ImageFormat::Gif),
+        "svg" => Some(gpui::ImageFormat::Svg),
+        "bmp" => Some(gpui::ImageFormat::Bmp),
+        "tif" | "tiff" => Some(gpui::ImageFormat::Tiff),
+        "ico" => Some(gpui::ImageFormat::Ico),
+        "pnm" | "pbm" | "pgm" | "ppm" => Some(gpui::ImageFormat::Pnm),
+        _ => None,
+    }
 }
 
 /// The format of an image whose name does not say, from its magic bytes.

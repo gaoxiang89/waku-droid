@@ -118,7 +118,10 @@ pub fn ensure_cli_shim(state_dir: &Path, executable: &Path) -> anyhow::Result<Pa
             "#!/bin/sh\ndir=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && (pwd -W 2>/dev/null || pwd))\"\nexec \"$dir/{daemon_name}\" open --state-dir \"$dir\" \"$@\"\n"
         );
         for name in CLI_SHIM_NAMES {
-            write_shim_if_changed(&bin_dir.join(format!("{name}.cmd")), cmd_contents.as_bytes())?;
+            write_shim_if_changed(
+                &bin_dir.join(format!("{name}.cmd")),
+                cmd_contents.as_bytes(),
+            )?;
             write_shim_if_changed(&bin_dir.join(name), sh_contents.as_bytes())?;
         }
     }
@@ -249,7 +252,9 @@ fn write_shim_if_changed(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn parse_bridge_args(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<(PathBuf, bool, bool)> {
+fn parse_bridge_args(
+    arguments: impl IntoIterator<Item = String>,
+) -> anyhow::Result<(PathBuf, bool, bool)> {
     let mut state_dir = None;
     let mut replace_incompatible = false;
     let mut arguments = arguments.into_iter();
@@ -280,8 +285,7 @@ fn parse_bridge_args(arguments: impl IntoIterator<Item = String>) -> anyhow::Res
 
 fn default_shared_resident_state_path() -> Option<PathBuf> {
     if cfg!(debug_assertions)
-        || std::env::var_os(waku_core::persistence::DATA_DIRECTORY_ENV)
-            .is_some_and(|value| !value.is_empty())
+        || std::env::var_os(waku_core::DATA_DIRECTORY_ENV).is_some_and(|value| !value.is_empty())
     {
         return None;
     }
@@ -500,7 +504,11 @@ fn reusable_daemon(
         Err(error) => {
             let state_path = state_dir.join(STATE_FILE);
             if !state_file_claims_pid(&state_path, state.pid)
-                || wait_for_pid_exit(&waku_client::pid::is_alive, state.pid, Duration::from_secs(2))
+                || wait_for_pid_exit(
+                    &waku_client::pid::is_alive,
+                    state.pid,
+                    Duration::from_secs(2),
+                )
             {
                 if state_file_claims_pid(&state_path, state.pid) {
                     let _ = fs::remove_file(&state_path);
@@ -552,11 +560,6 @@ fn reusable_daemon_checked(
             uuid::Uuid::nil(),
             waku_protocol::Command::ListTerminals,
         );
-        let task_state_result = client.request(
-            uuid::Uuid::nil(),
-            uuid::Uuid::nil(),
-            waku_protocol::Command::LoadTaskState,
-        );
         client.disconnect();
         match terminals_result? {
             waku_protocol::ResponsePayload::Terminals { terminals }
@@ -566,15 +569,6 @@ fn reusable_daemon_checked(
             }
             waku_protocol::ResponsePayload::Terminals { .. } => {}
             _ => bail!("could not verify terminal sessions before daemon upgrade"),
-        }
-        match task_state_result? {
-            waku_protocol::ResponsePayload::TaskState { sessions, .. }
-                if sessions.iter().any(|session| session.is_busy()) =>
-            {
-                return Ok(Some(state));
-            }
-            waku_protocol::ResponsePayload::TaskState { .. } => {}
-            _ => bail!("could not verify task sessions before daemon upgrade"),
         }
         platform::terminate(state.pid);
         return Ok(None);
@@ -761,11 +755,11 @@ fn start_daemon(
     // A debug build would otherwise use the checkout path it was compiled
     // in, which on WSL is often the Windows host's own data via /mnt/c.
     if cfg!(debug_assertions)
-        && std::env::var_os(waku_core::persistence::DATA_DIRECTORY_ENV).is_none()
+        && std::env::var_os(waku_core::DATA_DIRECTORY_ENV).is_none()
         && let Some(data) = dirs::data_local_dir()
     {
         owned_envs.push((
-            OsStr::new(waku_core::persistence::DATA_DIRECTORY_ENV),
+            OsStr::new(waku_core::DATA_DIRECTORY_ENV),
             data.join(waku_protocol::identity::DATA_DIRECTORY_NAME)
                 .into_os_string(),
         ));
@@ -1171,7 +1165,8 @@ mod tests {
 
     #[test]
     fn ensure_cli_shim_installs_platform_cli_entrypoint() {
-        let dir = std::env::temp_dir().join(format!("narel-cli-shim-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("narel-cli-shim-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let exe_name = if cfg!(windows) {
             "narel-daemon.exe"
@@ -1200,7 +1195,9 @@ mod tests {
         {
             for name in ["narel"] {
                 let cmd = fs::read_to_string(bin_dir.join(format!("{name}.cmd"))).unwrap();
-                assert!(cmd.contains(r#""%~dp0..\narel-daemon.exe" open --state-dir "%~dp0.." %*"#));
+                assert!(
+                    cmd.contains(r#""%~dp0..\narel-daemon.exe" open --state-dir "%~dp0.." %*"#)
+                );
                 let sh = fs::read_to_string(bin_dir.join(name)).unwrap();
                 assert!(sh.starts_with("#!/bin/sh\n"));
                 assert!(!sh.contains('\r'));
@@ -1246,8 +1243,10 @@ mod tests {
 
     #[test]
     fn reusable_resident_daemon_reuses_and_mirrors_state() {
-        let root = std::env::temp_dir()
-            .join(format!("narel-resident-reuse-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "narel-resident-reuse-test-{}",
+            uuid::Uuid::new_v4()
+        ));
         let state_dir = root.join("bridge");
         let resident_path = root.join("resident-daemon.json");
         fs::create_dir_all(&state_dir).unwrap();
@@ -1265,9 +1264,11 @@ mod tests {
         write_state(&resident_path, &state).unwrap();
 
         // Real PID check rejects non-daemon processes cleanly.
-        assert!(reusable_resident_daemon(&resident_path, &state_dir, false)
-            .unwrap()
-            .is_none());
+        assert!(
+            reusable_resident_daemon(&resident_path, &state_dir, false)
+                .unwrap()
+                .is_none()
+        );
 
         // When the resident PID is verified as a daemon, bridge connects over loopback
         // and mirrors the state into `state_dir/daemon.json` for CLI lookups.
@@ -1312,7 +1313,10 @@ mod tests {
             .unwrap()
             .expect("resident daemon reuse should succeed");
         let after = fs::read(&resident_path).unwrap();
-        assert_eq!(before, after, "bridge must never overwrite resident-daemon.json");
+        assert_eq!(
+            before, after,
+            "bridge must never overwrite resident-daemon.json"
+        );
 
         drop(listener);
         let _ = fs::remove_dir_all(&root);
@@ -1338,7 +1342,10 @@ mod tests {
         fs::remove_file(bin.join("narel")).unwrap();
         fs::write(bin.join("narel"), b"#!/bin/sh\n").unwrap();
         assert!(!link_into_dir(&shim, &bin).unwrap());
-        assert_eq!(fs::read_to_string(bin.join("narel")).unwrap(), "#!/bin/sh\n");
+        assert_eq!(
+            fs::read_to_string(bin.join("narel")).unwrap(),
+            "#!/bin/sh\n"
+        );
 
         // Nor is a symlink this project did not stage.
         fs::remove_file(bin.join("narel")).unwrap();
@@ -1349,8 +1356,11 @@ mod tests {
 
         // A stale link into the Narel cache is refreshed.
         fs::remove_file(bin.join("narel")).unwrap();
-        std::os::unix::fs::symlink(root.join(".cache/narel/server/bin/narel"), bin.join("narel"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            root.join(".cache/narel/server/bin/narel"),
+            bin.join("narel"),
+        )
+        .unwrap();
         assert!(link_into_dir(&shim, &bin).unwrap());
         assert_eq!(fs::read_link(bin.join("narel")).unwrap(), shim);
 

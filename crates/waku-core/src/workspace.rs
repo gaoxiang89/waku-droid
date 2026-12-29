@@ -258,32 +258,6 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             }
             WorkspaceResult::Ack
         }
-        WorkspaceOperation::ListProjectFiles { root, cap } => WorkspaceResult::ProjectFiles {
-            entries: crate::composer_complete::list_project_files(&root, cap),
-        },
-        WorkspaceOperation::DiscoverSlashCommands {
-            provider,
-            project_root,
-            binary_override,
-            config_dir,
-        } => WorkspaceResult::SlashCommands {
-            commands: crate::composer_complete::discover_slash_commands_for_account(
-                provider,
-                &project_root,
-                binary_override.as_deref(),
-                config_dir.as_deref(),
-            ),
-        },
-        WorkspaceOperation::CreateProjectlessWorkspace { prompt } => {
-            WorkspaceResult::ProjectlessWorkspace {
-                cwd: crate::projectless::create_workspace(prompt.as_deref())?.cwd,
-            }
-        }
-        WorkspaceOperation::MigrateProjectlessWorkspace { path } => {
-            WorkspaceResult::ProjectlessWorkspace {
-                cwd: crate::projectless::migrate_workspace(&path)?.cwd,
-            }
-        }
         WorkspaceOperation::InspectBranches { cwd } => WorkspaceResult::Branches {
             snapshot: crate::git_branch::inspect(&cwd)?,
         },
@@ -298,30 +272,8 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
                 crate::git_branch::checkout(&cwd, &branch)?
             },
         },
-        WorkspaceOperation::CreateWorktree {
-            project_path,
-            project_id,
-            session_id,
-            prompt,
-            base_branch,
-        } => WorkspaceResult::WorktreeCreated {
-            worktree: crate::worktree::create(
-                &project_path,
-                project_id,
-                session_id,
-                &prompt,
-                base_branch.as_deref(),
-            )?,
-        },
         WorkspaceOperation::InspectCommit { cwd } => WorkspaceResult::CommitSnapshot {
             snapshot: crate::git_commit::inspect(&cwd)?,
-        },
-        WorkspaceOperation::GenerateCommitMessage {
-            cwd,
-            include_unstaged,
-            invocation,
-        } => WorkspaceResult::CommitMessage {
-            message: crate::git_commit::generate_message(&cwd, include_unstaged, &invocation)?,
         },
         WorkspaceOperation::Commit {
             cwd,
@@ -337,75 +289,6 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         }
         WorkspaceOperation::Push { cwd } => {
             crate::git_commit::push(&cwd)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::CaptureTurnStart {
-            cwd,
-            session_id,
-            turn_count,
-        } => {
-            crate::checkpoint::capture_turn_start(&cwd, session_id, turn_count)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::CaptureTurn {
-            cwd,
-            session_id,
-            turn_count,
-        } => WorkspaceResult::Checkpoint {
-            checkpoint: crate::checkpoint::capture_turn(&cwd, session_id, turn_count)?,
-        },
-        WorkspaceOperation::CaptureRef { cwd, git_ref } => {
-            crate::checkpoint::capture_ref(&cwd, &git_ref)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::RestoreRef { cwd, git_ref } => {
-            crate::checkpoint::restore_ref(&cwd, &git_ref)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::HasRef { cwd, git_ref } => WorkspaceResult::Bool {
-            value: crate::checkpoint::has_ref(&cwd, &git_ref),
-        },
-        WorkspaceOperation::SessionTurnRefs { cwd, session_id } => {
-            let mut turn_counts = crate::checkpoint::session_turn_refs(&cwd, session_id)
-                .into_iter()
-                .collect::<Vec<_>>();
-            turn_counts.sort_unstable();
-            WorkspaceResult::TurnRefs { turn_counts }
-        }
-        WorkspaceOperation::DeleteRef { cwd, git_ref } => {
-            crate::checkpoint::delete_ref(&cwd, &git_ref)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::DeleteTurnRefsAfter {
-            cwd,
-            session_id,
-            retained_turn_count,
-            previous_turn_count,
-        } => {
-            crate::checkpoint::delete_turn_refs_after(
-                &cwd,
-                session_id,
-                retained_turn_count,
-                previous_turn_count,
-            )?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::DeleteSessionRefs { cwd, session_id } => {
-            crate::checkpoint::delete_all_session_refs(&cwd, session_id)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::CopySessionRefs {
-            cwd,
-            source_session_id,
-            target_session_id,
-            through_turn_count,
-        } => {
-            crate::checkpoint::copy_session_refs(
-                &cwd,
-                source_session_id,
-                target_session_id,
-                through_turn_count,
-            )?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::CollectReviewDiff { cwd, source } => WorkspaceResult::ReviewDiff {
@@ -431,20 +314,6 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         WorkspaceOperation::RunGitGraphAction { cwd, action } => WorkspaceResult::Branches {
             snapshot: crate::git_graph_ops::run_action(&cwd, &action)?,
         },
-        WorkspaceOperation::ReadAntigravitySwarm {
-            session_id,
-            config_dir,
-        } => {
-            let resolved_config_dir = config_dir
-                .as_deref()
-                .and_then(crate::command_env::resolve_config_dir);
-            WorkspaceResult::AntigravitySwarm {
-                snapshot: crate::antigravity_swarm::read_swarm_snapshot_in(
-                    &session_id,
-                    resolved_config_dir.as_deref(),
-                )?,
-            }
-        }
     })
 }
 
@@ -575,14 +444,18 @@ fn write_text_file(path: &Path, content: &str, expected: Option<&str>) -> anyhow
     // Resolve symlinks to their target so atomic rename updates the target
     // rather than replacing the link itself.
     let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let parent = real
-        .parent()
-        .ok_or_else(|| anyhow!("cannot save file without a parent directory: {}", real.display()))?;
+    let parent = real.parent().ok_or_else(|| {
+        anyhow!(
+            "cannot save file without a parent directory: {}",
+            real.display()
+        )
+    })?;
     let temp = parent.join(format!(".narel-save-{}.tmp", uuid::Uuid::new_v4()));
 
     if let Err(error) = fs::write(&temp, content) {
         let _ = fs::remove_file(&temp);
-        return Err(error).with_context(|| format!("could not write temporary file {}", temp.display()));
+        return Err(error)
+            .with_context(|| format!("could not write temporary file {}", temp.display()));
     }
     if let Ok(metadata) = fs::metadata(&real) {
         let _ = fs::set_permissions(&temp, metadata.permissions());
@@ -777,8 +650,8 @@ fn commit_file_upload(
     if !is_upload_temp || temp.parent() != path.parent() {
         bail!("invalid upload temporary path");
     }
-    let temp_metadata =
-        fs::symlink_metadata(&temp).with_context(|| format!("could not open file {}", temp.display()))?;
+    let temp_metadata = fs::symlink_metadata(&temp)
+        .with_context(|| format!("could not open file {}", temp.display()))?;
     if !temp_metadata.file_type().is_file() {
         bail!("not a regular file: {}", temp.display());
     }
@@ -800,8 +673,7 @@ fn commit_file_upload(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    fs::rename(&temp, &path)
-        .with_context(|| format!("could not replace {}", path.display()))?;
+    fs::rename(&temp, &path).with_context(|| format!("could not replace {}", path.display()))?;
     Ok(())
 }
 
@@ -950,34 +822,13 @@ fn collect_review_diff(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<R
 fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<DiffRange> {
     let head = resolve(cwd, "HEAD").unwrap_or_else(|| EMPTY_TREE.to_owned());
     Ok(match source {
-        ReviewDiffSource::LastTurn {
-            session_id,
-            turn_count,
-            ..
-        } => {
-            if turn_count == 0 {
-                bail!("the first checkpoint is a baseline, not a completed turn");
-            }
-            let diff_base_ref = crate::checkpoint::turn_diff_base_ref(session_id, turn_count);
-            let start_ref = crate::checkpoint::turn_start_ref(session_id, turn_count);
-            let legacy_ref = crate::checkpoint::checkpoint_ref(session_id, turn_count - 1);
-            let to_ref = crate::checkpoint::checkpoint_ref(session_id, turn_count);
-            DiffRange {
-                from: resolve(cwd, &diff_base_ref)
-                    .or_else(|| resolve(cwd, &start_ref))
-                    .or_else(|| resolve(cwd, &legacy_ref))
-                    .ok_or_else(|| anyhow!("the turn's starting checkpoint is unavailable"))?,
-                to: resolve(cwd, &to_ref)
-                    .ok_or_else(|| anyhow!("the turn's ending checkpoint is unavailable"))?,
-            }
-        }
         ReviewDiffSource::Uncommitted => DiffRange {
             from: head,
-            to: crate::checkpoint::capture_worktree_commit(cwd)?,
+            to: crate::git_snapshot::capture_worktree_commit(cwd)?,
         },
         ReviewDiffSource::Unstaged => DiffRange {
             from: index_tree(cwd)?,
-            to: crate::checkpoint::capture_worktree_commit(cwd)?,
+            to: crate::git_snapshot::capture_worktree_commit(cwd)?,
         },
         ReviewDiffSource::Staged => DiffRange {
             from: head,
@@ -989,7 +840,7 @@ fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<Di
         },
         ReviewDiffSource::Branch => DiffRange {
             from: branch_base(cwd)?,
-            to: crate::checkpoint::capture_worktree_commit(cwd)?,
+            to: crate::git_snapshot::capture_worktree_commit(cwd)?,
         },
     })
 }
@@ -1616,94 +1467,6 @@ mod tests {
         );
         assert_eq!(numstat_summary(&uncommitted.numstat), (2, 3, 0));
         assert_eq!(numstat_summary(&branch.numstat), (2, 4, 1));
-        fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn last_turn_uses_captured_checkpoints_not_the_live_worktree() {
-        let root = repository();
-        let session_id = Uuid::new_v4();
-        crate::checkpoint::capture_turn(&root, session_id, 0).unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "fn baseline() {}\nfn from_turn() {}\n",
-        )
-        .unwrap();
-        crate::checkpoint::capture_turn(&root, session_id, 1).unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "fn baseline() {}\nfn from_turn() {}\nfn after_turn() {}\n",
-        )
-        .unwrap();
-
-        let data = collect(
-            &root,
-            ReviewDiffSource::LastTurn {
-                session_id,
-                turn_id: Uuid::new_v4(),
-                turn_count: 1,
-            },
-        );
-        assert_eq!(numstat_summary(&data.numstat), (1, 1, 0));
-        assert!(data.patch.contains("from_turn"));
-        assert!(!data.patch.contains("after_turn"));
-        fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn last_turn_review_uses_the_branch_aware_diff_base() {
-        let root = repository();
-        git_ok(&root, &["switch", "-c", "feature"]);
-        fs::write(root.join("feature-only.rs"), "fn feature() {}\n").unwrap();
-        git_ok(&root, &["add", "feature-only.rs"]);
-        git_ok(
-            &root,
-            &[
-                "-c",
-                "user.name=Waku Tests",
-                "-c",
-                "user.email=waku@example.com",
-                "commit",
-                "-m",
-                "feature baseline",
-            ],
-        );
-        git_ok(&root, &["switch", "main"]);
-        fs::write(root.join("main-only.rs"), "fn main_only() {}\n").unwrap();
-        git_ok(&root, &["add", "main-only.rs"]);
-        git_ok(
-            &root,
-            &[
-                "-c",
-                "user.name=Waku Tests",
-                "-c",
-                "user.email=waku@example.com",
-                "commit",
-                "-m",
-                "main baseline",
-            ],
-        );
-
-        let session_id = Uuid::new_v4();
-        crate::checkpoint::capture_turn_start(&root, session_id, 1).unwrap();
-        git_ok(&root, &["switch", "feature"]);
-        fs::write(
-            root.join("src/lib.rs"),
-            "fn baseline() {}\nfn from_turn() {}\n",
-        )
-        .unwrap();
-        crate::checkpoint::capture_turn(&root, session_id, 1).unwrap();
-
-        let data = collect(
-            &root,
-            ReviewDiffSource::LastTurn {
-                session_id,
-                turn_id: Uuid::new_v4(),
-                turn_count: 1,
-            },
-        );
-        assert_eq!(numstat_summary(&data.numstat), (1, 1, 0));
-        assert!(data.numstat.ends_with("\tsrc/lib.rs\n"));
         fs::remove_dir_all(root).ok();
     }
 
@@ -2549,7 +2312,10 @@ mod tests {
         })
         .unwrap_err()
         .to_string();
-        assert!(missing_err.contains(TEXT_FILE_CONFLICT_ERROR), "{missing_err}");
+        assert!(
+            missing_err.contains(TEXT_FILE_CONFLICT_ERROR),
+            "{missing_err}"
+        );
 
         // Non-UTF-8 file on disk with expected fingerprint is treated as a mismatch.
         fs::write(root.join("nonutf8.txt"), [0xff, 0xfe, b'a']).unwrap();
@@ -2561,7 +2327,10 @@ mod tests {
         })
         .unwrap_err()
         .to_string();
-        assert!(nonutf8_err.contains(TEXT_FILE_CONFLICT_ERROR), "{nonutf8_err}");
+        assert!(
+            nonutf8_err.contains(TEXT_FILE_CONFLICT_ERROR),
+            "{nonutf8_err}"
+        );
 
         // (c) None overwrites unconditionally.
         execute(WorkspaceOperation::WriteTextFile {
@@ -2577,7 +2346,12 @@ mod tests {
         let leftover_temps = fs::read_dir(&root)
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".narel-save-"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".narel-save-")
+            })
             .count();
         assert_eq!(leftover_temps, 0);
 

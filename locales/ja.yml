@@ -5,31 +5,21 @@ menu.check_for_updates: アップデートを確認…
 menu.settings: 設定…
 menu.quit: "%{app} を終了"
 menu.file: ファイル
-menu.new_task: 新規タスク
 menu.new_project: 新規プロジェクト…
 menu.edit: 編集
 menu.undo: 取り消す
 menu.redo: やり直す
 menu.cut: カット
 menu.copy: コピー
-menu.add_to_composer: 入力欄に追加
 menu.paste: ペースト
 menu.select_all: すべてを選択
 menu.view: 表示
 menu.command_palette: コマンドパレット…
 menu.toggle_sidebar: サイドバーの表示を切り替える
 menu.toggle_right_panel: 右パネルの表示を切り替える
-menu.toggle_bottom_panel: 下パネルの表示を切り替える
-menu.toggle_bottom_panel_maximize: 下パネルの最大化を切り替え
-menu.toggle_chat_split: チャットを分割表示
-menu.focus_left_chat_pane: 左のチャットペインにフォーカス
-menu.focus_right_chat_pane: 右のチャットペインにフォーカス
-menu.swap_chat_panes: 左右のチャットペインを入れ替え
-menu.close_chat_pane: 現在のチャットペインを閉じる
+menu.toggle_bottom_panel: メインターミナルにフォーカス
+menu.toggle_bottom_panel_maximize: メインターミナルの最大化を切り替え
 menu.new_terminal: 新規ターミナル
-menu.focus_composer: 入力欄にフォーカスを移動
-menu.toggle_model_picker: モデル選択の表示を切り替える
-menu.toggle_usage_panel: 使用状況パネルの表示を切り替える
 menu.window: ウインドウ
 menu.toggle_fps_counter: FPS カウンターの表示を切り替える
 menu.close_window: ウインドウを閉じる
@@ -44,57 +34,10 @@ updater.update_available: 新しいバージョンが利用可能です。イン
 updater.up_to_date: Narel は最新です
 updater.failed: "アップデートに失敗しました：%{error}"
 
-command_palette.placeholder: タスクを検索、またはコマンドを実行…
-command_palette.resume_placeholder: ターミナルセッションを検索…
-command_palette.resume_provider_placeholder: プロバイダーを選択…
-command_palette.suggested: おすすめ
-command_palette.tasks: タスク
-command_palette.sessions: ターミナルセッション
-command_palette.providers: プロバイダー
-command_palette.commands: コマンド
-command_palette.settings: 設定
-command_palette.files: ファイル
-command_palette.new_task: 新規タスク
-command_palette.resume: 再開…
-command_palette.change_provider: プロバイダーを変更
-command_palette.current_provider: 現在のプロバイダー
-command_palette.open_project: プロジェクトを開く…
-command_palette.choose_model: モデルを選択…
-command_palette.copy_task_id: タスク ID をコピー
-command_palette.copy_agent_cli_thread_id: エージェント CLI スレッド ID をコピー
-command_palette.task_id_copied: タスク ID をコピーしました
-command_palette.agent_cli_thread_id_copied: エージェント CLI スレッド ID をコピーしました
-command_palette.collapse_sidebar_groups: サイドバーのすべてのグループを折りたたむ
+command_palette.placeholder: プロジェクトを検索、またはコマンドを実行…
 command_palette.show_sidebar: サイドバーを表示
 command_palette.hide_sidebar: サイドバーを隠す
-command_palette.show_right_panel: 右パネルを表示
-command_palette.hide_right_panel: 右パネルを隠す
-command_palette.show_bottom_panel: 下パネルを表示
-command_palette.hide_bottom_panel: 下パネルを隠す
-command_palette.maximize_bottom_panel: 下パネルを最大化
-command_palette.restore_bottom_panel: 下パネルを元のサイズに戻す
-command_palette.split_chat: チャットを分割
-command_palette.close_chat_split: チャット分割を閉じる
-command_palette.focus_other_chat_pane: もう一方のチャットペインに切り替え
-command_palette.swap_chat_panes: 左右のチャットペインを入れ替え
-command_palette.close_chat_pane: フォーカス中のチャットペインを閉じる
-command_palette.in_split: 分割中
-command_palette.new_terminal: 新規ターミナル
-command_palette.toggle_files: ファイルパネルを切り替え
-command_palette.toggle_git_graph: Git Graph パネルを切り替え
-command_palette.toggle_swarm: Swarm パネルを切り替え
-command_palette.current: 現在
-command_palette.you: あなた
-command_palette.agent: エージェント
-command_palette.no_results: 一致するタスクやコマンドはありません
-command_palette.no_results_hint: タスク名、メッセージ、プロジェクト、設定、コマンドで検索してください
-command_palette.no_matching_providers: 一致するプロバイダーはありません
-command_palette.loading_sessions: ターミナルセッションを読み込み中…
-command_palette.no_resume_sessions: 再開できるターミナルセッションはありません
-command_palette.no_resume_sessions_hint: Narel にすでにあるセッションは表示されません。エージェント CLI でセッションを開始して、もう一度お試しください。
-command_palette.could_not_load_sessions: ターミナルセッションを読み込めませんでした
-command_palette.loading_selected_session: 会話を読み込み中…
-command_palette.resume_failed: "セッションを再開できませんでした：%{error}"
+command_palette.no_results: 一致するプロジェクトやコマンドはありません
 
 language.title: 言語
 language.system: システム
@@ -102,18 +45,10 @@ language.description: Narel 全体で使用する言語を選択します
 
 settings.general: 一般
 settings.appearance: 外観
-settings.providers: プロバイダー
-settings.usage: 使用状況
 settings.daemon: デーモン
-settings.computer_use: コンピュータ操作
-settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー アップデート 自動 バージョン 数学 数式 math latex ワークスペース モード ターミナル 優先 terminal mode chat コピー 選択 クリップボード copy select clipboard
+settings.general_keywords: 一般 アップデート 自動 バージョン markdown 数学 数式 math latex ターミナル コピー 選択 クリップボード terminal copy select clipboard
 settings.appearance_keywords: 外観 テーマ システム ライト ダーク 言語 英語 中国語 簡体字 日本語 フォント サイズ 文字 エディタ
-settings.providers_keywords: プロバイダー エージェント モデル CLI バージョン インストール 検出 antigravity agy gemini claude codex cursor opencode amp grok pi kimi droid factory
-settings.skills: スキル
-settings.skills_keywords: スキル ライブラリ エージェント 無効 有効 削除 antigravity agy gemini claude codex cursor opencode pi amp 共有
-settings.usage_keywords: 使用状況 トークン コスト 支出 キャッシュ 日別 グラフ モデル 内訳 履歴 antigravity agy gemini claude codex
 settings.daemon_keywords: デーモン サーバー リモート ウェブ ネットワーク 公開 オリジン トークン ポート websocket
-settings.computer_use_keywords: コンピュータ 操作 画面収録 アクセシビリティ アプリ 制御 codex
 settings.back: 戻る
 settings.search: 設定を検索
 daemon.expose_title: 管理対象デーモンを公開
@@ -132,17 +67,15 @@ daemon.allowed_origins_placeholder: https://waku.example.com, http://localhost:3
 daemon.apply: 適用
 daemon.restarting: 再起動中…
 daemon.credentials_title: 接続情報
-daemon.credentials_description: Narel Web に入力してください。URL にはこのマシンのローカルネットワーク用ホスト名が使われます。
+daemon.credentials_description: この WebSocket URL とトークンを使って、ローカルネットワーク経由でデーモンに接続します。
 daemon.websocket_url: WebSocket URL
 daemon.token: トークン
 daemon.reveal_token: トークンを表示
 daemon.hide_token: トークンを隠す
 daemon.regenerate_token: 再生成
-daemon.security_warning: このトークンは、このマシン上のタスク、ファイル、Git、添付ファイル、コーディングエージェントへの完全なアクセス権を持ちます。プライベートネットワーク外では信頼できる TLS プロキシ経由で WSS を使用してください。
+daemon.security_warning: このトークンは、このマシンのターミナル、ファイル、Git への完全なアクセス権を付与します。プライベートネットワーク外では信頼できる TLS プロキシ経由で WSS を使用してください。
 daemon.external_title: 外部デーモン
 daemon.external_description: このデスクトップは Narel の外部で管理されているデーモンに接続しています。リスナー、ブラウザオリジン、トークンは接続先ホストで設定してください。
-daemon.web_external_description: Narel Web はブラウザの外部で管理されているデーモンに接続します。リスナー、ブラウザオリジン、トークンは接続先ホストで設定してください。
-daemon.web_connection_description: このブラウザがデーモンを起動または停止することはありません。
 daemon.not_configured: 未設定
 daemon.status: 状態
 daemon.disconnect: 接続を解除
@@ -155,56 +88,24 @@ daemon.phase_connected: 接続済み
 daemon.phase_error: エラー
 daemon.invalid_port: 1 から 65535 のポートを入力してください
 daemon.invalid_settings: デーモン設定が無効です：%{error}
-daemon.stop_active_tasks: デーモンのアクセス設定を変更する前に実行中のタスクを停止してください
 daemon.settings_applied: デーモンのアクセス設定を更新しました
 daemon.restart_failed: デーモンを再起動できませんでした：%{error}
 daemon.url_copied: WebSocket URL をコピーしました
 daemon.token_copied: デーモントークンをコピーしました
-web.connect_title: Narel デーモンに接続
-web.connect_description: デスクトップアプリの「設定 → デーモン」に表示されるリモートリスナー URL とトークンを入力してください。
-web.token_placeholder: デーモンアクセストークン
-web.remember_device: このデバイスに保存
-web.remember_device_description: 保存しない場合、ブラウザセッションの終了時に認証情報が消去されます。
-web.connect: 接続
-web.connecting: 接続中…
-web.security_warning: ブラウザはこの WebSocket にのみトークンを送信します。プライベートネットワーク外では信頼できる TLS プロキシ経由で WSS を使用してください。
-web.starting: Narel を起動中…
-web.starting_label: Narel を起動中
-web.start_failed_label: Narel を起動できませんでした
-web.load_failed: Narel を読み込めませんでした
-web.try_again: もう一度試す
-web.daemon_connection_closed: デーモンとの接続が閉じられました
-web.daemon_not_configured: デーモンが設定されていません
-web.error_daemon_url_required: デーモン URL を入力してください
-web.error_daemon_url_invalid: 有効な ws:// または wss:// のデーモン URL を入力してください
-web.error_daemon_url_scheme: デーモン URL には ws:// または wss:// を使用してください
-web.error_daemon_url_host: デーモン URL にはホストが必要で、認証情報は含められません
-web.error_secure_websocket_required: 安全な Narel Web ページからは wss:// でのみ接続できます
-web.error_daemon_token_required: デーモントークンを入力してください
 settings.theme: テーマ
 settings.theme_description: システム、ライト、ダークのいずれかのテーマを選択します
 settings.ui_font_size: UI のフォントサイズ
-settings.ui_font_size_description: インターフェース全体とメッセージの文字サイズ
+settings.ui_font_size_description: インターフェース全体の文字サイズ
 settings.code_font_size: コードのフォントサイズ
-settings.code_font_size_description: ファイルエディタ、差分表示、コードブロック、ツール出力の文字サイズ
+settings.code_font_size_description: ファイルエディタ、差分表示、コードブロックの文字サイズ
 settings.render_math: 数式を描画
 settings.render_math_description: Markdown の数式を整形して表示します。オフにすると LaTeX ソースを表示します。
 settings.terminal_copy_on_select: ターミナルの選択を自動コピー
 settings.terminal_copy_on_select_description: ターミナルでマウス選択したテキストを自動的にクリップボードへコピーします。
-settings.workspace_mode: ワークスペースモード
-settings.workspace_mode_description: 既定の開き方を選びます。チャットで開くか、ターミナルを主画面にして未使用のプロバイダーと使用量の探索を遅らせます
-settings.workspace_mode_chat: チャット（デフォルト）
-settings.workspace_mode_terminal_first: ターミナル優先
-settings.switch_to_chat_mode: チャットモードに切り替え
-settings.switch_to_terminal_first_mode: ターミナル優先モードに切り替え
-settings.show_chat: チャットを表示
-settings.show_terminal: ターミナルを表示
 settings.theme_system: システム
 settings.theme_light: ライト
 settings.theme_dark: ダーク
 
-input.do_anything: 何でも依頼できます…
-input.search_models: モデルを検索…
 input.search_branches: ブランチを検索
 input.search_projects: プロジェクトを検索
 input.new_branch_name: 新しいブランチ名
@@ -218,13 +119,9 @@ common.checking: 確認中…
 common.refresh: 更新
 common.recheck: 再確認
 common.reset: リセット
-common.revoke: 許可を解除
 common.retry: 再試行
 common.creating: 作成中…
 
-settings.local_by_default: デフォルトでローカルに保存
-settings.local_by_default_description: プロジェクト、会話、設定はこのコンピュータに保存されます
-settings.local_by_default_web_description: プロジェクト、会話、添付ファイルは接続先デーモンのホストに保存されます。Narel Web の設定はこのブラウザに保存されます。
 settings.automatic_updates: 自動アップデート
 settings.automatic_updates_description: バックグラウンドで新しいバージョンを確認し、インストールを案内します
 settings.check_for_updates: アップデートを確認
@@ -234,503 +131,42 @@ settings.about_provenance: egoist/waku のコミュニティフォーク、GPL-3
 settings.about_local_daemon: このコンピューターのデーモン
 settings.about_host_daemon: "%{host} のデーモン"
 
-providers.coding_agents: コーディングエージェント
-providers.description: Narel はこのコンピュータにインストールされたエージェントの CLI を使用します。各エージェントの CLI をインストールするかログインしてから、更新してください
-providers.web_description: Narel はデーモンホストにインストールされたエージェント CLI を使用します。各エージェントの CLI をインストールするかログインしてから、更新してください
-providers.check_failed: "%{command} を確認できませんでした：%{error}"
-providers.show_settings: "%{provider} の設定を表示"
-providers.hide_settings: "%{provider} の設定を隠す"
-providers.enable: "%{provider} を有効にする"
-providers.disable: "%{provider} を無効にする"
-providers.disabled_for_new_tasks: 新規タスクでは無効
-providers.model_count_one: "%{count} 個のモデル"
-providers.model_count_many: "%{count} 個のモデル"
-providers.not_detected_as: PATH 上に %{command} が見つかりません
-providers.using_override: PATH の自動検出ではなく %{path} を使用しています
-providers.invalid_override: このパスには実行可能なファイルがありません。空欄にすると PATH から自動検出します
-providers.detected_at: "%{path} で検出されました"
-providers.detected_as: "%{command} として検出されました"
-providers.searches_path: Narel は PATH で %{command} を検出できませんでした
-providers.binary_path: 実行ファイルのパス
-providers.binary_path_description: Narel が %{provider} の起動に使用する実行ファイルです。Return キーで適用します。空欄にすると PATH から自動検出します
-providers.checked_just_now: たった今確認済み
-providers.checked_minutes_ago: "%{count} 分前に確認済み"
-providers.checked_hours_ago: "%{count} 時間前に確認済み"
-providers.accounts: アカウント
-providers.accounts_description: "%{provider} ごとに別の設定ディレクトリを追加し、個人用・仕事用・チーム用のログインを切り替えられます"
-providers.default_account: デフォルト
-providers.default_account_hint: "%{path} を使用"
-providers.add_account: アカウントを追加
-providers.edit_account: アカウントを編集
-providers.account_name: 名前
-providers.account_name_placeholder: 例：仕事用
-providers.account_config_dir: 設定ディレクトリ
-providers.account_config_dir_placeholder: "例：%{path}"
-providers.account_browse_dir: 参照…
-providers.account_save: 保存
-providers.account_cancel: キャンセル
-providers.account_remove: アカウントを削除
-providers.account_copy_login: ログインコマンドをコピー
-providers.account_login_copied: ログインコマンドをクリップボードにコピーしました
-providers.account_error_empty_name: アカウント名を入力してください
-providers.account_error_empty_dir: 個別の設定ディレクトリを入力してください
-providers.account_error_default_dir: デフォルトの %{path} とは別のディレクトリを指定してください
-providers.account_error_duplicate_dir: 別の %{provider} アカウントがすでにこのディレクトリを使用しています
-
-computer_use.allow_apps: Narel にアプリの操作を許可
-computer_use.availability: コンピュータ操作は Codex、OpenCode、Grok、Pi で利用できます
-computer_use.desktop_access: デスクトップのアクセス権
-computer_use.windows_access_description: 現在の Windows デスクトップセッションでアプリを操作します。管理者権限で実行中のアプリやセキュリティで保護されたデスクトップへのアクセスは Windows により制限される場合があります。
-computer_use.linux_access_description: 現在の Linux デスクトップセッションでアプリを操作します。画面の取得と入力の対応状況は、コンポジターとアクセシビリティサービスによって異なります。
-computer_use.macos_access: macOS のアクセス権
-computer_use.helper_access: Narel の分離された操作ヘルパー %{helper} にアクセスを許可してください
-computer_use.screen_recording: 画面収録
-computer_use.screen_recording_description: 許可されたアプリのウインドウのみを取り込みます
-computer_use.accessibility: アクセシビリティ
-computer_use.accessibility_description: 承認後にポインタとキーボードのイベントを送信します
-computer_use.always_allowed_apps: 常に許可するアプリ
-computer_use.always_allowed_apps_description: Narel はこれらの許可をアプリの Bundle ID と署名チームに紐付けます
-computer_use.no_always_allowed_apps: 常に許可されているアプリはありません。タスクごとの許可はメモリにのみ保持されます
-computer_use.access_granted: アクセス許可済み
-computer_use.grant_access: アクセスを許可
-computer_use.permission_check_failed: コンピュータ操作の権限を確認できませんでした
-
 common.settings: 設定
 common.copy: コピー
 common.remove: 削除
 common.rename: 名前を変更
 
-session.new_task: 新規タスク
-
-sidebar.search: 検索
-sidebar.pin: タスクをピン留め
-sidebar.unpin: ピン留めを解除
-sidebar.pinned: ピン留め済み
-sidebar.open_in_split: 分割ビューで開く
-sidebar.open_in_split_shortcut: "%{modifier}+クリック"
-sidebar.split_left: 左ペインに表示中
-sidebar.split_left_focused: 左ペインに表示中（フォーカス中）
-sidebar.split_right: 右ペインに表示中
-sidebar.split_right_focused: 右ペインに表示中（フォーカス中）
 project.options: ワークスペースのオプション
-project.archive: ワークスペースをアーカイブ
-project.restore: ワークスペースを復元
-project.archived: ワークスペースをアーカイブしました。ファイルと会話履歴は保持されます。
-project.archived_workspaces: アーカイブ済みワークスペース
-project.no_archived: アーカイブ済みワークスペースはありません
-project.delete: ワークスペースを削除
-project.delete_confirm_title: ワークスペースを削除しますか？
-project.delete_confirm_message: 「%{title}」とすべての Narel 会話履歴および下書き（アーカイブ済みタスクを含む）を削除しますか？この操作は元に戻せません。ディスク上のプロジェクトファイルとプロバイダーの履歴は保持されます。リモートワークスペースの削除はそのホストに接続しているすべてのクライアントに適用されます。
-project.deleted: ワークスペースと Narel 会話履歴を削除しました。プロジェクトファイルは保持されます。
+project.delete: プロジェクトを削除
+project.delete_confirm_title: プロジェクトを削除しますか？
+project.delete_confirm_message: 「%{title}」をサイドバーとこのホストのプロジェクト一覧から削除しますか？ディスク上のファイルは削除されません。
 project.delete_failed: "ワークスペースを削除できませんでした：%{error}"
-project.remove_busy: アーカイブまたは削除する前に、実行中のタスクを停止してください。
-sidebar.archive: タスクをアーカイブ
-sidebar.unarchive: タスクを復元
-sidebar.archived: アーカイブ済み
-sidebar.archived_toast: タスクをアーカイブしました
-sidebar.restored_toast: タスクを復元しました
-sidebar.show_archived: アーカイブ済みタスクを表示
-sidebar.show_active_tasks: アクティブなタスクに戻る
-sidebar.delete_task: タスクを削除
-sidebar.delete_confirm_title: タスクを削除しますか？
-sidebar.delete_confirm_message: 「%{title}」を削除しますか？セッション履歴と下書きは完全に削除されます。ワークスペース内のファイルは削除されません。
-sidebar.options: サイドバーオプション
-sidebar.ordering: 並び順
-sidebar.ordering_newest: 新しい順
-sidebar.ordering_oldest: 古い順
-sidebar.show_more: もっと見る
-sidebar.working: 作業中 · %{elapsed}
 sidebar.just_now: たった今
 sidebar.minutes_ago: "%{count} 分前"
 sidebar.hours_ago: "%{count} 時間前"
 sidebar.days_ago: "%{count} 日前"
-sidebar.unknown_project: 不明なプロジェクト
-sidebar.close: サイドバーを閉じる
-sidebar.hide: サイドバーを隠す
-sidebar.open: サイドバーを開く
-sidebar.tasks: タスク
-sidebar.add_project: リモートプロジェクトを追加
-sidebar.resize: サイドバーの幅を変更
-sidebar.status_working: 作業中
-sidebar.status_waiting: 待機中
-sidebar.status_background: バックグラウンドタスク待ち
-sidebar.status_failed: 失敗
 
 project.new_project: 新規プロジェクト…
-project.no_project: プロジェクトを使用しない
-project.no_project_name: プロジェクトなし
 project.none_found: プロジェクトが見つかりません
 project.choose_project: プロジェクトを選択
 project.default_folder: デフォルトフォルダ
 project.project_lower: プロジェクト
-project.without_a_project: プロジェクトなし
 project.your_project: あなたのプロジェクト
 
 onboarding.open_project_to_begin: プロジェクトを開いて始めましょう
-onboarding.description: Narel は選択したフォルダでコーディングエージェントを実行します。コード、タスク、履歴はこのコンピュータに保存されます
-onboarding.remote_description: "Narel は選択したフォルダでコーディングエージェントを実行します。コード、タスク、履歴は %{host} に保存されます"
-onboarding.web_description: デーモンホスト上のパスを選ぶか、プロジェクトなしで開始してください。
-onboarding.open_project_folder: プロジェクトフォルダを開く…
-onboarding.what_should_we_build: 何を作りましょうか？
-onboarding.what_should_we_build_in: ""
-onboarding.question_mark: " で何を作りましょうか？"
+onboarding.description: このコンピューターや接続先のホストで、ターミナルの操作、ファイルの管理、Git 履歴の確認ができます。
 
 common.copied: コピーしました
-common.copy_message: メッセージをコピー
-common.copy_message_title: メッセージをコピー
 common.copy_selection: 選択範囲をコピー
-common.copy_to_composer: 入力欄にコピー
 common.copy_code: コードをコピー
 common.show_diagram_source: ソースを表示
 common.show_diagram: 図を表示
 common.diagram_render_failed: この図を描画できませんでした。
 common.copy_expression: 数式をコピー
 common.cancel: キャンセル
-common.send: 送信
-
-session.fork_task: タスクをフォーク
-session.fork_task_title: タスクをフォーク
-session.forking_task: タスクをフォーク中…
-session.forking_task_title: タスクをフォーク中…
-session.revert_to_here: ここまで戻す
-session.revert_to_here_title: ここまで戻す
-session.reverting_message: メッセージを戻しています…
-session.reverting_message_title: メッセージを戻しています…
-session.agent_switch_carried_one: "%{provider} に切り替えました。以前の 1 ターンはコンテキストとして引き継がれます。"
-session.agent_switch_carried_many: "%{provider} に切り替えました。以前の %{count} ターンはコンテキストとして引き継がれます。"
-session.agent_switch_resumed: "%{provider} に戻しました。そのエージェント自身の会話を再開します。"
-session.handoff_notice_one: "%{provider} が引き継ぎます。%{agents} による以前の 1 ターンをコンテキストとして渡しました。ツールの状態と推論は含まれません。"
-session.handoff_notice_many: "%{provider} が引き継ぎます。%{agents} による以前の %{count} ターンをコンテキストとして渡しました。ツールの状態と推論は含まれません。"
-session.handoff_notice_resumed_one: "%{provider} に戻り、自身の会話を再開します。未確認の 1 ターンをコンテキストとして渡しました。"
-session.handoff_notice_resumed_many: "%{provider} に戻り、自身の会話を再開します。未確認の %{count} ターンをコンテキストとして渡しました。"
-session.handoff_notice_omitted_one: 以前の 1 ターンはこのモデルのコンテキストウィンドウに収まらないため、アプリ内に残しました。
-session.handoff_notice_omitted_many: 以前の %{count} ターンはこのモデルのコンテキストウィンドウに収まらないため、アプリ内に残しました。
-
-time.yesterday_at: 昨日 %{time}
-time.weekday_at: "%{weekday} %{time}"
-time.date_at: "%{month}月%{day}日 %{time}"
-time.full_date_at: "%{year}年%{month}月%{day}日 %{time}"
-time.monday: 月曜日
-time.tuesday: 火曜日
-time.wednesday: 水曜日
-time.thursday: 木曜日
-time.friday: 金曜日
-time.saturday: 土曜日
-time.sunday: 日曜日
-
-activity.count: "%{activity} %{count} 件"
-activity.running: 実行中：%{activities}
-activity.detail: アクティビティの詳細
-activity.named_content: "%{name} の内容"
-activity.ran: 実行済み：%{activities}
-activity.failed_count: "失敗 %{count} 件"
-activity.more_count: "他 %{count} 件"
-activity.show_earlier: "以前の %{count} 件"
-activity.action_think: 思考
-activity.action_run: 実行
-activity.action_edit: 編集
-activity.action_read: 読み込み
-activity.action_search: 検索
-activity.action_list: 一覧
-activity.action_plan: 計画
-activity.action_compact: 圧縮
-activity.action_use: 使用
-activity.ask_questions: 質問する
-activity.arguments: 引数
-activity.tool_name: ツール
-activity.mcp_server: MCP サーバー
-activity.output: 出力
-activity.image_output: 画像出力
-activity.open_file: ファイルを開く
-activity.search_for: "%{query} を検索"
-activity.searched_web: ウェブを検索しました
-activity.open_url: "%{url} を開く"
-activity.opened_web_page: ウェブページを開きました
-activity.find_in_url: "%{url} で %{pattern} を検索"
-activity.find_on_page: ページ内で %{pattern} を検索
-activity.search_within_url: "%{url} 内を検索"
-activity.searched_within_page: ウェブページ内を検索しました
-activity.browsed_page: "%{count} ページを閲覧しました"
-activity.browsed_pages: "%{count} ページを閲覧しました"
-activity.browsed_web: ウェブを閲覧しました
-activity.exit_code: "終了コード：%{code}"
-activity.output_with_exit_code: "%{output}\n\n終了コード：%{code}"
-activity.run_command: コマンドを実行
-activity.running_named_command: "%{command} を実行中"
-activity.ran_named_command: "%{command} を実行しました"
-activity.named_command_failed: "コマンドの実行に失敗しました：%{command}"
-activity.running_described_command: "コマンドを実行中：%{description}"
-activity.ran_described_command: "コマンドを実行しました：%{description}"
-activity.described_command_failed: "コマンドの実行に失敗しました：%{description}"
-activity.running_command: コマンドを実行中
-activity.ran_command: コマンドを実行しました
-activity.command_failed: コマンドの実行に失敗しました
-activity.edit_file: ファイルを編集
-activity.write_file: ファイルに書き込む
-activity.editing_named_file: "%{file} を編集中"
-activity.edited_named_file: "%{file} を編集しました"
-activity.edit_failed_named_file: "%{file} の編集に失敗しました"
-activity.editing_files: ファイルを編集中
-activity.edited_files: ファイルを編集しました
-activity.edit_failed: ファイルの編集に失敗しました
-activity.file_count: "%{count} 個のファイル"
-activity.read_file: ファイルを読み込む
-activity.reading_named_file: "%{file} を読み込み中"
-activity.read_named_file: "%{file} を読み込みました"
-activity.read_named_file_failed: "%{file} の読み込みに失敗しました"
-activity.reading_file: ファイルを読み込み中
-activity.read_file_completed: ファイルを読み込みました
-activity.read_file_failed: ファイルの読み込みに失敗しました
-activity.search_files: ファイルを検索
-activity.find_files: ファイルを探す
-activity.searching_files_for: "ファイル内で %{query} を検索中"
-activity.searched_files_for: "ファイル内で %{query} を検索しました"
-activity.file_search_failed_for: "ファイル内での %{query} の検索に失敗しました"
-activity.searching_files: ファイルを検索中
-activity.searched_files: ファイルを検索しました
-activity.file_search_failed: ファイルの検索に失敗しました
-activity.list_files: ファイル一覧を表示
-activity.listing_files_in: "%{directory} のファイル一覧を取得中"
-activity.listed_files_in: "%{directory} のファイル一覧を取得しました"
-activity.file_list_failed_in: "%{directory} のファイル一覧の取得に失敗しました"
-activity.listing_files: ファイル一覧を取得中
-activity.listed_files: ファイル一覧を取得しました
-activity.file_list_failed: ファイル一覧の取得に失敗しました
-activity.searching_web_for: "ウェブで %{query} を検索中"
-activity.searched_web_for: "ウェブで %{query} を検索しました"
-activity.web_search_failed_for: "ウェブでの %{query} の検索に失敗しました"
-activity.searching_web: ウェブを検索中
-activity.searched_the_web: ウェブを検索しました
-activity.web_search_failed: ウェブ検索に失敗しました
-activity.updating_plan: プランを更新中
-activity.updated_plan: プランを更新しました
-activity.plan_update_failed: プランの更新に失敗しました
-activity.activity: アクティビティ
-activity.tool: ツール
-activity.plan_updated: プランを更新しました
-activity.compacting_context: コンテキストを圧縮しています
-activity.compacted_context: コンテキストを圧縮しました
-activity.compaction_failed: コンテキストの圧縮に失敗しました
-activity.provider_retrying: リクエストを再試行しています
-activity.provider_service_waiting: "%{provider} サービスを待機しています"
-activity.provider_service_reconnected: "%{provider} サービスに再接続しました"
-activity.background_shell: バックグラウンドシェル
-activity.output_truncated: "\n\n… 出力は省略されました"
-activity.thought: 思考
-activity.thoughts: 思考
-activity.command: コマンド
-activity.command_detail: コマンド
-activity.commands: コマンド
-activity.file_edit: ファイル編集
-activity.file_edits: ファイル編集
-activity.file_read: ファイル読み込み
-activity.file_reads: ファイル読み込み
-activity.file_search: ファイル検索
-activity.file_searches: ファイル検索
-activity.file_list: ファイル一覧
-activity.file_lists: ファイル一覧
-activity.search: 検索
-activity.searches: 検索
-activity.plan_step: プランのステップ
-activity.plan_steps: プランのステップ
-activity.tool_call: ツール呼び出し
-activity.tool_calls: ツール呼び出し
-activity.compaction: 回のコンテキスト圧縮
-activity.compactions: 回のコンテキスト圧縮
-
-mode.supervised: 監督モード
-mode.auto_accept_edits: 編集を自動承認
-mode.auto: 自動
-mode.full_access: フルアクセス
-mode.supervised_description: コマンドの実行とファイル変更の前に確認します
-mode.auto_accept_edits_description: 編集は自動承認し、その他の操作は事前に確認します
-mode.auto_description: 通常の操作は AI レビュアーが承認し、リスクのある操作は事前に確認します
-mode.auto_description_antigravity: Antigravity が通常の操作を自動承認し、リスクのある操作は事前に確認します
-mode.auto_description_droid: 通常のローカル開発操作を自動承認し、リスクのある操作や外部操作は事前に確認します
-mode.full_access_description: 確認なしでコマンドの実行と編集を許可します
-
-agent_preset.standard: 標準モード
-agent_preset.code: コードモード
-agent_preset.minimal: ミニマルモード
-agent_preset.creator: クリエイターモード
-agent_preset.standard_description: ファイル編集、シェル、ファイルと Web の検索、スキル、プランニング、ゴール、サブエージェント、ワークフローを備えた完全なコーディングエージェントです。
-agent_preset.code_description: 標準モードの全機能に加え、Code Mode SDK を通じてツールを提供し、モデルが複数の操作を一つの TypeScript プログラムにまとめられます。
-agent_preset.minimal_description: 永続 bash と str_replace_editor の二つだけを使うコーディングエージェントです。
-agent_preset.creator_description: カスタムエージェントプリセットの作成向けです。標準モードの全機能に加え、ランタイム検査、プラグイン実験、プリセット作成ガイドを備えます。
-agent_preset.custom: カスタム
-agent_preset.no_description: 説明はありません。
-
-computer_use.allow_for_task: このタスクで許可
-computer_use.always_allow_app: このアプリを常に許可
-computer_use.allow_control: Narel に「%{app}」の操作を許可しますか？
-computer_use.screenshot_shared: このウインドウのスクリーンショットが、使用中の Codex モデルと共有されます
-computer_use.sensitive_action: この操作ではテキストの入力やキー操作が行われる可能性があります
-computer_use.bundle_id: "Bundle ID：%{id}"
-computer_use.no_bundle_id: このアプリには Bundle ID がないため、常に許可することはできません
-computer_use.stopped: 停止しました
-computer_use.controlling: 操作中
-computer_use.captured: キャプチャ済み
-computer_use.preparing_preview: プレビューを準備中…
-
-common.deny: 拒否
-
-permission.allow_once: 1 回だけ許可
-permission.allow_for_session: このセッションで許可
-permission.always_allow: 常に許可
-permission.a_tool: ツール
-permission.run_a_tool: ツールを実行
-permission.run_a_tool_lower: ツールを実行
-permission.blocked_path: "ブロックされたパス：%{path}"
-permission.agent_wants_to_run: エージェントが %{tool} を実行しようとしています
-permission.run_tool: "%{tool} を実行しますか？"
-permission.allow_named_permission: "%{permission} を許可しますか？"
-permission.agent_asks_for_named_permission: エージェントが %{permission} の権限を求めています
-permission.agent_asks_for_permission: エージェントが権限を求めています
-permission.agent_wants_to: エージェントが次の操作を実行しようとしています：%{action}
 
 common.close: 閉じる
 common.default: デフォルト
-
-composer.no_providers: 送信するにはプロバイダーをインストールするか有効にしてください
-models.none_found: モデルが見つかりません
-models.favorite_hint: モデルにスターを付けると、ここに固定できます
-models.loading: モデルを読み込み中…
-models.none_reported: このプロバイダーにモデルがありません
-models.discovery_failed: モデルを読み込めませんでした：%{error}
-models.no_providers: プロバイダーなし
-models.no_providers_title: 利用できるプロバイダーがありません
-models.no_providers_description: エージェント CLI をインストールするか、プロバイダー設定で再度有効にしてください。
-models.open_provider_settings: プロバイダー設定を開く
-models.choose: モデルを選択
-models.favorites: お気に入り
-models.add_favorite: お気に入りに追加
-models.remove_favorite: お気に入りから削除
-models.standard: 標準
-models.reasoning: 推論レベル
-models.service_tier: サービスティア
-models.context_window: コンテキストウィンドウ
-
-model_option.none: なし
-model_option.minimal: 最小
-model_option.low: 低
-model_option.medium: 中
-model_option.high: 高
-model_option.extra_high: 非常に高い
-model_option.max: 最大
-model_option.ultra: 超高
-model_option.ultracode: Ultracode
-model_option.context_200k: 200K
-model_option.context_1m: 1M
-model_option.auto: 自動
-model_option.fast: 高速
-model_option.amp_fast_description: 使用量が増える代わりに、Amp の高速な処理階層を使用します
-model_option.fast_description: 使用量が増える代わりに、応答を高速化します
-
-command_scope.project: プロジェクト
-command_scope.user: ユーザー
-command_scope.skill: スキル
-command_scope.builtin: 組み込み
-command_scope.waku: narel
-
-skills.search: スキルを検索…
-skills.count_one: 1 個のスキル
-skills.count_many: "%{count} 個のスキル"
-skills.count_disabled: "無効 %{count} 件"
-skills.filter_caption: "%{total} 件中 %{shown} 件を表示"
-skills.scanning: スキルフォルダをスキャン中…
-skills.no_match: 検索に一致するスキルはありません
-skills.section_user: ユーザー
-skills.source_shared: 共有
-skills.scope_user_detail: すべてのプロジェクトで利用可能
-skills.scope_in_project: "%{project} 内"
-skills.filter_all: すべてのスキル
-skills.select_placeholder: スキルを選択
-skills.detail_invoke: 呼び出し
-skills.detail_location: 場所
-skills.detail_contents: 内容
-skills.detail_updated: 更新日時
-skills.no_description: 説明なし
-skills.disabled_badge: 無効
-skills.file_count_one: 補助ファイル 1 件
-skills.file_count_many: "補助ファイル %{count} 件"
-skills.updated_just_now: たった今
-skills.updated_minutes: "%{count} 分前"
-skills.updated_hours: "%{count} 時間前"
-skills.updated_days: "%{count} 日前"
-skills.allowed_tools: ツール
-skills.duplicate_one: 同名のスキルが他の 1 か所にもあります — 最も限定的な場所にあるスキルが優先されます
-skills.duplicate_many: "同名のスキルが他の %{count} か所にもあります — 最も限定的な場所にあるスキルが優先されます"
-skills.open_file: SKILL.md を開く
-skills.reveal: ファイルマネージャーで表示
-skills.copy_path: パスをコピー
-skills.path_copied: パスをコピーしました
-skills.delete: 削除
-skills.confirm_delete: 削除を確認
-skills.deleted_toast: "「%{name}」をゴミ箱に移動しました"
-skills.delete_failed: "スキルを削除できませんでした：%{error}"
-skills.toggle_failed: "スキルを更新できませんでした：%{error}"
-skills.empty_title: スキルはまだありません
-skills.empty_description: スキルは SKILL.md を含むフォルダです。デプロイ手順やレビューチェックリストのように、どのエージェントでも読み込める再利用可能な指示をまとめられます。Claude Code、Codex、その他のエージェント向けにインストールされたスキルがここに表示され、/name で呼び出せます。
-skills.library: スキルライブラリ
-skills.details: スキルの詳細
-skills.section_user_skills: ユーザースキル
-skills.enable_named: "%{name} を有効にする"
-skills.disable_named: "%{name} を無効にする"
-
-commands.fast_description: 高速モードを切り替え
-commands.fast_enabled: 高速モードを有効にしました
-commands.fast_disabled: 高速モードを無効にしました
-commands.goal_description: このタスクが継続して追求するゴールを設定
-commands.resume_description: ターミナルのエージェントセッションを再開
-goal.title: ゴール
-goal.objective_placeholder: このタスクは何を目指し続けるべきですか？
-goal.set: ゴールを設定
-goal.save: ゴールを保存
-goal.replace: ゴールを置き換え
-goal.replace_notice: 保存すると現在のゴールを置き換え、進捗をやり直します。
-goal.pause: ゴールを一時停止
-goal.resume: ゴールを再開
-goal.clear: ゴールをクリア
-goal.status_active: 進行中
-goal.status_paused: 一時停止中
-goal.status_stalled: 停滞中
-goal.status_usage_limited: 使用量上限
-goal.status_budget_limited: 予算切れ
-goal.status_complete: 完了
-goal.chip_active: ゴールを追求中
-goal.chip_paused: ゴール一時停止中
-goal.chip_stalled: ゴール停滞中
-goal.chip_usage_limited: ゴールが使用量上限に到達
-goal.chip_budget_limited: ゴール未達
-goal.chip_complete: ゴール達成
-goal.set_notice: "ゴールを設定: %{objective}"
-goal.usage_tokens: "%{used} / %{budget} トークン"
-goal.usage_tokens_unbudgeted: "%{used} トークン"
-composer.edit_in_composer: 入力欄で編集
-composer.steer: 指示を追加
-composer.remove_followup: キューから削除
-user_input.other_placeholder: 別の回答を入力
-user_input.back: 戻る
-user_input.next: 次へ
-user_input.submit: 送信
-user_input.progress: "%{current} / %{total}"
-user_input.yes: はい
-user_input.no: いいえ
-composer.preparing_task: タスクを準備中…
-composer.queue_followup: フォローアップとしてキューに追加（⏎）
-composer.message: メッセージ
-composer.queue_placeholder: フォローアップを追加…
-composer.prompt_placeholder: Narel に作業を依頼…
-composer.attach_daemon: デーモンホストからファイルまたはフォルダを添付
-composer.attach_daemon_title: デーモンホストから添付
-composer.stop: 停止
-composer.stop_confirm: もう一度 Escape を押すと停止します
-composer.steer_current: 現在のターンに指示を追加
-composer.starting_agent: エージェントを起動中…
-composer.suggestions: 入力候補
-composer.loading_suggestions: 入力候補を読み込み中…
-composer.remove_attachment: "%{name} を削除"
-composer.queued_message_actions: フォローアップの操作
 
 branches.detached_head: Detached HEAD
 branches.search_project: "%{project} のブランチを検索"
@@ -755,119 +191,16 @@ terminal.paste_files_skipped: "一部の項目をリモートターミナルに�
 terminal.paste_too_large: "クリップボードのテキストが大きすぎるためターミナルに貼り付けられません（上限 16 MB）"
 
 project.add_project: プロジェクトを追加
-errors.remote_project_picker: デーモンホスト上のプロジェクトを追加するにはリモートパス選択が必要ですが、まだ利用できません
 
-session.stopped: 停止しました
-session.turn_completed: ターンが完了しました
-session.turn_waiting_background: バックグラウンドタスクを待っています
-transcript.waiting_background: バックグラウンドタスクを待っています
-session.stopped_before_response: エージェントは回答を返す前に停止しました
-session.codex_exited_before_response: Codex app-server は回答を返す前に終了しました
-session.steer_rejected: エージェントに追加の指示を送れませんでした（%{error}）。メッセージはフォローアップとしてキューに追加されました
-session.steer_rejected_plain: エージェントに追加の指示を送れませんでした。メッセージはフォローアップとしてキューに追加されました
-session.agent_ran_out_of_context: このターンでエージェントのコンテキストが不足しました
-session.agent_declined_turn: エージェントはこのターンを辞退しました
-session.agent_stopped_reason: "エージェントが停止しました：%{reason}"
-
-errors.open_session: "そのタスクを開けませんでした：%{error}"
-errors.create_projectless_task: "~/.narel/projects 内にタスクを作成できませんでした：%{error}"
-errors.save_projectless_migration: "プロジェクトなしタスクの移行を保存できませんでした：%{error}"
-errors.move_projectless_task: "以前のルート直下のプロジェクトなしタスクを ~/.narel/projects 内に移動できませんでした：%{error}"
 errors.remote_host_path: このパスはデーモンホスト上にあるため、デスクトップアプリでは開けません
 errors.change_branch: "ブランチを変更できませんでした：%{error}"
-errors.capture_pre_turn_checkpoint: "ターン開始前のチェックポイントを取得できませんでした：%{error}"
-errors.capture_turn_checkpoint: "ターンのチェックポイントを取得できませんでした：%{error}"
 errors.save_local_state: "ローカルの状態を保存できませんでした：%{error}"
 errors.save_remote_settings: "%{name} の設定を保存できませんでした：%{error}"
-errors.task_project_not_found: タスクのプロジェクトが見つかりませんでした
-errors.provider_native_session_unavailable: "%{provider} のネイティブセッションは利用できません"
-errors.provider_native_thread_unavailable: "%{provider} のネイティブスレッドは利用できません"
-errors.provider_native_cursor_unavailable: "%{provider} のネイティブセッションカーソルは利用できません"
-errors.provider_native_thread_cursor_unavailable: "%{provider} のネイティブスレッドカーソルは利用できません"
-errors.provider_waku_task_unavailable: "%{provider} の Narel タスクは利用できません"
-errors.provider_not_installed: "%{provider} はインストールされていません"
-errors.provider_not_found: "%{provider} はインストールされていないか、見つかりませんでした"
-errors.claude_fork_checkpoint_missing: Claude からフォーク用チェックポイントが返されませんでした
-errors.claude_turn_checkpoint_unavailable: "そのターンの Claude ネイティブチェックポイントは利用できません：%{error}"
-errors.provider_session_file_unavailable: "%{provider} のネイティブセッションファイルは利用できません"
-errors.provider_turn_branching_unsupported: "%{provider} は特定のターンでの巻き戻しや分岐ができません"
-errors.fork_task: "タスクをフォークできませんでした：%{error}"
-errors.create_rewind_snapshot: "巻き戻し用の安全スナップショットを作成できませんでした：%{error}"
-errors.restore_checkpoint: "チェックポイントを復元できませんでした：%{error}"
-errors.restore_checkpoint_and_safety: "チェックポイントの復元に失敗し（%{error}）、安全スナップショットの復元にも失敗しました（%{restore_error}）。復旧用 ref は %{safety_ref} に保持されています"
-errors.rollback_rejected_workspace_restored: "プロバイダーがロールバックを拒否したため、ワークスペースを復元しました：%{error}"
-errors.rollback_and_safety_failed: "プロバイダーのロールバックに失敗し（%{error}）、安全スナップショットも復元できませんでした（%{restore_error}）。復旧用 ref は %{safety_ref} に保持されています"
-errors.no_session_selected: タスクが選択されていません
-errors.session_not_found: タスクが見つかりません
-errors.task_not_found: タスクが見つかりません
-errors.task_not_loaded: このタスクは読み込まれていません
-errors.task_already_forking: このタスクはすでにフォーク中です
-errors.task_already_rewinding: このタスクはすでに巻き戻し中です
-errors.no_live_runtime: このタスクには実行中のエージェントがありません
 errors.unexpected_daemon_response: "デーモンから %{expected} が返るはずでしたが、%{actual} を受信しました"
 errors.daemon_disconnected: Narel デーモンに接続されていません
 errors.path_outside_workspace: このパスはデーモンホスト上の現在のワークスペース外にあります
-errors.rename_task: "タスクの名前を変更できませんでした：%{error}"
-errors.remove_task: "タスクを削除できませんでした：%{error}"
-errors.save_draft: "下書きを保存できませんでした：%{error}"
-errors.rewind_task: "タスクを巻き戻せませんでした：%{error}"
 errors.project_not_found: プロジェクトが見つかりません
-errors.prepare_task_project_not_found: タスクを準備できませんでした：プロジェクトが見つかりません
-errors.store_pasted_image: "ペーストした画像を添付できませんでした：%{error}"
 errors.create_worktree: "ワークツリーを作成できませんでした：%{error}"
-errors.prepared_runtime_unavailable: 準備したエージェントランタイムは利用できません
-errors.start_agent: "エージェントを起動できませんでした：%{error}"
-errors.provider_no_active_turn: "%{provider} には指示を追加できる実行中のターンがありません"
-errors.provider_transport_write: "%{provider} の通信への書き込みに失敗しました：%{error}"
-errors.provider_transport_write_short: "%{provider} の通信への書き込みに失敗しました"
-errors.provider_transport_read: "%{provider} の通信の読み込みに失敗しました：%{error}"
-errors.provider_invalid_json: "%{provider} から無効な JSON が送信されました：%{error}"
-errors.provider_exited: "%{provider} が %{status} で終了しました"
-errors.provider_rpc_exited: "%{provider} RPC が %{status} で終了しました"
-errors.read_provider_exit_status: "%{provider} の終了ステータスを読み取れませんでした：%{error}"
-errors.initialize_provider: "%{provider} を初期化できませんでした：%{error}"
-errors.provider_no_session_id: "%{provider} からセッション ID が返されませんでした"
-errors.provider_rejected_prompt_detail: "%{provider} がプロンプトを拒否しました：%{error}"
-errors.stop_provider: "%{provider} を停止できませんでした：%{error}"
-errors.switch_provider_model: "%{provider} のモデルを切り替えられませんでした：%{error}"
-errors.change_provider_thinking: "%{provider} の思考レベルを変更できませんでした：%{error}"
-errors.open_provider_session: "%{provider} のセッションを開けませんでした：%{error}"
-errors.select_model: "モデルを選択できませんでした：%{error}"
-errors.antigravity_quota: "この期間の Antigravity 利用枠に達しました。"
-errors.antigravity_turn_failed: "Antigravity はエラーのためこのターンを停止しました。"
-errors.set_session_option: "セッション設定を変更できませんでした：%{error}"
-errors.read_provider_event_stream: "%{provider} のイベントストリームを読み取れませんでした：%{error}"
-errors.answer_provider_permission: "%{provider} の権限リクエストに回答できませんでした：%{error}"
-errors.answer_provider_question: "%{provider} の質問に回答できませんでした：%{error}"
-errors.initialize_codex_app_server: Codex app-server を初期化できませんでした
-errors.register_computer_use_skill: Narel のコンピュータ操作スキルを Codex に登録できませんでした
-errors.codex_thread_open_incomplete: Codex はスレッドを開く処理を完了しませんでした
-errors.codex_goals_unsupported: このバージョンの Codex はスレッドゴールに対応していません
-errors.provider_receive_prompt: "%{provider} はプロンプトを受信できませんでした"
-errors.provider_start_turn: "%{provider} はターンを開始できませんでした"
-errors.provider_rejected_steer: "%{provider} が追加の指示を拒否しました：%{error}"
-errors.provider_stopped_receiving: "%{provider} はメッセージの受信を停止しました"
-errors.provider_initialize_session: "%{provider} はこのセッションを初期化できませんでした"
-errors.provider_rejected_prompt: "%{provider} は実行前にプロンプトを拒否しました"
-errors.provider_complete_turn: "%{provider} はこのターンを完了できませんでした"
-errors.provider_reported_error: "%{provider} からエラーが報告されました"
-
-session.response_unavailable: その回答は利用できなくなりました
-session.response_cannot_fork: その回答からは現在タスクをフォークできません
-session.response_fork_in_progress: フォーク元のタスクを削除する前に、タスクのフォークが完了するまでお待ちください
-session.response_cannot_copy: その回答を新しいタスクにコピーできませんでした
-session.forked_with_checkpoint_warning: "タスクをフォークしましたが、一部の Git チェックポイントをコピーできませんでした：%{error}"
-session.forked_from_response: この回答からタスクをフォークしました
-session.message_not_editable: そのメッセージは現在編集できません
-session.edited_message_empty: 編集したメッセージを空にはできません
-session.message_unavailable: そのメッセージは利用できなくなりました
-session.select_before_rewind: 会話を巻き戻す前にタスクを選択してください
-session.stop_before_rewind: 会話を巻き戻す前に現在のターンを停止してください
-session.provider_cannot_rewind: "%{provider} はまだネイティブの会話を安全にロールバックできません"
-session.pre_turn_checkpoint_missing: メッセージのターン開始前の Git チェックポイントがありません
-session.rewind_title: "%{title}（巻き戻し）"
-session.rewound: タスクをターン %{turn} の前まで巻き戻しました
-session.rewound_with_stale_refs: "タスクをターン %{turn} の前まで巻き戻しましたが、古い ref が残っています：%{error}"
 
 right_panel.browser: ブラウザ
 right_panel.terminal: ターミナル
@@ -1025,7 +358,7 @@ git_graph.next_match: 次の一致 (Enter)
 git_graph.prev_match: 前の一致 (Shift+Enter)
 git_graph.resize_graph_hint: ドラッグでグラフ幅を調整 · ダブルクリックで自動調整
 git_graph.merge_badge: マージ
-bottom_panel.toggle: 下パネルの表示を切り替える
+bottom_panel.toggle: メインターミナルにフォーカス
 bottom_panel.resize: 下パネルの高さを変更
 bottom_panel.new_terminal: 新規ターミナル
 bottom_panel.split_right: ターミナルを左右に分割
@@ -1033,16 +366,8 @@ bottom_panel.split_down: ターミナルを上下に分割
 bottom_panel.close_pane: 分割ペインを閉じる
 bottom_panel.tabs: ターミナルタブ
 bottom_panel.close_tab: "%{title} を閉じる"
-bottom_panel.maximize: 下パネルを最大化
-bottom_panel.restore: 下パネルを元のサイズに戻す
-chat_split.toggle: チャットを分割
-chat_split.close_pane: ペインを閉じる
-chat_split.already_new_task: まずこのタスクを開始するか、サイドバーから別のタスクを分割ビューで開いてください。
-chat_split.focus_pane: このペインにフォーカス
-chat_split.switch_pane: 非表示のペインに切り替え
-chat_split.resize: ドラッグでサイズ変更・ダブルクリックで均等に分割
-chat_split.swap_panes: 左右のペインを入れ替え
-chat_split.status_working: タスク実行中
+bottom_panel.maximize: メインターミナルを最大化
+bottom_panel.restore: メインターミナルを元のサイズに戻す
 
 open_in.open: "プロジェクトを %{app} で開く"
 open_in.choose: プロジェクトを開くアプリを選択…
@@ -1051,62 +376,26 @@ notifications.title: 通知
 notifications.count: "%{count} 件の通知"
 notifications.clear: 履歴をクリア
 notifications.empty: 通知はありません
-notifications.more: "他 %{count} 件"
 
 environment.title: 環境
 environment.changes: 変更
 environment.commit_or_push: コミットまたはプッシュ
 environment.compare_branch: ブランチを比較
 
-commit.message_placeholder: コミットメッセージ（空欄の場合は自動生成）…
+commit.message_placeholder: コミットメッセージ…
+commit.message_required: コミットメッセージを入力してください
 commit.message: コミットメッセージ
 commit.include_unstaged: ステージしていない変更を含める
 commit.commit: コミット
 commit.commit_and_push: コミットしてプッシュ
 commit.push: プッシュ
-commit.generating_message: コミットメッセージを生成中…
 commit.committing: コミット中…
 commit.committing_and_pushing: コミットしてプッシュ中…
 commit.pushing: プッシュ中…
-commit.no_task: コミットできるタスクがありません
-commit.no_workspace: このタスクにはワークスペースがありません
 commit.no_changes: コミットする変更はありません
-commit.agent_unavailable: 現在のエージェント CLI を利用できないため、コミットメッセージを生成できません
 commit.committed: 変更をコミットしました
 commit.committed_and_pushed: 変更をコミットしてプッシュしました
 commit.pushed: 変更をプッシュしました
-
-background.title: バックグラウンド
-background.description: エージェントが起動したプロセスとサブエージェントを確認します
-background.process: プロセス
-background.monitor: モニター
-background.subagent: サブエージェント
-background.no_work: バックグラウンドの作業はありません
-background.no_work_description: 長時間実行されるコマンドとサブエージェントがここに表示されます。
-background.view: 表示
-background.stop: 停止
-background.stop_named: "%{name} を停止"
-background.stop_all: すべて停止
-background.stop_not_running: プロセスはすでに停止しています。
-background.output: 出力
-background.no_output: まだ出力はありません
-background.command: コマンド
-background.prompt: プロンプト
-background.cwd: 作業ディレクトリ
-background.role: ロール
-background.model: モデル
-background.latest_update: 最新の更新
-background.exit_code: 終了コード
-background.output_truncated: 以前の出力は省略されました
-background.status.starting: 起動中
-background.status.running: 実行中
-background.status.monitoring: 監視中
-background.status.stopping: 停止中
-background.status.completed: 完了
-background.status.failed: 失敗
-background.status.stopped: 停止
-background.status.lost: 切断
-background.unavailable: このバックグラウンド処理は利用できなくなりました。
 
 files.unsaved_changes: 未保存の変更があります — %{shortcut} で保存
 files.no_project_open: プロジェクトが開かれていません
@@ -1163,38 +452,6 @@ files.file_unavailable: ファイルを利用できません
 files.loading_editor: エディタを読み込み中
 files.preparing_editor: エディタを準備中…
 files.preparing_syntax: シンタックスハイライトを準備しています。
-file_picker.open_project: プロジェクトを開く
-file_picker.attach: 添付
-file_picker.daemon_folders: デーモンのフォルダ
-file_picker.daemon_items: デーモンのファイルとフォルダ
-file_picker.choose_project_folder: デーモンからプロジェクトフォルダを選択
-file_picker.attach_from_daemon: デーモンからファイルまたはフォルダを添付
-file_picker.daemon_disconnected: デーモンに接続されていません
-file_picker.locations: 場所
-file_picker.home: ホーム
-file_picker.file_system: ファイルシステム
-file_picker.back: 戻る
-file_picker.forward: 進む
-file_picker.enclosing_folder: 親フォルダ
-file_picker.filter_folder: このフォルダを絞り込む
-file_picker.filter: 絞り込み
-file_picker.refresh: 更新
-file_picker.name: 名前
-file_picker.kind: 種類
-file_picker.loading_folder: フォルダを読み込み中…
-file_picker.no_matching_items: 一致する項目はありません
-file_picker.empty_folder: このフォルダは空です
-file_picker.folders: フォルダ
-file_picker.files: ファイル
-file_picker.selected_folder: 選択したフォルダ
-file_picker.selected_item: 選択した項目
-file_picker.none: なし
-file_picker.opening: 開いています…
-file_picker.attaching: 添付しています…
-file_picker.open: 開く
-file_picker.folder: フォルダ
-file_picker.file: ファイル
-file_picker.typed_file: "%{type} ファイル"
 
 diff.no_changes: 変更はありません
 diff.no_changes_description: このソースにはレビューするファイル変更がありません
@@ -1203,8 +460,6 @@ diff.view_as_tree: ツリーとして表示
 diff.view_as_list: リストとして表示
 diff.collapse_all: すべてのフォルダを折りたたむ
 diff.expand_all: すべてのフォルダを展開
-diff.source_last_turn: 前回のターン
-diff.source_turn: ターン %{turn}
 diff.source_uncommitted: 未コミット
 diff.source_unstaged: 未ステージ
 diff.source_staged: ステージ済み
@@ -1231,7 +486,7 @@ diff.status_deleted: 削除
 diff.rows_hidden_one: 残り 1 行 · レビューを開くと変更全体を読めます
 diff.rows_hidden: "残り %{count} 行 · レビューを開くと変更全体を読めます"
 terminal.transport_failed: ターミナル転送に失敗しました
-terminal.no_workspace_description: ターミナルを開く前にタスクを選択してください。
+terminal.no_workspace_description: ターミナルを開く前にプロジェクトを選択してください。
 terminal.needs_attention: ターミナルが対応を待っています
 terminal.process_exited: プロセスが終了しました
 terminal.command_finished: コマンドが完了しました
@@ -1264,180 +519,13 @@ find.toggle_replace: 置換欄の表示を切り替える
 common.dismiss_notification: 通知を閉じる
 common.reveal_in_finder: ファイルマネージャーで表示
 
-attachments.close_preview: 画像プレビューを閉じる
-attachments.open_preview: "%{name} を開く"
-attachments.preview_unavailable: 画像を表示できません
-
 common.copy_named: "%{name} をコピー"
 
-transcript.worked: 完了
-transcript.worked_for: 作業時間 %{duration}
-transcript.you_stopped_after: "%{duration} 後にタスクを停止しました"
-transcript.working_for: 作業中 · %{duration}
-transcript.token_rate: "~%{rate} tok/s"
-transcript.thinking: 思考中
-transcript.thought_for: 思考時間 %{duration}
-transcript.changed_file: "%{count} 個のファイルを変更"
-transcript.changed_files: "%{count} 個のファイルを変更"
-transcript.review_changes: レビュー
-transcript.show_more_files: "さらに %{count} 個のファイルを表示"
-transcript.show_fewer_files: 表示するファイルを減らす
-transcript.showing_first_files: "%{total} 個中、先頭 %{count} 個を表示"
-transcript.scroll_to_bottom: 一番下へスクロール
-transcript.conversation_turns: 会話ターン
-transcript.turn_label: "ターン %{number}：%{prompt}"
-transcript.edit_message: メッセージを編集
-transcript.show_more: すべて表示
-transcript.show_less: 折りたたむ
-
-duration.second: "%{count} 秒"
-duration.seconds: "%{count} 秒"
-duration.minute: "%{count} 分"
-duration.minutes: "%{count} 分"
-duration.hour: "%{count} 時間"
-duration.hours: "%{count} 時間"
-duration.seconds_short: "%{count}秒"
-duration.minutes_short: "%{count}分"
-duration.hours_short: "%{count}時間"
-duration.two_units: "%{first} %{second}"
-
-usage.scan_summary: "%{scanned} 件の会話記録をスキャン（対象期間外 %{skipped} 件）· 使用量レコード %{records} 件 · %{seconds} 秒"
-usage.daily: 日別
-usage.monthly: 月別
-usage.projects: プロジェクト
-usage.scanning: プロバイダーの会話記録をスキャン中…
-usage.rescan: プロバイダーの会話記録を再スキャン
-usage.range: "%{start}〜%{end}"
-usage.full_api_rate_note: "* API の通常料金で請求された場合"
-usage.sessions_summary: "%{count} セッションの入力、キャッシュ読み込み、出力の合計"
-usage.raw_token_cost: 元のトークンコスト
-usage.processed_tokens_upper: 処理済みトークン
-usage.cost_share: "コストの %{share} · %{tokens} トークン"
-usage.token_share: "トークンの %{share} · %{cost}"
-usage.no_activity_window: この期間のアクティビティはありません
-usage.cost_upper: コスト
-usage.tokens_upper: トークン
-usage.daily_cost: 日別コスト
-usage.daily_processed_tokens: 日別の処理済みトークン
-usage.model_upper: モデル
-usage.day_upper: 日付
-usage.breakdown: 内訳
-usage.no_projects_match: フィルタに一致するプロジェクトはありません
-usage.by_project: プロジェクト別
-usage.projects_caption: "%{projects} · %{tokens} トークン · %{sessions}"
-usage.projects_shown: "%{projects} 件中 %{shown} 件を表示"
-usage.percent_of_cost: "コストの %{share}"
-usage.token_count: "%{count} トークン"
-usage.last_active: 最終利用 %{date}
-usage.show_models: "%{models} の支出詳細を表示"
-usage.other_sessions: その他のセッション
-usage.rates_unavailable: モデルの料金を取得できないため、料金表が読み込まれるまでコストは未算出として表示されます
-usage.total: 合計
-usage.processed_tokens: 処理済みトークン
-usage.per_active_day: "アクティブな 1 日あたり %{count}"
-usage.cached_input: キャッシュ済み入力
-usage.observed_input_share: "実測入力の %{share}"
-usage.uncached_input: キャッシュなしの入力
-usage.cache_writes: "キャッシュ書き込み %{count}"
-usage.output: 出力
-usage.includes_reasoning: "うち推論 %{count}"
-usage.cache_savings: キャッシュによる節約
-usage.raw_cost_multiple: "元のトークンコストの %{multiple} 倍"
-usage.vs_full_input_rates: 通常の入力料金との比較
-usage.model: モデル
-usage.cost: コスト
-usage.share: 割合
-usage.tokens: トークン
-usage.day: 日付
-usage.cost_quality: コストの信頼度
-usage.provider_reported: プロバイダー報告値
-usage.model_priced: モデル料金から算出
-usage.unpriced: 未算出
-usage.no_activity_12_months: 過去 12 か月間のアクティビティはありません
-usage.last_12_months: 過去 12 か月
-usage.so_far: 現在まで
-usage.no_activity: アクティビティなし
-usage.models_by_spend: "%{models} · 支出順"
-usage.tokens_and_sessions: "%{tokens} トークン · %{sessions}"
-usage.month_caption: "%{tokens} トークン · %{sessions} · %{days}"
-usage.last_7_days: 過去 7 日間
-usage.last_30_days: 過去 30 日間
-usage.last_90_days: 過去 90 日間
-usage.this_month: 今月
-usage.last_month: 先月
-usage.custom: カスタム
-usage.project_one: "%{count} 個のプロジェクト"
-usage.project_many: "%{count} 個のプロジェクト"
-usage.session_one: "%{count} 件のセッション"
-usage.session_many: "%{count} 件のセッション"
-usage.model_one: "%{count} 個のモデル"
-usage.model_many: "%{count} 個のモデル"
-usage.active_day_one: "アクティブ %{count} 日"
-usage.active_day_many: "アクティブ %{count} 日"
-usage.filter_projects: プロジェクトを絞り込む…
-usage.chart_description: "Claude Code、Codex、Antigravity の日別 %{metric}。"
-usage.refresh_failed: "使用状況の更新に失敗しました：%{error}"
-usage.context_used: コンテキストウインドウを %{percent}% 使用（%{shortcut}）
-usage.shortcut: 使用状況（%{shortcut}）
-usage.context_window: コンテキストウインドウ
-usage.plan_limits: プランの使用量上限
-usage.plan_limits_named: プランの使用量上限 · %{plan}
-usage.open_account_settings: アカウントの使用状況設定を開く
-usage.unavailable: 利用不可 — %{error}
-usage.check_manually: 使用量を確認
-usage.manual_probe_hint: バックグラウンドでの CLI 呼び出しを避けるため、手動で確認します。
-usage.usage_limit: 使用量の上限
-usage.hour_limit: "%{count} 時間の上限"
-usage.day_limit: "%{count} 日間の上限"
-usage.weekly_limit: 週間の上限
-usage.daily_limit: 1 日の上限
-usage.monthly_limit: 月間の上限
-usage.limit_suffix: の上限
-usage.scoped_limit: "%{period} · %{name}"
-usage.weekly_all_models: 週間 · すべてのモデル
-usage.weekly_model: 週間 · %{model}
-usage.resets_soon: まもなくリセット
-usage.resets_in_minutes: "%{count} 分後にリセット"
-usage.resets_in_hours: "%{count} 時間後にリセット"
-usage.resets_in_hours_minutes: "%{hours} 時間 %{minutes} 分後にリセット"
-usage.resets_date: "%{date} にリセット"
-
-usage_error.signin_cannot_read: "%{provider} のログイン情報では使用量を取得できません（HTTP %{status}）。%{provider} でタスクを 1 回実行すると更新されます"
-usage_error.rate_limited: 使用量 API は現在レート制限されています
-usage_error.http_status: 使用量 API から HTTP %{status} が返されました
-usage_error.invalid_json: 使用量 API から無効な JSON が返されました
-usage_error.no_home_directory: ホームディレクトリが見つかりません
-usage_error.read_file: "%{path} を読み込めませんでした"
-usage_error.codex_auth_invalid: Codex の auth.json は有効な JSON ではありません
-usage_error.codex_access_token_missing: Codex の auth.json にアクセストークンがありません。`codex login` を実行してください
-usage_error.opencode_go_key_rejected: OpenCode Go API キーでは使用量を取得できません（HTTP %{status}）。OpenCode Go に再接続してください
-usage_error.opencode_go_not_entitled: OpenCode Go の使用量には有効な OpenCode Go サブスクリプションが必要です
-usage_error.no_rate_limit_windows: 使用量 API からレート制限期間が返されませんでした
-usage_error.start_grok_probe: "`grok agent stdio` を起動できませんでした"
-usage_error.grok_stdin_unavailable: Grok の標準入力を利用できません
-usage_error.grok_stdout_unavailable: Grok の標準出力を利用できません
-usage_error.start_grok_reader: Grok のプローブリーダーを起動できませんでした
-usage_error.grok_billing_timeout: Grok は時間内に課金リクエストへ応答しませんでした
-usage_error.grok_answered: "Grok からの応答：%{error}"
-usage_error.grok_no_billing_data: Grok から課金データが返されませんでした。`grok` を実行してログインしてください
-usage_error.claude_credentials_missing: キーチェーンにも ~/.claude にも Claude Code の認証情報がありません
-usage_error.run_security: /usr/bin/security を実行できませんでした
-usage_error.keychain_item_missing: キーチェーンに %{service} の項目がありません
-usage_error.claude_credentials_invalid: Claude Code の認証情報は有効な JSON ではありません
-usage_error.claude_oauth_missing: Claude Code の認証情報に claudeAiOauth の項目がありません
-usage_error.claude_access_token_missing: Claude Code の認証情報にアクセストークンがありません
-usage_error.run_curl: /usr/bin/curl を実行できませんでした
-usage_error.curl_stdin_unavailable: curl の標準入力を利用できません
-usage_error.configure_curl: curl に設定を渡せませんでした
-usage_error.curl_did_not_finish: curl がリクエストを完了しませんでした
-usage_error.curl_failed: "curl に失敗しました：%{error}"
-usage_error.unknown_error: 不明なエラー
-usage_error.curl_no_status: curl から HTTP ステータス行が返されませんでした
 settings.connections: 接続
 settings.connections_keywords: 接続 リモート wsl ssh ホスト サーバー ウィンドウ linux
 connections.local: このコンピューター
 connections.connected_hosts: 接続中のホスト
-connections.description: ホストは同じウィンドウのサイドバーにグループ別で表示されます。エージェント、ファイル、Git、ターミナルはそのホスト上で動作するため、各プロバイダーの CLI をそのホストにインストールしてサインインしておく必要があります。
+connections.description: サイドバーにはプロジェクトがホスト別に表示されます。ターミナル、ファイル操作、Git コマンドはプロジェクトのあるホストで実行されます。
 connections.reconnecting: 再接続中
 connections.refresh: 更新
 connections.wsl_title: WSL
@@ -1474,7 +562,7 @@ connections.connect_failed: "%{name} に接続できませんでした：%{error
 connections.test_succeeded: "%{name} に接続しました"
 connections.replace_daemon_title: "%{name} のデーモンをアップグレードしますか？"
 connections.replace_daemon_message: "実行中のデーモン（pid %{pid}）はプロトコル %{old}、この Narel はプロトコル %{new} を使用しているため、そのセッションに再接続できません。アップグレードするとデーモンと次のプロセスが終了します："
-connections.replace_daemon_no_processes: 配下で実行中のターミナルやエージェントのプロセスはありません。
+connections.replace_daemon_no_processes: このデーモンの配下で実行中のプロセスはありません。
 connections.replace_daemon_more: "…ほか %{count} 件"
 connections.replace_daemon_confirm: セッションを終了してアップグレード
 remote_folder.title: "%{host} のフォルダを選択"
@@ -1488,145 +576,8 @@ remote_folder.add: プロジェクトを追加
 git_graph.back_to_history: 履歴に戻る
 git_graph.changed_files_count: '変更ファイル（%{count}）'
 
-notifications.approval: 承認が必要です
-notifications.input: 回答が必要です
-
 terminal.end_session: ターミナルセッションを終了
 terminal.restart_session: ターミナルセッションを再起動
 terminal.restart_hint: Enter キーでターミナルを再起動
 terminal.restore_sessions: ワークスペースのターミナルを復元
 terminal.reconnecting: 接続が切断されました。再接続中
-
-right_panel.swarm: Swarm
-right_panel.swarm_description: Antigravity Swarm ボードとワーカーを監視します
-swarm.title_default: Swarm ボード
-swarm.tab_board: ボード
-swarm.tab_members: メンバー
-swarm.tab_overview: 概要
-swarm.follow: 追従
-swarm.following: 追従中
-swarm.refresh: Swarm を更新
-swarm.retry: 再試行
-swarm.all_members: すべて
-swarm.clear_filter: クリア
-swarm.jump_latest: 最新へ
-swarm.show_killed: "終了済みを表示 (%{count})"
-swarm.hide_killed: "終了済みを非表示 (%{count})"
-swarm.status_working: 作業中
-swarm.status_waiting: 待機中
-swarm.status_stopped: 停止済み
-swarm.status_failed: 失敗
-swarm.status_killed: 終了
-swarm.you: 自分
-swarm.done_badge: 完了
-swarm.active_count: "%{count} 作業中"
-swarm.waiting_count: "%{count} 待機中"
-swarm.stopped_count: "%{count} 停止済み"
-swarm.failed_count: "%{count} 失敗"
-swarm.posts_count: "%{count} 件の投稿"
-swarm.steps_count: "%{count} ステップ"
-swarm.unread_count: "%{count} 未読"
-swarm.wake_mentions: "@メンションで起動"
-swarm.wake_anything: 投稿があれば起動
-swarm.truncated_banner: "全 %{total} 件中、最新 %{shown} 件を表示中"
-swarm.empty_non_antigravity: Swarm ボードは Antigravity 専用です
-swarm.empty_non_antigravity_description: Antigravity タスクに切り替えると Swarm ボードとワーカーを表示できます。
-swarm.empty_title: この会話には Swarm がありません
-swarm.empty_description: /swarm <タスク> で Swarm を開始すると、メンバー参加後に自動更新されます。
-swarm.loading_title: Swarm ボードを読み込み中
-swarm.loading_description: ホストから Antigravity Swarm の状態を読み込んでいます。
-swarm.error_title: Swarm ボードを読み込めませんでした
-swarm.board_empty: このフィルターに一致するメッセージはありません
-swarm.board_no_posts: まだ投稿はありません
-swarm.members_empty: 表示できるアクティブなメンバーがいません
-swarm.overview_empty_title: ナレーター概要はまだありません
-swarm.overview_empty_description: Swarm に view.json を出力するナレーターがいる場合、要約・ワークストリーム・リスクがここに表示されます。
-swarm.section_attention: 要確認
-swarm.section_workstreams: ワークストリーム
-swarm.section_milestones: マイルストーン
-swarm.section_risks: リスク
-swarm.as_of_seq: "#%{seq} 時点"
-swarm.failure_quota: クォータ
-swarm.failure_error: エラー
-swarm.brief_badge: ブリーフ
-swarm.viewing_as: "自分: @%{name}"
-swarm.show_more: もっと見る
-swarm.show_less: 折りたたむ
-swarm.tab_hive: ハイブ
-swarm.view_hive: ハイブ
-swarm.view_mentions: メンション
-swarm.coordinator: コーディネーター
-swarm.done_progress: "%{done} / %{total} 完了"
-swarm.live: ライブ
-swarm.pacing_even: 均等ペース
-swarm.pacing_real: 実時間ペース
-swarm.replay_play: リプレイ再生
-swarm.replay_pause: リプレイ一時停止
-swarm.replay_prev: 前のメッセージ
-swarm.replay_next: 次のメッセージ
-swarm.view_in_board: ボードで表示
-swarm.hive_empty: メンバーの参加を待っています
-swarm.hive_mentions_empty: ボード上に @メンションはまだありません
-swarm.stale_error_banner: "更新に失敗しました（キャッシュを表示中）: %{error}"
-swarm.retrying: 再試行中…
-swarm.more_attention: "他 %{count} 件"
-swarm.all_channels: すべてのチャンネル
-swarm.board_no_posts_truncated: 保持中の最新ウィンドウに投稿はありません
-swarm.plan_overview: プラン概要
-swarm.section_threads: スレッド
-swarm.section_screenshots: スクリーンショット
-swarm.role_coordinator: コーディネーター
-swarm.role_worker: ワーカー
-swarm.role_narrator: ナレーター
-swarm.role_monitor: モニター
-swarm.role_verifier: 検証担当
-swarm.role_investigator: 調査担当
-swarm.attention_decision: 決定待ち
-swarm.attention_failure: 失敗
-swarm.attention_review: レビュー待ち
-swarm.attention_stuck: 停滞
-swarm.attention_quota: クォータ
-swarm.attention_error: エラー
-swarm.attention_fyi: 参考
-swarm.state_active: 進行中
-swarm.state_blocked: ブロック
-swarm.state_review: レビュー中
-swarm.state_done: 完了
-swarm.state_failed: 失敗
-swarm.state_queued: 待機
-swarm.activity_waiting_posts: 投稿を待機中
-swarm.activity_reading_board: ボードを確認中
-swarm.activity_posting_board: ボードへ投稿中
-swarm.activity_read_file: "%{target} を読み込み中"
-swarm.activity_write_file: "%{target} を書き込み中"
-swarm.activity_edit_file: "%{target} を編集中"
-swarm.activity_search: "%{target} を検索中"
-swarm.hive_scrubber: リプレイタイムライン
-usage.credits_remaining: "%{count} クレジット"
-usage_error.start_antigravity_probe: "`agy` の使用量プローブを起動できませんでした"
-usage_error.antigravity_usage_timeout: Antigravity の使用量リクエストがタイムアウトしました
-usage_error.antigravity_answered: "Antigravity の応答エラー: %{error}"
-usage_error.antigravity_no_usage_data: "Antigravity から使用量上限が返されませんでした。`agy` を実行してサインインしてください"
-commands.usage_description: プランの使用量とクォータを表示
-commands.quota_description: プランの使用量とクォータを表示
-commands.credits_description: 残りのクレジットと使用量を表示
-commands.model_description: モデルピッカーを開く、またはモデルを切り替え
-commands.effort_description: 推論の深さを表示または設定
-commands.model_switched: "モデルを %{model} に切り替えました"
-commands.model_not_found: "不明なモデル: %{model}"
-commands.model_unavailable: モデルを切り替える前に現在のターンを停止してください
-commands.effort_switched: "推論の深さを %{effort} に設定しました"
-commands.effort_current: "現在の推論の深さ: %{effort}（選択可能: %{options}）"
-commands.effort_unsupported: このモデルは推論の深さの変更に対応していません
-commands.effort_invalid: "無効な推論の深さ \"%{effort}\"（選択可能: %{options}）"
-commands.desktop_only: このコマンドはデスクトップアプリでのみ使用できます
-commands.autonomy_description: 自律レベルを表示または設定
-commands.new_session_description: 新しいセッションを開始
-commands.autonomy_switched: "自律レベルを %{level} に設定しました"
-commands.autonomy_current: "現在の自律レベル: %{level}（選択可能: %{options}）"
-commands.autonomy_invalid: "無効な自律レベル \"%{level}\"（選択可能: %{options}）"
-user_input.invalid_integer: 整数を入力してください。
-user_input.invalid_number: 数値を入力してください。
-user_input.out_of_range: "%{min} から %{max} の間の値を入力してください。"
-user_input.at_least: "%{min} 以上の値を入力してください。"
-user_input.at_most: "%{max} 以下の値を入力してください。"

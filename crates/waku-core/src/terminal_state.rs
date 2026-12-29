@@ -1,5 +1,5 @@
 //! Bounded terminal recovery, independent of WebSocket subscriptions.
-use crate::{EventSink, WireDriverEvent};
+use crate::{EventSink, WireEvent};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
@@ -1083,12 +1083,11 @@ impl TerminalEvents {
             state.append(bytes);
             state.offset
         };
-        let event =
-            WireDriverEvent::new("terminalOutput", json!({ "data": data, "offset": offset }));
+        let event = WireEvent::new("terminalOutput", json!({ "data": data, "offset": offset }));
         self.sink.send_ephemeral(event)
     }
 
-    pub fn send_ephemeral(&self, event: WireDriverEvent) -> anyhow::Result<()> {
+    pub fn send_ephemeral(&self, event: WireEvent) -> anyhow::Result<()> {
         let mut state = self.state.lock();
         if matches!(event.kind.as_str(), "terminalExited" | "terminalError") {
             state.mark_exited();
@@ -1477,16 +1476,40 @@ mod tests {
         ] {
             let mut alt_state = TerminalState::new(80, 24);
             alt_state.append(enter);
-            assert!(alt_state.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
+            assert!(
+                alt_state
+                    .snapshot(None)
+                    .data
+                    .windows(8)
+                    .any(|b| b == b"\x1b[?1004h")
+            );
             alt_state.append(exit);
-            assert!(!alt_state.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
+            assert!(
+                !alt_state
+                    .snapshot(None)
+                    .data
+                    .windows(8)
+                    .any(|b| b == b"\x1b[?1004h")
+            );
 
             alt_state.append(b"\x1b]133;D;0\x07\x1b[?1004h\x1b]133;A\x07> ");
-            assert!(alt_state.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
+            assert!(
+                alt_state
+                    .snapshot(None)
+                    .data
+                    .windows(8)
+                    .any(|b| b == b"\x1b[?1004h")
+            );
         }
 
         // ConPTY preserves 1004h across alternate-screen exit.
         conpty.append(b"\x1b[?1049hfull\x1b[?1049l");
-        assert!(conpty.snapshot(None).data.windows(8).any(|b| b == b"\x1b[?1004h"));
+        assert!(
+            conpty
+                .snapshot(None)
+                .data
+                .windows(8)
+                .any(|b| b == b"\x1b[?1004h")
+        );
     }
 }

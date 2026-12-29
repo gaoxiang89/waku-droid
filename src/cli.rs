@@ -237,7 +237,11 @@ pub fn allow_set_foreground_window(_pid: Option<u32>) {}
 pub fn is_remote_open_scope() -> bool {
     std::env::var(waku_client::OPEN_SCOPE_ENV)
         .ok()
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(waku_client::OPEN_SCOPE_REMOTE))
+        .is_some_and(|value| {
+            value
+                .trim()
+                .eq_ignore_ascii_case(waku_client::OPEN_SCOPE_REMOTE)
+        })
 }
 
 fn remote_bridge_state_path() -> Option<PathBuf> {

@@ -1,8 +1,8 @@
-//! Daemon-owned Git commit/push operations and one-shot agent commit-message
-//! generation. Every entry point performs process I/O and must run on the
-//! background executor; render code consumes only the returned snapshots.
+//! Daemon-owned Git commit/push operations. Every entry point performs process
+//! I/O and must run on the background executor; render code consumes only the
+//! returned snapshots.
 
-use std::ffi::OsString;
+#[cfg(test)]
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -13,30 +13,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
-use uuid::Uuid;
 
-use crate::model::ProviderKind;
-pub use waku_protocol::git::{AgentInvocation, CommitSnapshot as Snapshot};
+pub use waku_protocol::git::CommitSnapshot as Snapshot;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
-const AGENT_TIMEOUT: Duration = Duration::from_secs(180);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(40);
-const MAX_DIFF_BYTES: usize = 96 * 1024;
 const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_ERROR_CHARS: usize = 4_000;
-
-// A commit subject is a fixed classification over a diff that is already in the
-// prompt, so it does not need — or benefit from — the model the task runs on.
-// Where a provider exposes a cheap tier by name, generation is pinned to it and
-// to the lowest effort that tier's API accepts, whatever the session selected.
-const CLAUDE_COMMIT_MODEL: &str = "claude-haiku-4-5";
-const CLAUDE_COMMIT_EFFORT: &str = "low";
-const CODEX_COMMIT_MODEL: &str = "gpt-5.6-luna";
-// `codex exec` has no effort flag, so the config override is the only route.
-// `none` is the floor: `minimal` is rejected by the API for this model with
-// `unsupported_value`, listing `none` as the lowest it accepts.
-const CODEX_COMMIT_EFFORT: &str = r#"model_reasoning_effort="none""#;
 
 struct CapturedOutput {
     status: ExitStatus,
@@ -81,100 +65,6 @@ pub fn inspect(cwd: &Path) -> anyhow::Result<Snapshot> {
     })
 }
 
-pub fn generate_message(
-    cwd: &Path,
-    include_unstaged: bool,
-    invocation: &AgentInvocation,
-) -> anyhow::Result<String> {
-    let prompt = commit_prompt(cwd, include_unstaged)?;
-    let amp_settings = if invocation.provider == ProviderKind::Amp {
-        let path = std::env::temp_dir().join(format!("waku-amp-commit-{}.json", Uuid::new_v4()));
-        fs::write(
-            &path,
-            r#"{"amp.tools.enable":[],"amp.notifications.enabled":false,"amp.skills.disableClaudeCodeSkills":true}"#,
-        )
-        .context("could not prepare Amp commit-message settings")?;
-        Some(path)
-    } else {
-        None
-    };
-    let resolved_config_dir = invocation
-        .config_dir
-        .as_deref()
-        .and_then(crate::command_env::resolve_config_dir);
-    let mut command = build_generate_command(
-        cwd,
-        &prompt,
-        invocation,
-        resolved_config_dir.as_deref(),
-        amp_settings.as_deref(),
-    );
-    let result = run_capture(&mut command, AGENT_TIMEOUT).with_context(|| {
-        format!(
-            "{} could not generate a commit message",
-            invocation.provider.display_name()
-        )
-    });
-    if let Some(path) = amp_settings {
-        let _ = fs::remove_file(path);
-    }
-    let output = result?;
-    if !output.status.success() {
-        bail!(
-            "{} could not generate a commit message: {}",
-            invocation.provider.display_name(),
-            command_error(&output)
-        );
-    }
-    normalize_message(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| {
-        anyhow!(
-            "{} returned no commit message",
-            invocation.provider.display_name()
-        )
-    })
-}
-
-fn build_generate_command(
-    cwd: &Path,
-    prompt: &str,
-    invocation: &AgentInvocation,
-    resolved_config_dir: Option<&Path>,
-    amp_settings: Option<&Path>,
-) -> Command {
-    let antigravity_settings = (invocation.provider == ProviderKind::Antigravity)
-        .then(|| crate::command_env::antigravity_settings_arg(resolved_config_dir))
-        .flatten();
-    let settings_file = match invocation.provider {
-        ProviderKind::Amp => amp_settings,
-        ProviderKind::Antigravity => antigravity_settings.as_deref(),
-        _ => None,
-    };
-    let args = agent_arguments(
-        invocation.provider,
-        invocation.model.as_deref(),
-        invocation.reasoning_effort.as_deref(),
-        prompt,
-        settings_file,
-    );
-    let mut command = crate::command_env::command(&invocation.binary);
-    crate::command_env::apply_provider_config_dir(
-        &mut command,
-        invocation.provider,
-        resolved_config_dir,
-    );
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .env("CI", "1");
-    if invocation.provider == ProviderKind::Droid {
-        command
-            .env("DROID_DISABLE_AUTO_UPDATE", "true")
-            .env("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false");
-    }
-    command
-}
-
 pub fn commit(cwd: &Path, message: &str, include_unstaged: bool) -> anyhow::Result<()> {
     ensure_repository(cwd)?;
     let message = normalize_message(message).ok_or_else(|| anyhow!("enter a commit message"))?;
@@ -207,263 +97,6 @@ pub fn push(cwd: &Path) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow!("no Git remote is configured for this branch"))?;
     git_success(cwd, &["push", "--set-upstream", &remote, &branch])?;
     Ok(())
-}
-
-fn commit_prompt(cwd: &Path, include_unstaged: bool) -> anyhow::Result<String> {
-    ensure_repository(cwd)?;
-    let staged_status = git_stdout(cwd, &["diff", "--cached", "--name-status", "--"])?;
-    let staged = git_stdout(
-        cwd,
-        &["diff", "--cached", "--no-ext-diff", "--no-color", "--"],
-    )?;
-    let (status, unstaged) = if include_unstaged {
-        (
-            git_stdout(cwd, &["status", "--short", "--untracked-files=all"])?,
-            git_stdout(cwd, &["diff", "--no-ext-diff", "--no-color", "--"])?,
-        )
-    } else {
-        (staged_status, String::new())
-    };
-    if status.trim().is_empty() && staged.trim().is_empty() && unstaged.trim().is_empty() {
-        bail!("there are no changes to describe");
-    }
-    let mut context = format!("Git status:\n{status}\n\nStaged diff:\n{staged}");
-    if include_unstaged {
-        context.push_str("\n\nUnstaged diff (will be included):\n");
-        context.push_str(&unstaged);
-    }
-    let (context, truncated) = truncate_utf8(context, MAX_DIFF_BYTES);
-    Ok(format!(
-        "Generate a concise Git commit subject for the changes below.\n\
-         Return exactly one line and nothing else: no quotes, Markdown, prefix, explanation, or trailing period.\n\
-         Use imperative mood and at most 72 characters. Do not call tools; all context is included here.{}\n\n{}",
-        if truncated {
-            " The diff was truncated, so summarize only what is supported by the visible context."
-        } else {
-            ""
-        },
-        context
-    ))
-}
-
-fn agent_arguments(
-    provider: ProviderKind,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
-    prompt: &str,
-    settings_file: Option<&Path>,
-) -> Vec<OsString> {
-    let mut args = Vec::<OsString>::new();
-    fn push(args: &mut Vec<OsString>, value: &str) {
-        args.push(OsString::from(value));
-    }
-    match provider {
-        ProviderKind::Amp => {
-            push(&mut args, "--execute");
-            push(&mut args, "--no-color");
-            push(&mut args, "--no-ide");
-            push(&mut args, "--no-notifications");
-            if let Some(settings) = settings_file {
-                push(&mut args, "--settings-file");
-                args.push(settings.as_os_str().to_owned());
-            }
-            if let Some(model) = model {
-                push(&mut args, "--mode");
-                push(&mut args, model);
-            }
-            if let Some(effort) = reasoning_effort {
-                push(&mut args, "--effort");
-                push(&mut args, effort);
-            }
-        }
-        ProviderKind::Claude => {
-            push(&mut args, "--print");
-            push(&mut args, "--output-format");
-            push(&mut args, "text");
-            push(&mut args, "--permission-mode");
-            push(&mut args, "plan");
-            push(&mut args, "--tools");
-            push(&mut args, "");
-            push(&mut args, "--disable-slash-commands");
-            push(&mut args, "--no-session-persistence");
-            push(&mut args, "--no-chrome");
-            push(&mut args, "--model");
-            push(&mut args, CLAUDE_COMMIT_MODEL);
-            push(&mut args, "--effort");
-            push(&mut args, CLAUDE_COMMIT_EFFORT);
-        }
-        ProviderKind::Codex => {
-            push(&mut args, "exec");
-            push(&mut args, "--sandbox");
-            push(&mut args, "read-only");
-            push(&mut args, "--ephemeral");
-            push(&mut args, "--color");
-            push(&mut args, "never");
-            push(&mut args, "--skip-git-repo-check");
-            push(&mut args, "--model");
-            push(&mut args, CODEX_COMMIT_MODEL);
-            push(&mut args, "-c");
-            push(&mut args, CODEX_COMMIT_EFFORT);
-        }
-        ProviderKind::Cursor => {
-            push(&mut args, "--print");
-            push(&mut args, "--output-format");
-            push(&mut args, "text");
-            push(&mut args, "--mode");
-            push(&mut args, "ask");
-            push(&mut args, "--sandbox");
-            push(&mut args, "enabled");
-            push(&mut args, "--trust");
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                push(&mut args, model);
-            }
-        }
-        // `agy --print` is its one-shot. Slash-command expansion is disabled so
-        // the diff prompt is never interpreted as a command; the prompt still
-        // forbids tool use and carries the complete context.
-        ProviderKind::Antigravity => {
-            push(&mut args, "--print");
-            push(&mut args, prompt);
-            push(&mut args, "--output-format");
-            push(&mut args, "text");
-            push(&mut args, "--disable-slash-commands");
-            if let Some(settings) = settings_file {
-                push(&mut args, "--settings");
-                args.push(settings.as_os_str().to_owned());
-            }
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                push(&mut args, model);
-            }
-            if let Some(effort) = reasoning_effort {
-                push(&mut args, "--effort");
-                push(&mut args, effort);
-            }
-            return args;
-        }
-        ProviderKind::DeepSeek => {
-            // The headless profile is Harness's one-shot, stdout-only client.
-            // The commit prompt embeds all context and explicitly forbids tools.
-            push(&mut args, "--profile");
-            push(&mut args, "headless");
-        }
-        ProviderKind::Fx => {
-            push(&mut args, "ask");
-            push(&mut args, "--no-save");
-            push(&mut args, "--no-color");
-            push(&mut args, "--");
-        }
-        // `opencode run` takes the message positionally. `--standalone` runs
-        // the one-shot on a private server instead of starting, or occupying,
-        // the user's background service. Reasoning effort is the model's
-        // variant, which rides on the model as `provider/model#variant`; a
-        // variant without a model is an error rather than a default.
-        ProviderKind::OpenCode => {
-            push(&mut args, "run");
-            push(&mut args, "--standalone");
-            push(&mut args, "--agent");
-            push(&mut args, "plan");
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                match reasoning_effort {
-                    Some(effort) => push(&mut args, &format!("{model}#{effort}")),
-                    None => push(&mut args, model),
-                }
-            }
-        }
-        ProviderKind::Grok => {
-            push(&mut args, "--single");
-            push(&mut args, prompt);
-            push(&mut args, "--output-format");
-            push(&mut args, "plain");
-            push(&mut args, "--permission-mode");
-            push(&mut args, "plan");
-            push(&mut args, "--tools");
-            push(&mut args, "");
-            push(&mut args, "--no-memory");
-            push(&mut args, "--no-subagents");
-            push(&mut args, "--disable-web-search");
-            push(&mut args, "--verbatim");
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                push(&mut args, model);
-            }
-            if let Some(effort) = reasoning_effort {
-                push(&mut args, "--reasoning-effort");
-                push(&mut args, effort);
-            }
-            return args;
-        }
-        // Kimi carries the prompt as `--prompt`'s value rather than a trailing
-        // positional, so it returns early. It has no tool or session switches
-        // to turn off; the commit prompt is what forbids tool use.
-        ProviderKind::Kimi => {
-            push(&mut args, "--prompt");
-            push(&mut args, prompt);
-            push(&mut args, "--output-format");
-            push(&mut args, "text");
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                push(&mut args, model);
-            }
-            return args;
-        }
-        // Default `droid exec` is read-only. Omitting `--auto` keeps the
-        // commit subject from editing the tree.
-        ProviderKind::Droid => {
-            push(&mut args, "exec");
-            push(&mut args, "--output-format");
-            push(&mut args, "text");
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                push(&mut args, model);
-            }
-            if let Some(effort) = reasoning_effort {
-                push(&mut args, "--reasoning-effort");
-                push(&mut args, effort);
-            }
-        }
-        // Oh My Pi rejects unknown flags outright, so it gets its own list
-        // rather than Pi's: context files are `--no-rules`, and it has no
-        // prompt-template or project-trust switch to turn off.
-        ProviderKind::OhMyPi => {
-            push(&mut args, "--print");
-            push(&mut args, "--no-session");
-            push(&mut args, "--no-tools");
-            push(&mut args, "--no-rules");
-            push(&mut args, "--no-extensions");
-            push(&mut args, "--no-skills");
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                push(&mut args, model);
-            }
-            if let Some(effort) = reasoning_effort {
-                push(&mut args, "--thinking");
-                push(&mut args, effort);
-            }
-        }
-        ProviderKind::Pi => {
-            push(&mut args, "--print");
-            push(&mut args, "--no-session");
-            push(&mut args, "--no-tools");
-            push(&mut args, "--no-context-files");
-            push(&mut args, "--no-extensions");
-            push(&mut args, "--no-skills");
-            push(&mut args, "--no-prompt-templates");
-            push(&mut args, "--no-approve");
-            if let Some(model) = model {
-                push(&mut args, "--model");
-                push(&mut args, model);
-            }
-            if let Some(effort) = reasoning_effort {
-                push(&mut args, "--thinking");
-                push(&mut args, effort);
-            }
-        }
-    }
-    push(&mut args, prompt);
-    args
 }
 
 fn normalize_message(output: &str) -> Option<String> {
@@ -505,19 +138,6 @@ fn strip_ansi(text: &str) -> String {
         }
     }
     clean
-}
-
-fn truncate_utf8(mut value: String, limit: usize) -> (String, bool) {
-    if value.len() <= limit {
-        return (value, false);
-    }
-    let mut end = limit;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value.truncate(end);
-    value.push_str("\n\n[diff truncated]");
-    (value, true)
 }
 
 fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
@@ -645,8 +265,8 @@ fn run_capture(command: &mut Command, timeout: Duration) -> anyhow::Result<Captu
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        // Agent CLIs can start helpers. Give the invocation its own group so
-        // a timeout does not leave those descendants running in the workspace.
+        // Give the invocation its own group so a timeout does not leave its
+        // descendants running in the workspace.
         command.process_group(0);
     }
     let command = command
@@ -737,7 +357,7 @@ mod tests {
     }
 
     fn repository() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("waku-commit-test-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("waku-commit-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         run_git(&root, &["init", "-b", "main"]);
         run_git(&root, &["config", "user.name", "Waku Tests"]);
@@ -779,21 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_only_prompt_excludes_unstaged_edits() {
-        let root = repository();
-        fs::write(root.join("README.md"), "one\nstaged line\n").unwrap();
-        run_git(&root, &["add", "README.md"]);
-        fs::write(root.join("README.md"), "one\nstaged line\nunstaged line\n").unwrap();
-
-        let staged_prompt = commit_prompt(&root, false).unwrap();
-        assert!(staged_prompt.contains("staged line"));
-        assert!(!staged_prompt.contains("unstaged line"));
-        let all_prompt = commit_prompt(&root, true).unwrap();
-        assert!(all_prompt.contains("unstaged line"));
-    }
-
-    #[test]
-    fn normalizes_plain_or_wrapped_agent_output() {
+    fn normalizes_plain_or_wrapped_message_output() {
         assert_eq!(
             normalize_message("\u{1b}[32m`Fix task UI.`\u{1b}[0m\n").as_deref(),
             Some("Fix task UI")
@@ -801,214 +407,6 @@ mod tests {
         assert_eq!(
             normalize_message("Commit message: Add commit dialog\n").as_deref(),
             Some("Add commit dialog")
-        );
-    }
-
-    fn has(args: &[OsString], value: &str) -> bool {
-        args.iter().any(|arg| arg == value)
-    }
-
-    fn has_pair(args: &[OsString], first: &str, second: &str) -> bool {
-        args.windows(2)
-            .any(|pair| pair[0] == first && pair[1] == second)
-    }
-
-    #[test]
-    fn every_provider_uses_a_noninteractive_generation_mode() {
-        let prompt = "Generate subject";
-        for provider in ProviderKind::ALL {
-            let args = agent_arguments(
-                provider,
-                Some("model"),
-                Some("low"),
-                prompt,
-                Some(Path::new("/tmp/amp.json")),
-            );
-            assert!(has(&args, prompt));
-            match provider {
-                ProviderKind::Amp => {
-                    assert!(has(&args, "--execute"));
-                    assert!(has_pair(&args, "--settings-file", "/tmp/amp.json"));
-                    assert!(has_pair(&args, "--mode", "model"));
-                    assert!(has_pair(&args, "--effort", "low"));
-                }
-                ProviderKind::Codex => {
-                    assert_eq!(args.first().and_then(|arg| arg.to_str()), Some("exec"));
-                    assert!(has_pair(&args, "--sandbox", "read-only"));
-                    assert!(has(&args, "--ephemeral"));
-                    assert!(has(&args, "--skip-git-repo-check"));
-                }
-                ProviderKind::OpenCode => {
-                    assert_eq!(args.first().and_then(|arg| arg.to_str()), Some("run"));
-                    assert!(has(&args, "--standalone"));
-                    assert!(has_pair(&args, "--agent", "plan"));
-                    assert!(has_pair(&args, "--model", "model#low"));
-                }
-                ProviderKind::Claude => {
-                    assert!(has(&args, "--print"));
-                    assert!(has_pair(&args, "--permission-mode", "plan"));
-                    assert!(has_pair(&args, "--tools", ""));
-                    assert!(has(&args, "--no-session-persistence"));
-                }
-                ProviderKind::Cursor => {
-                    assert!(has(&args, "--print"));
-                    assert!(has_pair(&args, "--mode", "ask"));
-                    assert!(has_pair(&args, "--sandbox", "enabled"));
-                }
-                ProviderKind::Antigravity => {
-                    assert!(has_pair(&args, "--print", prompt));
-                    assert!(has_pair(&args, "--output-format", "text"));
-                    assert!(has(&args, "--disable-slash-commands"));
-                    assert!(has_pair(&args, "--settings", "/tmp/amp.json"));
-                    assert!(has_pair(&args, "--model", "model"));
-                    assert!(has_pair(&args, "--effort", "low"));
-                }
-                ProviderKind::DeepSeek => {
-                    assert!(has_pair(&args, "--profile", "headless"));
-                }
-                ProviderKind::Fx => {
-                    assert_eq!(args.first().and_then(|arg| arg.to_str()), Some("ask"));
-                    assert!(has(&args, "--no-save"));
-                    assert!(has(&args, "--no-color"));
-                    assert!(has(&args, "--"));
-                }
-                ProviderKind::Grok => {
-                    assert!(has_pair(&args, "--single", prompt));
-                    assert!(has_pair(&args, "--permission-mode", "plan"));
-                    assert!(has_pair(&args, "--tools", ""));
-                    assert!(has(&args, "--no-memory"));
-                    assert!(has(&args, "--no-subagents"));
-                    assert!(has_pair(&args, "--reasoning-effort", "low"));
-                }
-                ProviderKind::Pi => {
-                    assert!(has(&args, "--print"));
-                    assert!(has(&args, "--no-session"));
-                    assert!(has(&args, "--no-tools"));
-                    assert!(has_pair(&args, "--thinking", "low"));
-                }
-                ProviderKind::OhMyPi => {
-                    assert!(has(&args, "--print"));
-                    assert!(has(&args, "--no-session"));
-                    assert!(has(&args, "--no-tools"));
-                    assert!(has(&args, "--no-rules"));
-                    assert!(has_pair(&args, "--thinking", "low"));
-                }
-                ProviderKind::Kimi => {
-                    assert!(has_pair(&args, "--prompt", prompt));
-                    assert!(has_pair(&args, "--output-format", "text"));
-                    assert!(has_pair(&args, "--model", "model"));
-                }
-                ProviderKind::Droid => {
-                    assert_eq!(args.first().and_then(|arg| arg.to_str()), Some("exec"));
-                    assert!(has_pair(&args, "--output-format", "text"));
-                    assert!(has_pair(&args, "--model", "model"));
-                    assert!(has_pair(&args, "--reasoning-effort", "low"));
-                    assert!(!has(&args, "--auto"));
-                    assert_eq!(args.last().and_then(|arg| arg.to_str()), Some(prompt));
-                }
-            }
-        }
-    }
-
-    /// The session's own model must not reach commit-message generation for the
-    /// two providers that name a cheap tier: a subject line is the same job on
-    /// Haiku as on Opus, and the diff is already in the prompt.
-    #[test]
-    fn claude_and_codex_generate_on_a_pinned_cheap_tier() {
-        let claude = agent_arguments(
-            ProviderKind::Claude,
-            Some("claude-opus-5"),
-            Some("xhigh"),
-            "Generate subject",
-            None,
-        );
-        assert!(has_pair(&claude, "--model", CLAUDE_COMMIT_MODEL));
-        assert!(has_pair(&claude, "--effort", CLAUDE_COMMIT_EFFORT));
-        assert!(!has(&claude, "claude-opus-5"));
-        assert!(!has(&claude, "xhigh"));
-
-        let codex = agent_arguments(
-            ProviderKind::Codex,
-            Some("gpt-5.6-sol"),
-            Some("high"),
-            "Generate subject",
-            None,
-        );
-        assert!(has_pair(&codex, "--model", CODEX_COMMIT_MODEL));
-        assert!(has_pair(&codex, "-c", CODEX_COMMIT_EFFORT));
-        assert!(!has(&codex, "gpt-5.6-sol"));
-        assert!(!has(&codex, "high"));
-    }
-
-    #[test]
-    fn antigravity_generate_command_passes_settings_only_when_present() {
-        let dir = std::env::temp_dir().join(format!("waku-commit-agy-{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(".env"), "GEMINI_API_KEY=commit-key\n").unwrap();
-        let invocation = AgentInvocation {
-            provider: ProviderKind::Antigravity,
-            binary: PathBuf::from("agy"),
-            model: Some("gemini-pro".into()),
-            reasoning_effort: Some("low".into()),
-            config_dir: Some(dir.to_string_lossy().into_owned()),
-        };
-
-        let without_settings =
-            build_generate_command(&dir, "Generate subject", &invocation, Some(&dir), None);
-        let args_without: Vec<OsString> = without_settings
-            .get_args()
-            .map(ToOwned::to_owned)
-            .collect();
-        assert!(!has(&args_without, "--settings"));
-
-        let settings = dir.join("settings.json");
-        fs::write(&settings, "{}").unwrap();
-        let with_settings =
-            build_generate_command(&dir, "Generate subject", &invocation, Some(&dir), None);
-        let args_with: Vec<OsString> = with_settings.get_args().map(ToOwned::to_owned).collect();
-        assert!(has_pair(
-            &args_with,
-            "--settings",
-            &settings.to_string_lossy()
-        ));
-        assert!(with_settings.get_envs().any(|(key, value)| {
-            key == "GEMINI_API_KEY" && value.and_then(|v| v.to_str()) == Some("commit-key")
-        }));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn droid_generate_command_disables_auto_update() {
-        let dir = std::env::temp_dir();
-        let droid = AgentInvocation {
-            provider: ProviderKind::Droid,
-            binary: PathBuf::from("droid"),
-            model: Some("claude-opus-5-5".into()),
-            reasoning_effort: Some("low".into()),
-            config_dir: None,
-        };
-        let command = build_generate_command(&dir, "Generate subject", &droid, None, None);
-        assert!(command.get_envs().any(|(key, value)| {
-            key == "DROID_DISABLE_AUTO_UPDATE" && value.and_then(|v| v.to_str()) == Some("true")
-        }));
-        assert!(command.get_envs().any(|(key, value)| {
-            key == "FACTORY_DROID_AUTO_UPDATE_ENABLED"
-                && value.and_then(|v| v.to_str()) == Some("false")
-        }));
-
-        let codex = AgentInvocation {
-            provider: ProviderKind::Codex,
-            binary: PathBuf::from("codex"),
-            model: None,
-            reasoning_effort: None,
-            config_dir: None,
-        };
-        let other = build_generate_command(&dir, "Generate subject", &codex, None, None);
-        assert!(
-            !other
-                .get_envs()
-                .any(|(key, _)| key == "DROID_DISABLE_AUTO_UPDATE")
         );
     }
 

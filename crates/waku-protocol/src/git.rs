@@ -3,8 +3,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::model::ProviderKind;
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 pub struct BranchEntry {
     pub name: String,
@@ -39,24 +37,6 @@ pub struct CommitSnapshot {
     pub has_staged: bool,
     pub has_unstaged: bool,
     pub can_push: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, TS)]
-pub struct AgentInvocation {
-    pub provider: ProviderKind,
-    #[ts(type = "string")]
-    pub binary: PathBuf,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_dir: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-pub struct CreatedWorktree {
-    #[ts(type = "string")]
-    pub path: PathBuf,
-    pub branch: String,
 }
 
 /// How a path changed, in a commit or in the uncommitted row.
