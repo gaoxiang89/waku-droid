@@ -11,7 +11,9 @@ alacritty_terminal = { version = "0.26", default-features = false }
 anyhow = "1.0"
 base64 = "0.22"
 crossbeam-channel = "0.5"
+chardetng = "1.0"
 dirs = "6.0"
+encoding_rs = "0.8"
 parking_lot = "0.12"
 polling = "3"
 rusqlite = { version = "0.37", features = ["bundled"] }

@@ -413,6 +413,8 @@ pub(super) struct RightPanelFileEditor {
     pub(super) image: Option<Arc<gpui::Image>>,
     pub(super) show_svg_source: bool,
     pub(super) disk_content: String,
+    /// Encoding the file was loaded with; saves write the same encoding back.
+    pub(super) encoding: waku_client::workspace::TextFileEncoding,
     pub(super) writable: bool,
     pub(super) dirty: bool,
     /// A read is in flight on the background executor. Set from the moment the

@@ -1460,7 +1460,11 @@ fn svg_preview(source: &str) -> Arc<gpui::Image> {
 }
 
 enum PanelFile {
-    Text(String, Option<Arc<gpui::Image>>),
+    Text(
+        String,
+        Option<Arc<gpui::Image>>,
+        waku_client::workspace::TextFileEncoding,
+    ),
     Image(Arc<gpui::Image>),
     Error(String),
 }
@@ -1490,11 +1494,11 @@ fn read_right_panel_file(
         root: project_path.to_path_buf(),
         relative_path: PathBuf::from(relative_path),
     }) {
-        Ok(waku_client::WorkspaceResult::TextFile { content }) => {
+        Ok(waku_client::WorkspaceResult::TextFile { content, encoding }) => {
             let image = (markdown_images::image_format_for_name(relative_path)
                 == Some(gpui::ImageFormat::Svg))
             .then(|| svg_preview(&content));
-            PanelFile::Text(content, image)
+            PanelFile::Text(content, image, encoding)
         }
         Ok(_) => PanelFile::Error(tr!(
             "files.unable_to_edit",
@@ -6386,6 +6390,7 @@ impl Waku {
                         == Some(gpui::ImageFormat::Svg),
                 state: state.clone(),
                 disk_content: String::new(),
+                encoding: waku_client::workspace::TextFileEncoding::Utf8,
                 writable: false,
                 dirty: false,
                 reading: false,
@@ -6501,10 +6506,20 @@ impl Waku {
                     }
                     return;
                 }
-                let (content, writable, image) = match read {
-                    PanelFile::Text(text, image) => (text, true, image),
-                    PanelFile::Image(image) => (String::new(), false, Some(image)),
-                    PanelFile::Error(message) => (message, false, None),
+                let (content, writable, image, encoding) = match read {
+                    PanelFile::Text(text, image, encoding) => (text, true, image, encoding),
+                    PanelFile::Image(image) => (
+                        String::new(),
+                        false,
+                        Some(image),
+                        waku_client::workspace::TextFileEncoding::Utf8,
+                    ),
+                    PanelFile::Error(message) => (
+                        message,
+                        false,
+                        None,
+                        waku_client::workspace::TextFileEncoding::Utf8,
+                    ),
                 };
                 let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path) else {
                     return;
@@ -6521,6 +6536,7 @@ impl Waku {
                     return;
                 }
                 if editor.disk_content == content
+                    && editor.encoding == encoding
                     && editor.writable == writable
                     && editor.image.as_ref().map(|i| i.id()) == image.as_ref().map(|i| i.id())
                 {
@@ -6529,6 +6545,7 @@ impl Waku {
                 editor.show_svg_source &= writable && image.is_some();
                 editor.image = image;
                 editor.disk_content = content.clone();
+                editor.encoding = encoding;
                 editor.writable = writable;
                 editor.dirty = false;
                 editor.overwrite_on_next_save = false;
@@ -6878,6 +6895,7 @@ impl Waku {
         }
 
         let content = editor.state.read(cx).content().to_owned();
+        let encoding = editor.encoding;
         let expected_fingerprint = if editor.overwrite_on_next_save {
             None
         } else {
@@ -6906,6 +6924,7 @@ impl Waku {
                             relative_path: PathBuf::from(relative_path),
                             content,
                             expected_fingerprint,
+                            encoding,
                         })? {
                             waku_client::WorkspaceResult::Ack => Ok(()),
                             _ => anyhow::bail!("the daemon returned an invalid file response"),

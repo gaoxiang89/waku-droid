@@ -16,7 +16,7 @@ use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 /// surfaces as a broken feature instead of a version mismatch the app can
 /// repair. A client and daemon that disagree here are refused at the
 /// handshake, and the desktop replaces a stale local or remote daemon.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 pub const DAEMON_TOKEN_ENV: &str = "WAKU_DAEMON_TOKEN";
 pub const DAEMON_ADDRESS_ENV: &str = "WAKU_DAEMON_ADDRESS";

@@ -11,8 +11,8 @@ use std::process::Output;
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
 use waku_protocol::workspace::{
-    DownloadDirectoryEntry, TEXT_FILE_CONFLICT_ERROR, UPLOAD_TEMP_PREFIX, UPLOAD_TEMP_SUFFIX,
-    text_fingerprint,
+    DownloadDirectoryEntry, TEXT_FILE_CONFLICT_ERROR, TextFileEncoding, UPLOAD_TEMP_PREFIX,
+    UPLOAD_TEMP_SUFFIX, text_fingerprint,
 };
 
 const MAX_HYDRATED_PATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -110,19 +110,23 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         WorkspaceOperation::ReadTextFile {
             root,
             relative_path,
-        } => WorkspaceResult::TextFile {
-            content: read_editable_text(&resolve_workspace_path(&root, &relative_path)?)?,
-        },
+        } => {
+            let (content, encoding) =
+                read_editable_text(&resolve_workspace_path(&root, &relative_path)?)?;
+            WorkspaceResult::TextFile { content, encoding }
+        }
         WorkspaceOperation::WriteTextFile {
             root,
             relative_path,
             content,
             expected_fingerprint,
+            encoding,
         } => {
             write_text_file(
                 &resolve_workspace_path(&root, &relative_path)?,
                 &content,
                 expected_fingerprint.as_deref(),
+                encoding,
             )?;
             WorkspaceResult::Ack
         }
@@ -389,9 +393,11 @@ fn editable_text_too_large(path: &Path, byte_len: u64) -> anyhow::Error {
     )
 }
 
-/// Reads a UTF-8 text file for the editor, rejecting directories, files over
-/// `MAX_EDITABLE_TEXT_BYTES`, binary files (NUL in the first 8 KiB), and invalid UTF-8.
-fn read_editable_text(path: &Path) -> anyhow::Result<String> {
+/// Reads a text file for the editor, rejecting directories, files over
+/// `MAX_EDITABLE_TEXT_BYTES`, binary files (NUL in the first 8 KiB), and bytes
+/// that decode as neither UTF-8 nor GB18030. Returns the decoded text together
+/// with the encoding it was stored in so a save can write it back unchanged.
+fn read_editable_text(path: &Path) -> anyhow::Result<(String, TextFileEncoding)> {
     use std::io::Read as _;
 
     let metadata =
@@ -413,20 +419,188 @@ fn read_editable_text(path: &Path) -> anyhow::Result<String> {
         return Err(editable_text_too_large(path, bytes.len() as u64));
     }
 
+    decode_editable_text(path, bytes)
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| {
+            if little_endian {
+                u16::from_le_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Fallback candidates when chardetng's guess is outside `TextFileEncoding`.
+/// Single-byte windows-1252 goes last because it decodes every byte sequence.
+const LEGACY_TEXT_ENCODINGS: &[(&encoding_rs::Encoding, TextFileEncoding)] = &[
+    (encoding_rs::GB18030, TextFileEncoding::Gb18030),
+    (encoding_rs::BIG5, TextFileEncoding::Big5),
+    (encoding_rs::SHIFT_JIS, TextFileEncoding::ShiftJis),
+    (encoding_rs::EUC_KR, TextFileEncoding::EucKr),
+    (encoding_rs::EUC_JP, TextFileEncoding::EucJp),
+    (encoding_rs::WINDOWS_1251, TextFileEncoding::Windows1251),
+    (encoding_rs::WINDOWS_1252, TextFileEncoding::Windows1252),
+];
+
+fn legacy_encoding_for(encoding: TextFileEncoding) -> Option<&'static encoding_rs::Encoding> {
+    match encoding {
+        TextFileEncoding::Gb18030 => Some(encoding_rs::GB18030),
+        TextFileEncoding::Big5 => Some(encoding_rs::BIG5),
+        TextFileEncoding::ShiftJis => Some(encoding_rs::SHIFT_JIS),
+        TextFileEncoding::EucJp => Some(encoding_rs::EUC_JP),
+        TextFileEncoding::EucKr => Some(encoding_rs::EUC_KR),
+        TextFileEncoding::Windows1252 => Some(encoding_rs::WINDOWS_1252),
+        TextFileEncoding::Windows1251 => Some(encoding_rs::WINDOWS_1251),
+        _ => None,
+    }
+}
+
+/// Asks `chardetng` (the detector Firefox uses) which legacy encoding the
+/// bytes look like, mapping its answer to one of the encodings we can write
+/// back. Returns `None` when the guess is not one of the supported encodings.
+fn detect_legacy_encoding(bytes: &[u8]) -> Option<(&'static encoding_rs::Encoding, TextFileEncoding)> {
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    let guessed = detector.guess(None, chardetng::Utf8Detection::Deny);
+    let label = match guessed.name() {
+        "GBK" | "gb18030" => TextFileEncoding::Gb18030,
+        "Big5" => TextFileEncoding::Big5,
+        "Shift_JIS" => TextFileEncoding::ShiftJis,
+        "EUC-JP" => TextFileEncoding::EucJp,
+        "EUC-KR" => TextFileEncoding::EucKr,
+        "windows-1252" => TextFileEncoding::Windows1252,
+        "windows-1251" => TextFileEncoding::Windows1251,
+        _ => return None,
+    };
+    legacy_encoding_for(label).map(|encoding| (encoding, label))
+}
+
+/// Decodes editor bytes, honouring a BOM for UTF-8/UTF-16 and falling back to
+/// common legacy encodings when the bytes are not valid UTF-8.
+fn decode_editable_text(
+    path: &Path,
+    bytes: Vec<u8>,
+) -> anyhow::Result<(String, TextFileEncoding)> {
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        let content = String::from_utf8(rest.to_vec())
+            .map_err(|_| anyhow!("{} is not valid UTF-8 text", path.display()))?;
+        return Ok((content, TextFileEncoding::Utf8Bom));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let content = decode_utf16(rest, true).ok_or_else(|| {
+            anyhow!(
+                "{} is not UTF-8 or a supported legacy text encoding",
+                path.display()
+            )
+        })?;
+        return Ok((content, TextFileEncoding::Utf16Le));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let content = decode_utf16(rest, false).ok_or_else(|| {
+            anyhow!(
+                "{} is not UTF-8 or a supported legacy text encoding",
+                path.display()
+            )
+        })?;
+        return Ok((content, TextFileEncoding::Utf16Be));
+    }
+
     let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
     if bytes[..sniff_len].contains(&0) {
         bail!("{} looks like a binary file", path.display());
     }
 
-    String::from_utf8(bytes).map_err(|_| anyhow!("{} is not UTF-8 text", path.display()))
+    match String::from_utf8(bytes) {
+        Ok(content) => Ok((content, TextFileEncoding::Utf8)),
+        Err(error) => {
+            let bytes = error.into_bytes();
+            let mut candidates = Vec::with_capacity(LEGACY_TEXT_ENCODINGS.len() + 1);
+            if let Some(detected) = detect_legacy_encoding(&bytes) {
+                candidates.push(detected);
+            }
+            candidates.extend_from_slice(LEGACY_TEXT_ENCODINGS);
+            for (encoding, label) in candidates {
+                let (decoded, _, had_errors) = encoding.decode(&bytes);
+                if !had_errors {
+                    return Ok((decoded.into_owned(), label));
+                }
+            }
+            bail!(
+                "{} is not UTF-8 or a supported legacy text encoding",
+                path.display()
+            );
+        }
+    }
 }
 
-fn write_text_file(path: &Path, content: &str, expected: Option<&str>) -> anyhow::Result<()> {
+fn encode_editable_text(
+    path: &Path,
+    content: &str,
+    encoding: TextFileEncoding,
+) -> anyhow::Result<Vec<u8>> {
+    let with_bom = |bom: [u8; 2], body: Vec<u8>| {
+        let mut out = Vec::with_capacity(bom.len() + body.len());
+        out.extend_from_slice(&bom);
+        out.extend_from_slice(&body);
+        out
+    };
+    match encoding {
+        TextFileEncoding::Utf8 => Ok(content.as_bytes().to_vec()),
+        TextFileEncoding::Utf8Bom => {
+            let mut out = Vec::with_capacity(content.len() + 3);
+            out.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+            out.extend_from_slice(content.as_bytes());
+            Ok(out)
+        }
+        TextFileEncoding::Utf16Le => Ok(with_bom(
+            [0xff, 0xfe],
+            content
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        )),
+        TextFileEncoding::Utf16Be => Ok(with_bom(
+            [0xfe, 0xff],
+            content
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect(),
+        )),
+        legacy => {
+            let encoding = legacy_encoding_for(legacy).expect("legacy encoding has a mapping");
+            let (encoded, _, had_errors) = encoding.encode(content);
+            if had_errors {
+                bail!(
+                    "{} contains characters that cannot be encoded as {:?}",
+                    path.display(),
+                    legacy
+                );
+            }
+            Ok(encoded.into_owned())
+        }
+    }
+}
+
+fn write_text_file(
+    path: &Path,
+    content: &str,
+    expected: Option<&str>,
+    encoding: TextFileEncoding,
+) -> anyhow::Result<()> {
     if let Some(expected) = expected {
         match fs::read(path) {
             Ok(bytes) => {
-                let matches = std::str::from_utf8(&bytes)
-                    .is_ok_and(|current| text_fingerprint(current) == expected);
+                let matches = decode_editable_text(path, bytes)
+                    .is_ok_and(|(current, _)| text_fingerprint(&current) == expected);
                 if !matches {
                     bail!("{TEXT_FILE_CONFLICT_ERROR}: {}", path.display());
                 }
@@ -450,9 +624,10 @@ fn write_text_file(path: &Path, content: &str, expected: Option<&str>) -> anyhow
             real.display()
         )
     })?;
+    let encoded = encode_editable_text(path, content, encoding)?;
     let temp = parent.join(format!(".narel-save-{}.tmp", uuid::Uuid::new_v4()));
 
-    if let Err(error) = fs::write(&temp, content) {
+    if let Err(error) = fs::write(&temp, &encoded) {
         let _ = fs::remove_file(&temp);
         return Err(error)
             .with_context(|| format!("could not write temporary file {}", temp.display()));
@@ -462,7 +637,7 @@ fn write_text_file(path: &Path, content: &str, expected: Option<&str>) -> anyhow
     }
     if fs::rename(&temp, &real).is_err() {
         let _ = fs::remove_file(&temp);
-        fs::write(&real, content)
+        fs::write(&real, &encoded)
             .with_context(|| format!("could not write file {}", path.display()))?;
     }
     Ok(())
@@ -1088,7 +1263,9 @@ mod tests {
         let content = "line\n".repeat(10_000);
         fs::write(root.join("large.txt"), &content).unwrap();
 
-        let WorkspaceResult::TextFile { content: restored } =
+        let WorkspaceResult::TextFile {
+            content: restored, ..
+        } =
             execute(WorkspaceOperation::ReadTextFile {
                 root: root.clone(),
                 relative_path: PathBuf::from("large.txt"),
@@ -1142,10 +1319,132 @@ mod tests {
         let utf8_err = read("latin1.txt").unwrap_err().to_string();
         assert!(utf8_err.contains("UTF-8"), "{utf8_err}");
 
-        let WorkspaceResult::TextFile { content } = read("valid.txt").unwrap() else {
+        let WorkspaceResult::TextFile { content, encoding } = read("valid.txt").unwrap() else {
             panic!("unexpected workspace response");
         };
         assert_eq!(content, "hello\nworld\n");
+        assert_eq!(encoding, TextFileEncoding::Utf8);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_encodings_round_trip_through_the_editor() {
+        let root = std::env::temp_dir().join(format!("waku-editor-encoding-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let text = "// \u{4e2d}\u{6587}\u{6ce8}\u{91ca}\nint main(void) { return 0; }\n";
+
+        let (gbk, _, had_errors) = encoding_rs::GB18030.encode(text);
+        assert!(!had_errors);
+        fs::write(root.join("gbk.c"), &gbk).unwrap();
+
+        let mut bom_utf8 = vec![0xef, 0xbb, 0xbf];
+        bom_utf8.extend_from_slice(text.as_bytes());
+        fs::write(root.join("bom_utf8.c"), &bom_utf8).unwrap();
+
+        let mut utf16 = vec![0xff, 0xfe];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(root.join("utf16.c"), &utf16).unwrap();
+
+        let read = |relative_path: &str| {
+            let WorkspaceResult::TextFile { content, encoding } =
+                execute(WorkspaceOperation::ReadTextFile {
+                    root: root.clone(),
+                    relative_path: PathBuf::from(relative_path),
+                })
+                .unwrap()
+            else {
+                panic!("unexpected workspace response");
+            };
+            (content, encoding)
+        };
+
+        for (name, expected_encoding) in [
+            ("gbk.c", TextFileEncoding::Gb18030),
+            ("bom_utf8.c", TextFileEncoding::Utf8Bom),
+            ("utf16.c", TextFileEncoding::Utf16Le),
+        ] {
+            let (content, encoding) = read(name);
+            assert_eq!(content, text, "{name}");
+            assert_eq!(encoding, expected_encoding, "{name}");
+
+            let updated = format!("{text}// saved\n");
+            execute(WorkspaceOperation::WriteTextFile {
+                root: root.clone(),
+                relative_path: PathBuf::from(name),
+                content: updated.clone(),
+                expected_fingerprint: Some(text_fingerprint(text)),
+                encoding,
+            })
+            .unwrap();
+
+            // Saving keeps the original encoding and BOM instead of silently
+            // converting the file to plain UTF-8.
+            let (reloaded, reloaded_encoding) = read(name);
+            assert_eq!(reloaded, updated, "{name}");
+            assert_eq!(reloaded_encoding, expected_encoding, "{name}");
+            let bytes = fs::read(root.join(name)).unwrap();
+            match expected_encoding {
+                TextFileEncoding::Gb18030 => {
+                    assert!(!bytes.starts_with(&[0xef, 0xbb, 0xbf]));
+                    assert_eq!(bytes, encoding_rs::GB18030.encode(&updated).0.as_ref());
+                }
+                TextFileEncoding::Utf8Bom => assert!(bytes.starts_with(&[0xef, 0xbb, 0xbf])),
+                TextFileEncoding::Utf16Le => assert!(bytes.starts_with(&[0xff, 0xfe])),
+                _ => unreachable!(),
+            }
+        }
+
+        // Other common legacy encodings decode without mojibake and round-trip.
+        for (name, encoding, sample, rs_encoding) in [
+            (
+                "big5.txt",
+                TextFileEncoding::Big5,
+                "// \u{9019}\u{662f}\u{4e00}\u{500b}\u{6e2c}\u{8a66}\u{6a94}\u{6848}\u{ff0c}\u{7528}\u{4f86}\u{6aa2}\u{67e5}\u{7e41}\u{9ad4}\u{4e2d}\u{6587}\u{8a3b}\u{89e3}\u{662f}\u{5426}\u{6703}\u{986f}\u{793a}\u{6b63}\u{5e38}\u{3002}\n// \u{7b2c}\u{4e8c}\u{884c}\u{ff1a}\u{958b}\u{767c}\u{677f}\u{539f}\u{578b}\u{6309}\u{9375}\u{4ea4}\u{4e92}\u{8207}\u{9078}\u{55ae}\u{4ecb}\u{9762}\u{65b9}\u{6848}\u{3002}\nint main(void) { return 0; }\n",
+                encoding_rs::BIG5,
+            ),
+            (
+                "sjis.txt",
+                TextFileEncoding::ShiftJis,
+                "// \u{3053}\u{308c}\u{306f}\u{30c6}\u{30b9}\u{30c8}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3067}\u{3059}\u{3002}\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{30b3}\u{30e1}\u{30f3}\u{30c8}\u{304c}\u{6b63}\u{3057}\u{304f}\u{8868}\u{793a}\u{3055}\u{308c}\u{308b}\u{304b}\u{78ba}\u{8a8d}\u{3057}\u{307e}\u{3059}\u{3002}\nint main(void) { return 0; }\n",
+                encoding_rs::SHIFT_JIS,
+            ),
+            (
+                "euckr.txt",
+                TextFileEncoding::EucKr,
+                "// \u{c774}\u{ac83}\u{c740} \u{d14c}\u{c2a4}\u{d2b8} \u{d30c}\u{c77c}\u{c785}\u{b2c8}\u{b2e4}. \u{d55c}\u{ad6d}\u{c5b4} \u{c8fc}\u{c11d}\u{c774} \u{c62c}\u{bc14}\u{b974}\u{ac8c} \u{d45c}\u{c2dc}\u{b418}\u{b294}\u{c9c0} \u{d655}\u{c778}\u{d569}\u{b2c8}\u{b2e4}.\nint main(void) { return 0; }\n",
+                encoding_rs::EUC_KR,
+            ),
+            (
+                "cp1252.txt",
+                TextFileEncoding::Windows1252,
+                "// caf\u{e9} na\u{ef}ve\n",
+                encoding_rs::WINDOWS_1252,
+            ),
+        ] {
+            let (encoded, _, had_errors) = rs_encoding.encode(sample);
+            assert!(!had_errors, "{name}");
+            fs::write(root.join(name), &encoded).unwrap();
+
+            let (content, detected) = read(name);
+            assert_eq!(content, sample, "{name}");
+            assert_eq!(detected, encoding, "{name}");
+
+            let updated = format!("{sample}// saved\n");
+            execute(WorkspaceOperation::WriteTextFile {
+                root: root.clone(),
+                relative_path: PathBuf::from(name),
+                content: updated.clone(),
+                expected_fingerprint: Some(text_fingerprint(sample)),
+                encoding: detected,
+            })
+            .unwrap();
+            assert_eq!(
+                fs::read(root.join(name)).unwrap(),
+                rs_encoding.encode(&updated).0.as_ref(),
+                "{name}"
+            );
+        }
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -2287,6 +2586,7 @@ mod tests {
             relative_path: PathBuf::from("note.txt"),
             content: "updated".to_owned(),
             expected_fingerprint: Some(initial_fp.clone()),
+            encoding: TextFileEncoding::Utf8,
         })
         .unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "updated");
@@ -2297,6 +2597,7 @@ mod tests {
             relative_path: PathBuf::from("note.txt"),
             content: "clobbered".to_owned(),
             expected_fingerprint: Some(initial_fp),
+            encoding: TextFileEncoding::Utf8,
         })
         .unwrap_err()
         .to_string();
@@ -2309,6 +2610,7 @@ mod tests {
             relative_path: PathBuf::from("missing.txt"),
             content: "new".to_owned(),
             expected_fingerprint: Some(text_fingerprint("")),
+            encoding: TextFileEncoding::Utf8,
         })
         .unwrap_err()
         .to_string();
@@ -2324,6 +2626,7 @@ mod tests {
             relative_path: PathBuf::from("nonutf8.txt"),
             content: "utf8".to_owned(),
             expected_fingerprint: Some(text_fingerprint("\u{fffd}\u{fffd}a")),
+            encoding: TextFileEncoding::Utf8,
         })
         .unwrap_err()
         .to_string();
@@ -2338,6 +2641,7 @@ mod tests {
             relative_path: PathBuf::from("note.txt"),
             content: "forced".to_owned(),
             expected_fingerprint: None,
+            encoding: TextFileEncoding::Utf8,
         })
         .unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "forced");
@@ -2375,6 +2679,7 @@ mod tests {
             relative_path: PathBuf::from("link.txt"),
             content: "after".to_owned(),
             expected_fingerprint: Some(text_fingerprint("before")),
+            encoding: TextFileEncoding::Utf8,
         })
         .unwrap();
 

@@ -20,6 +20,27 @@ pub const UPLOAD_TEMP_SUFFIX: &str = ".partial";
 /// no longer matches the fingerprint of the content the editor loaded.
 pub const TEXT_FILE_CONFLICT_ERROR: &str = "the file changed on disk since it was opened";
 
+/// On-disk text encoding of an editable workspace file. The daemon decodes the
+/// file with this encoding when it is opened and re-encodes with the same one
+/// when it is saved, so legacy sources (for example GBK-encoded C files for
+/// embedded toolchains) round-trip without being silently rewritten as UTF-8.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum TextFileEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Gb18030,
+    Big5,
+    ShiftJis,
+    EucJp,
+    EucKr,
+    Windows1252,
+    Windows1251,
+}
+
 /// Computes a stable content fingerprint (FNV-1a 64 over UTF-8 bytes) formatted
 /// as `<byte_len>:<hex_hash>` for detecting external edits before saving.
 pub fn text_fingerprint(content: &str) -> String {
@@ -116,6 +137,10 @@ pub enum WorkspaceOperation {
         /// unconditionally.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_fingerprint: Option<String>,
+        /// Encoding the editor opened the file with; the daemon writes the
+        /// saved text back in the same encoding.
+        #[serde(default)]
+        encoding: TextFileEncoding,
     },
     /// Reads one bounded chunk of a file starting at `offset`, so arbitrarily
     /// large files travel as many small messages instead of one that the wire
@@ -315,6 +340,8 @@ pub enum WorkspaceResult {
     },
     TextFile {
         content: String,
+        #[serde(default)]
+        encoding: TextFileEncoding,
     },
     FileChunk {
         /// Base64-encoded file bytes at the requested offset, matching the
