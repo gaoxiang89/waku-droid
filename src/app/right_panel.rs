@@ -1452,31 +1452,50 @@ fn file_highlighter_language(relative_path: &str) -> &'static str {
     }
 }
 
-/// Reads a file for the editor, returning its text and whether it can be saved.
-///
-/// One unbounded `read_to_string`, so callers keep it off the UI thread; the
-/// only caller is [`Waku::read_right_panel_file_into_editor`].
+fn svg_preview(source: &str) -> Arc<gpui::Image> {
+    Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Svg,
+        source.as_bytes().to_vec(),
+    ))
+}
+
+enum PanelFile {
+    Text(String, Option<Arc<gpui::Image>>),
+    Image(Arc<gpui::Image>),
+    Error(String),
+}
+
+/// SVG stays editable. All other image formats bypass the text reader.
+fn binary_image_format(path: &str) -> Option<gpui::ImageFormat> {
+    markdown_images::image_format_for_name(path).filter(|format| *format != gpui::ImageFormat::Svg)
+}
+
 fn read_right_panel_file(
     workspace: &waku_client::WorkspaceClient,
     project_path: &Path,
     relative_path: &str,
-) -> (String, bool) {
+) -> PanelFile {
+    if let Some(format) = binary_image_format(relative_path) {
+        return match markdown_images::read_workspace_image(workspace, project_path, relative_path) {
+            Ok(bytes) => PanelFile::Image(Arc::new(gpui::Image::from_bytes(format, bytes))),
+            Err(error) => PanelFile::Error(format!("{}\n{error}", tr!("files.image_unavailable"))),
+        };
+    }
     match workspace.request(waku_client::WorkspaceOperation::ReadTextFile {
         root: project_path.to_path_buf(),
         relative_path: PathBuf::from(relative_path),
     }) {
-        Ok(waku_client::WorkspaceResult::TextFile { content }) => (content, true),
-        Ok(_) => (
-            tr!(
-                "files.unable_to_edit",
-                error = "the daemon returned an invalid file response"
-            ),
-            false,
-        ),
-        Err(error) => (
-            tr!("files.unable_to_edit", error = error.to_string()),
-            false,
-        ),
+        Ok(waku_client::WorkspaceResult::TextFile { content }) => {
+            let image = (markdown_images::image_format_for_name(relative_path)
+                == Some(gpui::ImageFormat::Svg))
+            .then(|| svg_preview(&content));
+            PanelFile::Text(content, image)
+        }
+        Ok(_) => PanelFile::Error(tr!(
+            "files.unable_to_edit",
+            error = "the daemon returned an invalid file response"
+        )),
+        Err(error) => PanelFile::Error(tr!("files.unable_to_edit", error = error.to_string())),
     }
 }
 
@@ -2100,6 +2119,31 @@ fn upload_file_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_image_routing_preserves_svg_source_and_binary_checks_for_other_files() {
+        assert_eq!(
+            binary_image_format("docs/diagrams/NRH01-SDD-001-hardware-interaction.png"),
+            Some(gpui::ImageFormat::Png)
+        );
+        assert_eq!(
+            binary_image_format("photos/TEST.JPEG"),
+            Some(gpui::ImageFormat::Jpeg)
+        );
+        assert_eq!(binary_image_format("diagram.SVG"), None);
+        assert_eq!(binary_image_format("firmware.bin"), None);
+        assert_eq!(binary_image_format("image.png.md"), None);
+    }
+
+    #[test]
+    fn svg_preview_uses_current_source_and_decodes() {
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4"/></svg>"#;
+        let image = svg_preview(source);
+        assert_eq!(image.bytes(), source.as_bytes());
+        image
+            .to_image_data(gpui::SvgRenderer::new(Arc::new(())))
+            .unwrap();
+    }
 
     #[test]
     fn transcript_file_links_route_by_the_active_workspace() {
@@ -3649,6 +3693,8 @@ impl Waku {
             }
             if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
                 editor.pending_goto = Some(location);
+                editor.show_svg_source = markdown_images::image_format_for_name(&relative_path)
+                    == Some(gpui::ImageFormat::Svg);
                 if !editor.reading {
                     let state = editor.state.clone();
                     let range = state.read(cx).line_column_range(location.0, location.1);
@@ -6173,11 +6219,35 @@ impl Waku {
         let (editor_state, writable, _) =
             self.ensure_right_panel_file_editor(&relative_path, window, cx);
 
-        // Markdown files carry the global source/preview toggle; every other
-        // language always shows source.
+        let editor = &self.right_panel_file_editors[&relative_path];
+        let is_svg = writable
+            && markdown_images::image_format_for_name(&relative_path)
+                == Some(gpui::ImageFormat::Svg);
         let is_markdown = file_highlighter_language(&relative_path) == "markdown";
-        let preview = is_markdown && self.state.markdown_preview;
-        let body = if preview {
+        let preview =
+            (is_markdown && self.state.markdown_preview) || (is_svg && !editor.show_svg_source);
+        let body = if let Some(image) = editor.image.clone().filter(|_| !editor.show_svg_source) {
+            use gpui::StyledImage as _;
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .p(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(
+                    gpui::img(image)
+                        .id("file-image-preview")
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .with_loading(|| div().child(tr!("files.loading_file")).into_any_element())
+                        .with_fallback(|| {
+                            div()
+                                .child(tr!("files.image_unavailable"))
+                                .into_any_element()
+                        }),
+                )
+        } else if is_markdown && preview {
             self.render_file_markdown_preview(&relative_path, &editor_state, cx)
         } else {
             self.render_file_editor_body(
@@ -6189,10 +6259,27 @@ impl Waku {
                 cx,
             )
         };
-        let preview_toggle = is_markdown.then(|| {
+        let preview_toggle = (is_markdown || is_svg).then(|| {
+            let path = relative_path.clone();
+            let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+                if is_svg {
+                    if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
+                        editor.show_svg_source = !editor.show_svg_source;
+                        if !editor.show_svg_source {
+                            editor.image = Some(svg_preview(editor.state.read(cx).content()));
+                        }
+                        cx.notify();
+                    }
+                } else {
+                    this.toggle_markdown_preview(cx);
+                }
+            };
+            let click = toggle.clone();
             let focus = self.transcript_control_focus("file-markdown-preview-toggle", cx);
             let (icon_path, label) = if preview {
                 ("icons/pencil.svg", tr!("files.edit_markdown_source"))
+            } else if is_svg {
+                ("icons/eye.svg", tr!("files.preview_image"))
             } else {
                 ("icons/eye.svg", tr!("files.preview_markdown"))
             };
@@ -6211,10 +6298,10 @@ impl Waku {
                 .hover(|style| style.bg(theme.overlay))
                 .child(icon(icon_path, 12.0, theme.text_tertiary))
                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_markdown_preview(cx)))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.toggle_markdown_preview(cx);
+                        toggle(this, cx);
                         cx.stop_propagation();
                     }
                 }))
@@ -6285,6 +6372,10 @@ impl Waku {
         self.right_panel_file_editors.insert(
             relative_path.to_owned(),
             RightPanelFileEditor {
+                image: None,
+                show_svg_source: pending_goto.is_some()
+                    && markdown_images::image_format_for_name(relative_path)
+                        == Some(gpui::ImageFormat::Svg),
                 state: state.clone(),
                 disk_content: String::new(),
                 writable: false,
@@ -6338,9 +6429,7 @@ impl Waku {
 
     /// Reads a file into its editor off the UI thread.
     ///
-    /// One `read_to_string` of an arbitrarily large file — hundreds of frames
-    /// for a big one — so it never runs in a frame. The editor keeps whatever
-    /// it is already showing until the read lands.
+    /// The editor keeps its current contents until the read lands.
     ///
     /// The result is applied only if the same session is still selected and the
     /// editor is still the one that asked, so a read started before a project
@@ -6372,6 +6461,7 @@ impl Waku {
         editor.reading = true;
         editor.read_epoch += 1;
         let epoch = editor.read_epoch;
+        let editor_id = editor.state.entity_id();
         let workspace = waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone());
 
         cx.spawn(async move |waku, cx| {
@@ -6385,6 +6475,13 @@ impl Waku {
                 .await;
             waku.update(cx, |waku, cx| {
                 if waku
+                    .right_panel_file_editors
+                    .get(&relative_path)
+                    .is_none_or(|editor| editor.state.entity_id() != editor_id)
+                {
+                    return;
+                }
+                if waku
                     .selected_workspace_path()
                     .is_none_or(|path| path != project_path)
                 {
@@ -6396,7 +6493,11 @@ impl Waku {
                     }
                     return;
                 }
-                let (content, writable) = read;
+                let (content, writable, image) = match read {
+                    PanelFile::Text(text, image) => (text, true, image),
+                    PanelFile::Image(image) => (String::new(), false, Some(image)),
+                    PanelFile::Error(message) => (message, false, None),
+                };
                 let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path) else {
                     return;
                 };
@@ -6411,9 +6512,14 @@ impl Waku {
                 if editor.dirty {
                     return;
                 }
-                if editor.disk_content == content && editor.writable == writable {
+                if editor.disk_content == content
+                    && editor.writable == writable
+                    && editor.image.as_ref().map(|i| i.id()) == image.as_ref().map(|i| i.id())
+                {
                     return;
                 }
+                editor.show_svg_source &= writable && image.is_some();
+                editor.image = image;
                 editor.disk_content = content.clone();
                 editor.writable = writable;
                 editor.dirty = false;

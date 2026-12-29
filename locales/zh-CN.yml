@@ -414,6 +414,8 @@ files.copy_path: 复制绝对路径
 files.copy_relative_path: 复制相对路径
 files.path_copied: 已复制路径
 files.invalid_name: "名称不能为空,也不能包含路径分隔符"
+files.preview_image: 预览图片
+files.image_unavailable: 无法显示此图片
 files.preview_markdown: 预览 Markdown
 files.edit_markdown_source: 编辑源码
 files.resize_tree: 调整文件树宽度

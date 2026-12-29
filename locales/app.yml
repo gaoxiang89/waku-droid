@@ -852,6 +852,10 @@ files.path_copied:
   en: Copied path
 files.invalid_name:
   en: "Names cannot be empty or contain path separators"
+files.preview_image:
+  en: Preview image
+files.image_unavailable:
+  en: Unable to display this image
 files.preview_markdown:
   en: Preview markdown
 files.edit_markdown_source:

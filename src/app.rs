@@ -410,6 +410,8 @@ impl Render for WakuPane {
 
 pub(super) struct RightPanelFileEditor {
     pub(super) state: Entity<TextInput>,
+    pub(super) image: Option<Arc<gpui::Image>>,
+    pub(super) show_svg_source: bool,
     pub(super) disk_content: String,
     pub(super) writable: bool,
     pub(super) dirty: bool,

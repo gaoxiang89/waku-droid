@@ -438,6 +438,8 @@ files.copy_path: パスをコピー
 files.copy_relative_path: 相対パスをコピー
 files.path_copied: パスをコピーしました
 files.invalid_name: "名前を空にすること、パス区切り文字を含めることはできません"
+files.preview_image: 画像をプレビュー
+files.image_unavailable: この画像を表示できません
 files.preview_markdown: Markdown をプレビュー
 files.edit_markdown_source: ソースを編集
 files.resize_tree: ファイルツリーの幅を変更

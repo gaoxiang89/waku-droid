@@ -102,6 +102,14 @@ impl Waku {
 fn read_host_file(workspace: &waku_client::WorkspaceClient, path: &str) -> anyhow::Result<Vec<u8>> {
     let (root, name) =
         image_path::split_parent(path).ok_or_else(|| anyhow::anyhow!("not a file path: {path}"))?;
+    read_workspace_image(workspace, Path::new(root), name)
+}
+
+pub(super) fn read_workspace_image(
+    workspace: &waku_client::WorkspaceClient,
+    root: &Path,
+    name: &str,
+) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
         let response = workspace.request(waku_client::WorkspaceOperation::ReadFileChunk {
@@ -118,7 +126,7 @@ fn read_host_file(workspace: &waku_client::WorkspaceClient, path: &str) -> anyho
             anyhow::bail!("the daemon returned an invalid file response");
         };
         if total_bytes > MAX_IMAGE_BYTES {
-            anyhow::bail!("{path} is larger than {} MB", MAX_IMAGE_BYTES / 1024 / 1024);
+            anyhow::bail!("{name} is larger than {} MB", MAX_IMAGE_BYTES / 1024 / 1024);
         }
         let chunk = base64::engine::general_purpose::STANDARD.decode(chunk.trim())?;
         if chunk.is_empty() {
