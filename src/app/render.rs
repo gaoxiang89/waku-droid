@@ -686,6 +686,11 @@ impl Render for Waku {
             .children(daemon_replace_dialog)
             .children(git_graph_dialog)
             .children(remote_folder_picker)
+            .children(
+                self.image_viewer
+                    .clone()
+                    .map(|viewer| div().absolute().inset_0().occlude().child(viewer)),
+            )
             .into_any_element();
 
         self.render_window_frame(content, window, cx)

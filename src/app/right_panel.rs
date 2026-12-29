@@ -6751,6 +6751,7 @@ impl Waku {
         )
         .with_math_enabled(self.state.render_math)
         .with_math_context_menu(self.menu_handle("file-preview-math", cx))
+        .with_image_handler(Self::image_preview_handler(cx))
         .with_link_handler(self.markdown_link_handler.clone());
         // Images resolve the way VS Code's preview resolves them: next to the
         // file, and `/`-leading against the workspace root.

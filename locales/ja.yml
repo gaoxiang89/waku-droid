@@ -441,6 +441,9 @@ files.invalid_name: "名前を空にすること、パス区切り文字を含�
 files.office_failed: この文書をプレビューできません
 files.office_section: セクション
 files.preview_image: 画像をプレビュー
+files.zoom_out: 縮小
+files.zoom_in: 拡大
+files.fit_image: ウィンドウに合わせる
 files.image_unavailable: この画像を表示できません
 files.preview_markdown: Markdown をプレビュー
 files.edit_markdown_source: ソースを編集

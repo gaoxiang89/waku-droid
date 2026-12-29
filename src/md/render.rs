@@ -93,6 +93,7 @@ pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut gpui::App)>;
 /// document's host. Like [`LinkHandler`], it keeps the renderer unaware of
 /// daemons: a view without one shows file images as their caption.
 pub type ImageLoader = Rc<dyn Fn(&ImagePath) -> gpui::ImageSource>;
+pub type ImageHandler = Rc<dyn Fn(gpui::ImageSource, &mut Window, &mut gpui::App)>;
 
 // ── Layout metrics ─────────────────────────────────────────────────────────
 //
@@ -632,6 +633,7 @@ pub struct Ctx<'a> {
     link_handler: Option<LinkHandler>,
     image_base: ImageBase,
     image_loader: Option<ImageLoader>,
+    image_handler: Option<ImageHandler>,
     /// Cross-frame flatten cache, when this render has one to consult.
     cache: Option<&'a MarkdownView>,
     next_ordinal: Cell<usize>,
@@ -663,6 +665,7 @@ impl<'a> Ctx<'a> {
             link_handler: None,
             image_base: ImageBase::default(),
             image_loader: None,
+            image_handler: None,
             cache: None,
             next_ordinal: Cell::new(0),
             starts_block: Cell::new(true),
@@ -682,6 +685,11 @@ impl<'a> Ctx<'a> {
 
     pub fn with_link_handler(mut self, handler: LinkHandler) -> Self {
         self.link_handler = Some(handler);
+        self
+    }
+
+    pub fn with_image_handler(mut self, handler: ImageHandler) -> Self {
+        self.image_handler = Some(handler);
         self
     }
 
@@ -732,6 +740,7 @@ impl<'a> Ctx<'a> {
             link_handler: self.link_handler.clone(),
             image_base: self.image_base.clone(),
             image_loader: self.image_loader.clone(),
+            image_handler: self.image_handler.clone(),
             cache: Some(view),
             next_ordinal: Cell::new(self.next_ordinal.get()),
             starts_block: Cell::new(self.starts_block.get()),
@@ -1746,9 +1755,35 @@ fn render_image(url: &str, alt: &str, link: Option<&str>, ctx: &Ctx) -> AnyEleme
                 .into_any_element()
         }
     };
+    // Linked images retain their Markdown navigation, including keyboard activation.
+    let preview = ctx
+        .image_handler
+        .as_ref()
+        .filter(|_| link.is_none())
+        .zip(source.as_ref())
+        .map(|(handler, source)| (handler.clone(), source.clone()));
     let image = match source {
         Some(source) => img(source)
             .id(id)
+            .when_some(preview, |image, (open, source)| {
+                let click = open.clone();
+                let clicked = source.clone();
+                image
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .focus_visible(move |style| style.border_1().border_color(palette.accent))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        click(clicked.clone(), window, cx);
+                    })
+                    .on_key_down(move |event, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            open(source.clone(), window, cx);
+                        }
+                    })
+            })
             .max_w(relative(1.0))
             .max_h(px(MAX_HEIGHT))
             .rounded(px(6.0))

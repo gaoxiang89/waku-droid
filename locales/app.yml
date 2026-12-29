@@ -858,6 +858,12 @@ files.office_section:
   en: Section
 files.preview_image:
   en: Preview image
+files.zoom_out:
+  en: Zoom out
+files.zoom_in:
+  en: Zoom in
+files.fit_image:
+  en: Fit to window
 files.image_unavailable:
   en: Unable to display this image
 files.preview_markdown:

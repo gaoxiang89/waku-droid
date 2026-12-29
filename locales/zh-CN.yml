@@ -417,6 +417,9 @@ files.invalid_name: "名称不能为空,也不能包含路径分隔符"
 files.office_failed: 无法预览此文档
 files.office_section: 文档分段
 files.preview_image: 预览图片
+files.zoom_out: 缩小
+files.zoom_in: 放大
+files.fit_image: 适应窗口
 files.image_unavailable: 无法显示此图片
 files.preview_markdown: 预览 Markdown
 files.edit_markdown_source: 编辑源码
