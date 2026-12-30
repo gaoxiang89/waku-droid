@@ -306,6 +306,10 @@ common.copy_selection:
   en: Copy Selection
 common.copy_code:
   en: Copy Code
+common.wrap_code:
+  en: Wrap Lines
+common.unwrap_code:
+  en: Disable Line Wrap
 common.show_diagram_source:
   en: Show Source
 common.show_diagram:
@@ -314,6 +318,18 @@ common.diagram_render_failed:
   en: This diagram could not be drawn.
 common.copy_expression:
   en: Copy Expression
+markdown.callout_note:
+  en: Note
+markdown.callout_tip:
+  en: Tip
+markdown.callout_important:
+  en: Important
+markdown.callout_warning:
+  en: Warning
+markdown.callout_caution:
+  en: Caution
+markdown.frontmatter:
+  en: Frontmatter
 common.cancel:
   en: Cancel
 

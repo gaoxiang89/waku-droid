@@ -365,7 +365,7 @@ pub(super) fn element(
         search: ctx.search.clone(),
         palette: *ctx.palette,
         prose_color: ctx.prose_color(),
-        block_break: ctx.take_block_break(),
+        separator: ctx.take_separator(),
         request_frame,
     };
     wrapper
@@ -406,7 +406,7 @@ struct MathText {
     search: Option<SearchHighlights>,
     palette: Palette,
     prose_color: Hsla,
-    block_break: bool,
+    separator: CopySeparator,
     request_frame: bool,
 }
 
@@ -485,21 +485,34 @@ impl Element for MathText {
         drop(cache);
         let flat = self.flat.clone();
         let geometry = self.geometry.clone();
-        let alignment = if data.spans.len() == 1 && data.spans[0].display {
+        let display_only = data.spans.len() == 1 && data.spans[0].display;
+        let alignment = if display_only {
             TextAlign::Center
         } else {
             style.text_align
         };
         let id =
             window.request_measured_layout(Default::default(), move |known, available, _, _| {
-                let width = known
+                let mut cache = flat.math.as_ref().unwrap().cache.borrow_mut();
+                let available_width = known
                     .width
                     .or(match available.width {
                         AvailableSpace::Definite(width) => Some(width),
                         _ => None,
                     })
                     .map_or(f32::INFINITY, |width| f32::from(width).max(1.0));
-                let mut cache = flat.math.as_ref().unwrap().cache.borrow_mut();
+                // Wide display formulas keep their natural legible size inside
+                // their horizontal scroll container instead of shrinking tiny.
+                let width = if display_only && available_width.is_finite() {
+                    let natural = cache
+                        .metrics
+                        .first()
+                        .and_then(|metric| metric.map(|metric| metric.width))
+                        .unwrap_or(0.0);
+                    available_width.max(natural)
+                } else {
+                    available_width
+                };
                 let flow = cache.flow(width, line_height, alignment);
                 let size = flow.size;
                 *geometry.0.borrow_mut() = Some((Bounds::new(point(px(0.0), px(0.0)), size), flow));
@@ -553,11 +566,28 @@ impl Element for MathText {
                 wash(rect, self.palette.code_wash, CODE_WASH_RADIUS, window);
             }
         }
+        for range in &self.flat.kbd_ranges {
+            for rect in
+                self.geometry
+                    .range_rects_padded(range, CODE_WASH_PAD_X + 1.0, CODE_WASH_INSET_Y)
+            {
+                window.paint_quad(quad(
+                    rect,
+                    px(CODE_WASH_RADIUS),
+                    self.palette.overlay,
+                    px(1.0),
+                    self.palette.border,
+                    BorderStyle::default(),
+                ));
+            }
+        }
         if let Some(search) = &self.search {
-            for found in search
+            let first = search
                 .matches
+                .partition_point(|found| found.ordinal < self.key.index);
+            for found in search.matches[first..]
                 .iter()
-                .filter(|found| found.ordinal == self.key.index)
+                .take_while(|found| found.ordinal == self.key.index)
             {
                 let color = if search.active.as_ref() == Some(found) {
                     self.palette.active_search_match
@@ -628,7 +658,7 @@ impl Element for MathText {
         self.selection.registry.borrow_mut().push(RegisteredText {
             key: self.key.clone(),
             text: Rc::from(self.flat.text.as_ref()),
-            block_break: self.block_break,
+            separator: self.separator,
             geometry: TextGeometry::Math(self.geometry.clone()),
         });
     }

@@ -159,10 +159,18 @@ onboarding.description: このコンピューターや接続先のホストで�
 common.copied: コピーしました
 common.copy_selection: 選択範囲をコピー
 common.copy_code: コードをコピー
+common.wrap_code: 折り返しを有効化
+common.unwrap_code: 折り返しを無効化
 common.show_diagram_source: ソースを表示
 common.show_diagram: 図を表示
 common.diagram_render_failed: この図を描画できませんでした。
 common.copy_expression: 数式をコピー
+markdown.callout_note: メモ
+markdown.callout_tip: ヒント
+markdown.callout_important: 重要
+markdown.callout_warning: 警告
+markdown.callout_caution: 注意
+markdown.frontmatter: フロントマター
 common.cancel: キャンセル
 
 common.close: 閉じる

@@ -249,7 +249,7 @@ fn strip_query(url: &str) -> &str {
     url.find(['?', '#']).map_or(url, |index| &url[..index])
 }
 
-fn percent_decode(path: &str) -> String {
+pub(crate) fn percent_decode(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -408,7 +408,11 @@ mod tests {
             r"C:\a.png",
             r"\\server\share\a.png",
         ] {
-            assert_eq!(resolve_relative_link(&posix, non_relative), None, "{non_relative}");
+            assert_eq!(
+                resolve_relative_link(&posix, non_relative),
+                None,
+                "{non_relative}"
+            );
         }
         assert_eq!(
             resolve_relative_link(&ImageBase::default(), "img/a.png"),

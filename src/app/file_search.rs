@@ -39,6 +39,10 @@ pub(super) struct FileSearch {
     current: Option<usize>,
     /// The scan stopped at the cap; the count shows `m+`.
     limited: bool,
+    /// Rendered-Markdown element matches for the same file when previewed.
+    markdown_matches: Rc<Vec<md::render::TextSearchMatch>>,
+    markdown_current: Option<usize>,
+    markdown_limited: bool,
     /// The query is a regular expression that does not compile.
     invalid: bool,
 }
@@ -217,12 +221,55 @@ impl Waku {
         self.file_search.as_ref().is_some_and(|search| search.open)
     }
 
+    fn is_markdown_preview_active(&self) -> bool {
+        self.state.markdown_preview
+            && self
+                .visible_right_panel_file_path()
+                .is_some_and(|path| right_panel::file_highlighter_language(&path) == "markdown")
+    }
+
+    pub(super) fn markdown_search_highlights(
+        &self,
+        relative_path: &str,
+    ) -> Option<md::render::SearchHighlights> {
+        let search = self
+            .file_search
+            .as_ref()
+            .filter(|search| search.open && search.path == relative_path)?;
+        if search.markdown_matches.is_empty() {
+            return None;
+        }
+        let active = search
+            .markdown_current
+            .and_then(|index| search.markdown_matches.get(index))
+            .cloned();
+        Some(md::render::SearchHighlights {
+            matches: search.markdown_matches.clone(),
+            active,
+        })
+    }
+
+    pub(super) fn refresh_file_search_for_preview_toggle(&mut self, cx: &mut Context<Self>) {
+        if self.file_search_open() {
+            self.refresh_file_search(SearchRefresh::Content, cx);
+        }
+    }
+
     fn file_search_target_focused(&self, window: &Window, cx: &App) -> bool {
         if self.file_search.as_ref().is_some_and(|search| {
             search.open
                 && (search.query.read(cx).focus().is_focused(window)
                     || search.replace.read(cx).focus().is_focused(window))
         }) {
+            return true;
+        }
+        if self.is_markdown_preview_active()
+            && self
+                .control_focuses
+                .borrow()
+                .get("markdown-preview-body")
+                .is_some_and(|focus| focus.contains_focused(window, cx))
+        {
             return true;
         }
         self.visible_right_panel_file_path()
@@ -272,6 +319,9 @@ impl Waku {
             matches: Vec::new(),
             current: None,
             limited: false,
+            markdown_matches: Rc::new(Vec::new()),
+            markdown_current: None,
+            markdown_limited: false,
             invalid: false,
         });
     }
@@ -290,22 +340,29 @@ impl Waku {
         };
         self.ensure_file_search(window, cx);
 
-        // Seed the query from the editor's selection, the way editors
-        // conventionally do, but only a single-line one: a multi-line
-        // selection means "search within", which this bar does not model.
-        let seed = self.right_panel_file_editors.get(&path).and_then(|editor| {
-            let editor = editor.state.read(cx);
-            let selection = editor.selected_range();
-            let text = editor.content().get(selection)?;
-            (!text.is_empty() && !text.contains('\n')).then(|| text.to_owned())
-        });
+        // Seed the query from the active surface's single-line selection.
+        let seed = if self.is_markdown_preview_active() {
+            self.file_preview_selection
+                .selection
+                .borrow()
+                .selected_text()
+                .filter(|text| !text.is_empty() && !text.contains('\n'))
+        } else {
+            self.right_panel_file_editors.get(&path).and_then(|editor| {
+                let editor = editor.state.read(cx);
+                let selection = editor.selected_range();
+                let text = editor.content().get(selection)?;
+                (!text.is_empty() && !text.contains('\n')).then(|| text.to_owned())
+            })
+        };
 
+        let allow_replace = with_replace && !self.is_markdown_preview_active();
         let search = self
             .file_search
             .as_mut()
             .expect("ensure_file_search just created it");
         search.open = true;
-        if with_replace {
+        if allow_replace {
             search.replace_visible = true;
         }
         let query = search.query.clone();
@@ -337,17 +394,30 @@ impl Waku {
         search.open = false;
         search.matches = Vec::new();
         search.current = None;
+        search.markdown_matches = Rc::new(Vec::new());
+        search.markdown_current = None;
+        search.markdown_limited = false;
         for editor in self.right_panel_file_editors.values() {
             editor.state.update(cx, |editor, cx| {
                 editor.set_search_matches(Vec::new(), None, cx)
             });
         }
-        if restore_editor_focus
-            && let Some(path) = self.visible_right_panel_file_path()
-            && let Some(editor) = self.right_panel_file_editors.get(&path)
-        {
-            let focus = editor.state.read(cx).focus();
-            window.focus(&focus, cx);
+        if restore_editor_focus {
+            if self.is_markdown_preview_active() {
+                if let Some(focus) = self
+                    .control_focuses
+                    .borrow()
+                    .get("markdown-preview-body")
+                    .cloned()
+                {
+                    window.focus(&focus, cx);
+                }
+            } else if let Some(path) = self.visible_right_panel_file_path()
+                && let Some(editor) = self.right_panel_file_editors.get(&path)
+            {
+                let focus = editor.state.read(cx).focus();
+                window.focus(&focus, cx);
+            }
         }
         cx.notify();
     }
@@ -361,6 +431,9 @@ impl Waku {
             search.path = String::new();
             search.matches = Vec::new();
             search.current = None;
+            search.markdown_matches = Rc::new(Vec::new());
+            search.markdown_current = None;
+            search.markdown_limited = false;
         }
         for editor in self.right_panel_file_editors.values() {
             editor.state.update(cx, |editor, cx| {
@@ -428,19 +501,32 @@ impl Waku {
             .right_panel_file_editors
             .get(&path)
             .map(|editor| editor.state.clone());
-        let (matches, limited, invalid) = match (
+        let markdown_preview = self.is_markdown_preview_active();
+        let (matches, limited, markdown_matches, markdown_limited, invalid) = match (
             &editor,
             compile_search(&query_text, case_sensitive, whole_word, use_regex),
         ) {
-            (None, _) | (_, CompiledSearch::Empty) => (Vec::new(), false, false),
-            (_, CompiledSearch::Invalid) => (Vec::new(), false, true),
+            (None, _) | (_, CompiledSearch::Empty) => (Vec::new(), false, Vec::new(), false, false),
+            (_, CompiledSearch::Invalid) => (Vec::new(), false, Vec::new(), false, true),
             (Some(editor), CompiledSearch::Ready(regex)) => {
-                let (matches, limited) = collect_search_matches(
-                    editor.read(cx).content(),
-                    &regex,
-                    Some(MAX_FILE_SEARCH_MATCHES),
-                );
-                (matches, limited, false)
+                let content = editor.read(cx).content_shared();
+                let (matches, limited) =
+                    collect_search_matches(content.as_ref(), &regex, Some(MAX_FILE_SEARCH_MATCHES));
+                // Rendered-element matches only feed the preview find bar.
+                // Sync the shared preview view before reading its ordinals so
+                // a search run between edits and render never scans stale text.
+                let (md_matches, md_limited) = if markdown_preview {
+                    let mut cache = self.file_preview_markdown.borrow_mut();
+                    if !matches!(cache.as_ref(), Some((cached, _)) if cached == &path) {
+                        *cache = Some((path.clone(), md::render::MarkdownView::new()));
+                    }
+                    let (_, view) = cache.as_mut().expect("entry ensured above");
+                    view.set_shared_text(&content, false);
+                    view.search_matches(&regex, MAX_FILE_SEARCH_MATCHES)
+                } else {
+                    (Vec::new(), false)
+                };
+                (matches, limited, md_matches, md_limited, false)
             }
         };
 
@@ -457,6 +543,19 @@ impl Waku {
             }
             SearchRefresh::Target(_) => match_at_or_after(&matches, 0),
         };
+        let markdown_current = if markdown_matches.is_empty() {
+            None
+        } else {
+            match &refresh {
+                SearchRefresh::Content => self
+                    .file_search
+                    .as_ref()
+                    .and_then(|search| search.markdown_current)
+                    .map(|index| index.min(markdown_matches.len() - 1))
+                    .or(Some(0)),
+                SearchRefresh::Query | SearchRefresh::Target(_) => Some(0),
+            }
+        };
 
         let search = self
             .file_search
@@ -466,10 +565,34 @@ impl Waku {
         search.matches = matches;
         search.current = current;
         search.limited = limited;
+        search.markdown_matches = Rc::new(markdown_matches);
+        search.markdown_current = markdown_current;
+        search.markdown_limited = markdown_limited;
         search.invalid = invalid;
 
         let follow = matches!(refresh, SearchRefresh::Query);
-        self.apply_file_search_to_editor(follow, follow, cx);
+        if self.is_markdown_preview_active() {
+            if follow {
+                self.reveal_markdown_search_match();
+            }
+            cx.notify();
+        } else {
+            self.apply_file_search_to_editor(follow, follow, cx);
+        }
+    }
+
+    fn reveal_markdown_search_match(&self) {
+        let Some(search) = self.file_search.as_ref().filter(|search| search.open) else {
+            return;
+        };
+        let Some(active) = search
+            .markdown_current
+            .and_then(|index| search.markdown_matches.get(index))
+        else {
+            return;
+        };
+        let block_ix = active.ordinal >> 16;
+        self.file_preview_list_state.scroll_to_reveal_item(block_ix);
     }
 
     /// Pushes the match list into the searched editor, optionally moving its
@@ -525,6 +648,23 @@ impl Waku {
     }
 
     fn file_search_navigate(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        if self.is_markdown_preview_active() {
+            let Some(search) = self.file_search.as_mut().filter(|search| search.open) else {
+                return;
+            };
+            let count = search.markdown_matches.len();
+            if count == 0 {
+                return;
+            }
+            search.markdown_current = match search.markdown_current {
+                Some(current) if backwards => Some((current + count - 1) % count),
+                Some(current) => Some((current + 1) % count),
+                None => Some(if backwards { count - 1 } else { 0 }),
+            };
+            self.reveal_markdown_search_match();
+            cx.notify();
+            return;
+        }
         let Some(editor) = self.file_search_editor() else {
             return;
         };
@@ -551,6 +691,11 @@ impl Waku {
     }
 
     fn file_search_writable(&self) -> bool {
+        // Markdown preview presents itself as read-only: never let a hidden
+        // Replace shortcut mutate the source editor behind it.
+        if self.is_markdown_preview_active() {
+            return false;
+        }
         self.file_search
             .as_ref()
             .filter(|search| search.open)
@@ -785,7 +930,17 @@ impl Waku {
         // stay exactly aligned at any panel size.
         let input_width = (pane_width - FIND_BAR_CONTROLS_WIDTH).clamp(96.0, 380.0);
         let query_empty = search.query.read(cx).content().is_empty();
-        let has_matches = !search.matches.is_empty();
+        let preview_mode = !writable && self.is_markdown_preview_active();
+        let (total, current_idx, limited) = if preview_mode {
+            (
+                search.markdown_matches.len(),
+                search.markdown_current,
+                search.markdown_limited,
+            )
+        } else {
+            (search.matches.len(), search.current, search.limited)
+        };
+        let has_matches = total > 0;
         let replace_shown = search.replace_visible && writable;
 
         let count_label: Option<SharedString> = if query_empty {
@@ -795,9 +950,8 @@ impl Waku {
         } else if !has_matches {
             Some(tr!("find.no_results").into())
         } else {
-            let current = search.current.map(|index| index + 1).unwrap_or(0);
-            let total = search.matches.len();
-            let suffix = if search.limited { "+" } else { "" };
+            let current = current_idx.map(|index| index + 1).unwrap_or(0);
+            let suffix = if limited { "+" } else { "" };
             Some(SharedString::from(tr!(
                 "find.result_count",
                 current = current,

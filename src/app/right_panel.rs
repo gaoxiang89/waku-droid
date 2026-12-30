@@ -1133,9 +1133,7 @@ fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::
     md::render::FlatText {
         text: text.into(),
         runs,
-        links: Vec::new(),
-        code_ranges: Vec::new(),
-        math: None,
+        ..Default::default()
     }
 }
 
@@ -1406,7 +1404,7 @@ fn visible_working_tree_entries(
 
 /// The language name for a file, as understood by [`crate::md::highlight`].
 /// Names the lexer does not know simply render unhighlighted.
-fn file_highlighter_language(relative_path: &str) -> &'static str {
+pub(super) fn file_highlighter_language(relative_path: &str) -> &'static str {
     let file_name = relative_path
         .rsplit(['/', '\\'])
         .find(|segment| !segment.is_empty())
@@ -3985,6 +3983,7 @@ impl Waku {
                 && file_highlighter_language(&relative_path) == "markdown"
             {
                 self.state.markdown_preview = false;
+                self.refresh_file_search_for_preview_toggle(cx);
             }
             if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
                 editor.pending_goto = Some(location);
@@ -6546,7 +6545,13 @@ impl Waku {
                         }),
                 )
         } else if is_markdown && preview {
-            self.render_file_markdown_preview(&relative_path, &editor_state, cx)
+            self.render_file_markdown_preview(
+                &relative_path,
+                &editor_state,
+                panel_width,
+                window,
+                cx,
+            )
         } else {
             self.render_file_editor_body(
                 &relative_path,
@@ -7022,74 +7027,224 @@ impl Waku {
     /// choice follows the user across files and sessions.
     fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
         self.state.markdown_preview = !self.state.markdown_preview;
+        self.refresh_file_search_for_preview_toggle(cx);
         self.save();
         cx.notify();
     }
 
     /// The rendered-markdown alternative to the editor body, shown while the
     /// global preview toggle is on. It renders the editor's current text —
-    /// unsaved edits included — with the transcript's markdown engine; the
-    /// parse is cached per path, so re-rendering an unchanged document costs
-    /// `Rc` clones, not a re-parse. Reads only in-memory editor state: the
-    /// render path may not touch the filesystem.
+    /// unsaved edits included — with the markdown engine in a virtualized
+    /// `list()` so long documents lay out only visible blocks. Reads only
+    /// in-memory editor state: the render path may not touch the filesystem.
     fn render_file_markdown_preview(
         &mut self,
         relative_path: &str,
         editor_state: &Entity<TextInput>,
+        pane_width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.sync_file_search_target(relative_path, cx);
+        let find_bar = self.render_file_search_bar(pane_width, false, window, cx);
+
         let theme = Theme::current(cx);
         let palette = MarkdownPalette::from_theme(&theme);
-        let mut cache = self.file_preview_markdown.borrow_mut();
-        if !matches!(cache.as_ref(), Some((cached, _)) if cached == relative_path) {
-            *cache = Some((relative_path.to_owned(), MarkdownView::new()));
+        let content_shared = editor_state.read(cx).content_shared();
+        let (path_changed, text_changed, block_count) = {
+            let mut cache = self.file_preview_markdown.borrow_mut();
+            let path_changed =
+                !matches!(cache.as_ref(), Some((cached, _)) if cached == relative_path);
+            if path_changed {
+                *cache = Some((relative_path.to_owned(), MarkdownView::new()));
+            }
+            let (_, view) = cache.as_mut().expect("entry ensured above");
+            let text_changed = view.set_shared_text(&content_shared, false);
+            (path_changed, text_changed, view.block_count())
+        };
+        if path_changed {
+            self.file_preview_selection.clear();
+            self.file_preview_list_state.reset(block_count);
+        } else if text_changed || self.file_preview_list_state.item_count() != block_count {
+            let keep = self.file_preview_list_state.logical_scroll_top();
+            self.file_preview_list_state.reset(block_count);
+            if block_count > 0 {
+                self.file_preview_list_state.scroll_to(gpui::ListOffset {
+                    item_ix: keep.item_ix.min(block_count - 1),
+                    offset_in_item: keep.offset_in_item,
+                });
+            }
         }
-        let (_, view) = cache.as_mut().expect("entry ensured above");
-        view.set_text(editor_state.read(cx).content(), false);
+        if text_changed {
+            self.refresh_file_search_for_edit(relative_path, cx);
+        }
+
         // Links and images resolve the way VS Code's preview resolves them:
-        // relative paths against the document's directory, not the workspace
-        // root. The shared markdown_link_handler is transcript-scoped and only
-        // knows the workspace root, so wrap it for relative file references.
+        // `#anchor` targets scroll to the matching heading or footnote,
+        // relative paths resolve against the document's directory, and
+        // everything else falls back to the workspace link handler.
         let base = self.selected_workspace_path().map(|workspace| {
             md::image_path::ImageBase::document(&workspace.to_string_lossy(), relative_path)
         });
         let link_handler: md::render::LinkHandler = {
             let owner = cx.entity().downgrade();
+            let cache = self.file_preview_markdown.clone();
             let base = base.clone();
             let fallback = self.markdown_link_handler.clone();
             Rc::new(move |target, window, cx| {
+                let trimmed = target.trim();
+                if trimmed.starts_with('#') {
+                    let anchor_block = cache
+                        .borrow()
+                        .as_ref()
+                        .and_then(|(_, view)| view.anchor_block_index(trimmed));
+                    if let Some(item_ix) = anchor_block {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.file_preview_list_state.scroll_to(gpui::ListOffset {
+                                item_ix,
+                                offset_in_item: px(0.0),
+                            });
+                            cx.notify();
+                        });
+                    }
+                    return;
+                }
                 let resolved = base
                     .as_ref()
                     .and_then(|base| md::image_path::resolve_relative_link(base, target));
                 let handled = resolved.and_then(|resolved| {
-                    owner
-                        .upgrade()
-                        .map(|owner| owner.update(cx, |this, cx| this.open_transcript_link(&resolved, cx)))
+                    owner.upgrade().map(|owner| {
+                        owner.update(cx, |this, cx| this.open_transcript_link(&resolved, cx))
+                    })
                 });
                 if !handled.unwrap_or(false) {
                     fallback(target, window, cx);
                 }
             })
         };
-        let ctx = MarkdownCtx::new(
-            format!("file-preview-{relative_path}"),
-            &palette,
-            MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size),
-            self.file_preview_selection.clone(),
-        )
-        .with_math_enabled(self.state.render_math)
-        .with_math_context_menu(self.menu_handle("file-preview-math", cx))
-        .with_image_handler(Self::image_preview_handler(cx))
-        .with_link_handler(link_handler);
+
+        let row_id: Rc<str> = Rc::from(format!("file-preview-{relative_path}"));
+        let metrics = MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size);
+        let content_width = (pane_width - 32.0).max(200.0);
+        let selection = self.file_preview_selection.clone();
+        let search = self.markdown_search_highlights(relative_path);
+        let math_enabled = self.state.render_math;
+        let math_menu = self.menu_handle("file-preview-math", cx);
+        let image_handler = Self::image_preview_handler(cx);
         let loader = self
             .selected_workspace_path()
             .and_then(|_| self.markdown_image_loader(&self.selected_host_key()));
-        let ctx = match (base, loader) {
-            (Some(base), Some(loader)) => ctx.with_images(base, loader),
-            _ => ctx,
+        let cache = self.file_preview_markdown.clone();
+        let text_color = theme.text;
+        let menu_for_row = math_menu.clone();
+
+        let blocks_list = gpui::list(self.file_preview_list_state.clone(), move |ix, _, _| {
+            let cache_ref = cache.borrow();
+            let Some((_, view)) = cache_ref.as_ref() else {
+                return div().into_any_element();
+            };
+            let mut ctx = MarkdownCtx::new(row_id.clone(), &palette, metrics, selection.clone())
+                .with_content_width(content_width)
+                .with_math_enabled(math_enabled)
+                .with_context_menu(menu_for_row.clone())
+                .with_image_handler(image_handler.clone())
+                .with_link_handler(link_handler.clone());
+            if let Some(highlights) = &search {
+                ctx = ctx.with_search_highlights(highlights.clone());
+            }
+            if let (Some(base), Some(loader)) = (&base, &loader) {
+                ctx = ctx.with_images(base.clone(), loader.clone());
+            }
+            let Some(block) = view.render_top_block(ix, &ctx) else {
+                return div().into_any_element();
+            };
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(16.0))
+                .when(ix == 0, |el| el.pt(px(14.0)))
+                .when(ix + 1 == block_count, |el| el.pb(px(24.0)))
+                .text_color(text_color)
+                .child(block)
+                .into_any_element()
+        })
+        .size_full();
+
+        let list_body: AnyElement = if math_enabled {
+            context_menu(
+                div().size_full().child(blocks_list),
+                SharedString::from(format!("file-preview-math-{relative_path}")),
+                &math_menu,
+                |_| Vec::new(),
+            )
+        } else {
+            blocks_list.into_any_element()
         };
-        let document = md::render::markdown(view, &ctx);
-        self.render_document_body(relative_path, document, cx)
+
+        let selection_input = {
+            let selection = self.file_preview_selection.clone();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| md::render::install_selection_input(window, &selection),
+            )
+            .absolute()
+            .w(px(0.0))
+            .h(px(0.0))
+        };
+
+        let focus = self.transcript_control_focus("markdown-preview-body", cx);
+        let focus_click = focus.clone();
+        div()
+            .key_context("FileEditorPane")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(theme.surface)
+            .children(find_bar)
+            .child(
+                div()
+                    .id("markdown-preview-body")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        window.focus(&focus_click, cx);
+                    })
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        let list = &this.file_preview_list_state;
+                        let page = f32::from(list.viewport_bounds().size.height).max(240.0);
+                        match event.keystroke.key.as_str() {
+                            "up" => list.scroll_by(px(-48.0)),
+                            "down" => list.scroll_by(px(48.0)),
+                            "pageup" => list.scroll_by(px(-page * 0.85)),
+                            "space" if event.keystroke.modifiers.shift => {
+                                list.scroll_by(px(-page * 0.85))
+                            }
+                            "pagedown" | "space" => list.scroll_by(px(page * 0.85)),
+                            "home" => list.scroll_to(gpui::ListOffset {
+                                item_ix: 0,
+                                offset_in_item: px(0.0),
+                            }),
+                            "end" => list.scroll_to_end(),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    // Painted before the virtualized list, so the frame's
+                    // selection registry holds exactly this frame's elements.
+                    .child(md::render::frame_reset(self.file_preview_selection.clone()))
+                    .child(list_body)
+                    .child(selection_input)
+                    .child(scrollbar::vertical(
+                        &self.file_preview_list_state,
+                        &self.file_preview_list_scrollbar,
+                    )),
+            )
     }
 
     pub(super) fn render_document_body(

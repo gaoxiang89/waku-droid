@@ -119,6 +119,16 @@ pub enum Lang {
     Css,
     Html,
     Sql,
+    PowerShell,
+    Batch,
+    Lua,
+    Php,
+    Zig,
+    Nix,
+    Hcl,
+    Protobuf,
+    Graphql,
+    CMake,
     /// Markdown structure, with fenced code lexed by its embedded language.
     Markdown,
     Diff,
@@ -142,6 +152,16 @@ pub fn lang_for_tag(tag: &str) -> Option<Lang> {
         "toml" | "ini" | "cfg" => Lang::Toml,
         "sh" | "bash" | "zsh" | "shell" | "shellscript" | "console" | "fish" | "dockerfile"
         | "docker" | "makefile" | "make" => Lang::Shell,
+        "ps1" | "psm1" | "psd1" | "powershell" | "pwsh" => Lang::PowerShell,
+        "bat" | "cmd" | "dosbatch" => Lang::Batch,
+        "lua" => Lang::Lua,
+        "php" => Lang::Php,
+        "zig" => Lang::Zig,
+        "nix" => Lang::Nix,
+        "hcl" | "tf" | "terraform" | "tfvars" => Lang::Hcl,
+        "proto" | "protobuf" => Lang::Protobuf,
+        "graphql" | "gql" => Lang::Graphql,
+        "cmake" => Lang::CMake,
         "css" | "scss" | "sass" | "less" => Lang::Css,
         "html" | "htm" | "xml" | "svg" | "vue" | "svelte" => Lang::Html,
         "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" => Lang::Sql,
@@ -202,6 +222,8 @@ struct LangSpec {
     capitalized_types: bool,
     /// Highlight `name(` as a function.
     call_functions: bool,
+    /// Match keywords/literals/types ASCII case-insensitively (SQL, PowerShell, Batch, CMake).
+    case_insensitive: bool,
 }
 
 const DEFAULT_SPEC: LangSpec = LangSpec {
@@ -215,6 +237,7 @@ const DEFAULT_SPEC: LangSpec = LangSpec {
     meta_sigils: &[],
     capitalized_types: true,
     call_functions: true,
+    case_insensitive: false,
 };
 
 fn spec(lang: Lang) -> LangSpec {
@@ -787,6 +810,368 @@ fn spec(lang: Lang) -> LangSpec {
             ],
             literals: &["null", "true", "false"],
             capitalized_types: false,
+            case_insensitive: true,
+            ..DEFAULT_SPEC
+        },
+        Lang::PowerShell => LangSpec {
+            line_comments: &["#"],
+            block_comment: Some(("<#", "#>")),
+            strings: &[DOUBLE, SINGLE],
+            keywords: &[
+                "begin",
+                "break",
+                "catch",
+                "class",
+                "continue",
+                "data",
+                "do",
+                "dynamicparam",
+                "else",
+                "elseif",
+                "end",
+                "enum",
+                "exit",
+                "filter",
+                "finally",
+                "for",
+                "foreach",
+                "from",
+                "function",
+                "if",
+                "in",
+                "param",
+                "process",
+                "return",
+                "switch",
+                "throw",
+                "trap",
+                "try",
+                "until",
+                "using",
+                "while",
+            ],
+            literals: &["$true", "$false", "$null", "true", "false", "null"],
+            extra_identifier: &['_', '-'],
+            meta_sigils: &['$'],
+            capitalized_types: false,
+            case_insensitive: true,
+            ..DEFAULT_SPEC
+        },
+        Lang::Batch => LangSpec {
+            line_comments: &["::", "rem ", "REM "],
+            block_comment: None,
+            strings: &[DOUBLE],
+            keywords: &[
+                "call", "cd", "cls", "copy", "del", "dir", "do", "echo", "else", "endlocal", "equ",
+                "exist", "exit", "for", "geq", "goto", "gtr", "if", "in", "leq", "lss", "md",
+                "mkdir", "move", "neq", "not", "off", "on", "pause", "popd", "pushd", "rd", "ren",
+                "rmdir", "set", "setlocal", "shift", "start", "type", "xcopy",
+            ],
+            literals: &["nul", "con", "err", "errorlevel"],
+            extra_identifier: &['_', '-'],
+            meta_sigils: &['%', '!'],
+            capitalized_types: false,
+            call_functions: false,
+            case_insensitive: true,
+            ..DEFAULT_SPEC
+        },
+        Lang::Lua => LangSpec {
+            line_comments: &["--"],
+            block_comment: Some(("--[[", "]]")),
+            strings: &[DOUBLE, SINGLE],
+            keywords: &[
+                "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if",
+                "in", "local", "not", "or", "repeat", "return", "then", "until", "while",
+            ],
+            literals: &["true", "false", "nil"],
+            capitalized_types: false,
+            ..DEFAULT_SPEC
+        },
+        Lang::Php => LangSpec {
+            line_comments: &["//", "#"],
+            block_comment: Some(("/*", "*/")),
+            strings: &[DOUBLE, SINGLE],
+            keywords: &[
+                "abstract",
+                "and",
+                "as",
+                "break",
+                "case",
+                "catch",
+                "class",
+                "clone",
+                "const",
+                "continue",
+                "declare",
+                "default",
+                "do",
+                "echo",
+                "else",
+                "elseif",
+                "enum",
+                "extends",
+                "final",
+                "finally",
+                "fn",
+                "for",
+                "foreach",
+                "function",
+                "global",
+                "if",
+                "implements",
+                "include",
+                "include_once",
+                "instanceof",
+                "interface",
+                "match",
+                "namespace",
+                "new",
+                "or",
+                "private",
+                "protected",
+                "public",
+                "readonly",
+                "require",
+                "require_once",
+                "return",
+                "static",
+                "switch",
+                "throw",
+                "trait",
+                "try",
+                "use",
+                "var",
+                "while",
+                "yield",
+            ],
+            literals: &["true", "false", "null", "self", "parent"],
+            types: &[
+                "array", "bool", "callable", "float", "int", "iterable", "mixed", "never",
+                "object", "string", "void",
+            ],
+            meta_sigils: &['$'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Zig => LangSpec {
+            line_comments: &["//"],
+            block_comment: None,
+            strings: &[DOUBLE, SINGLE],
+            keywords: &[
+                "addrspace",
+                "align",
+                "allowzero",
+                "and",
+                "anyframe",
+                "anytype",
+                "asm",
+                "async",
+                "await",
+                "break",
+                "catch",
+                "comptime",
+                "const",
+                "continue",
+                "defer",
+                "else",
+                "enum",
+                "errdefer",
+                "error",
+                "export",
+                "extern",
+                "fn",
+                "for",
+                "if",
+                "inline",
+                "linksection",
+                "noalias",
+                "noinline",
+                "nosuspend",
+                "opaque",
+                "or",
+                "orelse",
+                "packed",
+                "pub",
+                "resume",
+                "return",
+                "struct",
+                "suspend",
+                "switch",
+                "test",
+                "threadlocal",
+                "try",
+                "union",
+                "unreachable",
+                "var",
+                "volatile",
+                "while",
+            ],
+            literals: &["true", "false", "null", "undefined"],
+            types: &[
+                "bool", "c_int", "f16", "f32", "f64", "f128", "i8", "i16", "i32", "i64", "i128",
+                "isize", "noreturn", "type", "u8", "u16", "u32", "u64", "u128", "usize", "void",
+            ],
+            meta_sigils: &['@'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Nix => LangSpec {
+            line_comments: &["#"],
+            block_comment: Some(("/*", "*/")),
+            strings: &[DOUBLE],
+            keywords: &[
+                "assert", "else", "if", "in", "inherit", "let", "or", "rec", "then", "with",
+            ],
+            literals: &["true", "false", "null"],
+            extra_identifier: &['_', '-'],
+            capitalized_types: false,
+            call_functions: false,
+            ..DEFAULT_SPEC
+        },
+        Lang::Hcl => LangSpec {
+            line_comments: &["#", "//"],
+            block_comment: Some(("/*", "*/")),
+            strings: &[DOUBLE],
+            keywords: &[
+                "data",
+                "dynamic",
+                "for",
+                "for_each",
+                "if",
+                "in",
+                "locals",
+                "module",
+                "output",
+                "provider",
+                "resource",
+                "terraform",
+                "variable",
+            ],
+            literals: &["true", "false", "null"],
+            types: &[
+                "any", "bool", "list", "map", "number", "object", "set", "string", "tuple",
+            ],
+            extra_identifier: &['_', '-'],
+            capitalized_types: false,
+            ..DEFAULT_SPEC
+        },
+        Lang::Protobuf => LangSpec {
+            line_comments: &["//"],
+            block_comment: Some(("/*", "*/")),
+            strings: &[DOUBLE, SINGLE],
+            keywords: &[
+                "edition",
+                "enum",
+                "extend",
+                "extensions",
+                "import",
+                "map",
+                "message",
+                "oneof",
+                "option",
+                "optional",
+                "package",
+                "public",
+                "repeated",
+                "required",
+                "reserved",
+                "returns",
+                "rpc",
+                "service",
+                "stream",
+                "syntax",
+                "to",
+                "weak",
+            ],
+            literals: &["true", "false"],
+            types: &[
+                "bool", "bytes", "double", "fixed32", "fixed64", "float", "int32", "int64",
+                "sfixed32", "sfixed64", "sint32", "sint64", "string", "uint32", "uint64",
+            ],
+            ..DEFAULT_SPEC
+        },
+        Lang::Graphql => LangSpec {
+            line_comments: &["#"],
+            block_comment: None,
+            strings: &[TRIPLE_DOUBLE, DOUBLE],
+            keywords: &[
+                "directive",
+                "enum",
+                "extend",
+                "fragment",
+                "implements",
+                "input",
+                "interface",
+                "mutation",
+                "on",
+                "query",
+                "repeatable",
+                "scalar",
+                "schema",
+                "subscription",
+                "type",
+                "union",
+            ],
+            literals: &["true", "false", "null"],
+            types: &["Boolean", "Float", "ID", "Int", "String"],
+            meta_sigils: &['@', '$'],
+            ..DEFAULT_SPEC
+        },
+        Lang::CMake => LangSpec {
+            line_comments: &["#"],
+            block_comment: Some(("#[[", "]]")),
+            strings: &[DOUBLE],
+            keywords: &[
+                "add_custom_command",
+                "add_custom_target",
+                "add_definitions",
+                "add_executable",
+                "add_library",
+                "add_subdirectory",
+                "break",
+                "cmake_minimum_required",
+                "continue",
+                "else",
+                "elseif",
+                "endforeach",
+                "endfunction",
+                "endif",
+                "endmacro",
+                "endwhile",
+                "find_package",
+                "foreach",
+                "function",
+                "if",
+                "include",
+                "install",
+                "macro",
+                "message",
+                "option",
+                "project",
+                "return",
+                "set",
+                "target_compile_definitions",
+                "target_compile_options",
+                "target_include_directories",
+                "target_link_libraries",
+                "while",
+            ],
+            literals: &[
+                "true",
+                "false",
+                "on",
+                "off",
+                "yes",
+                "no",
+                "notfound",
+                "public",
+                "private",
+                "interface",
+                "required",
+                "static",
+                "shared",
+            ],
+            meta_sigils: &['$'],
+            capitalized_types: false,
+            case_insensitive: true,
             ..DEFAULT_SPEC
         },
         // Structure-lexed in `markdown_line`; this spec is never consulted.
@@ -876,15 +1261,8 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
     while index < bytes.len() {
         let rest = &line[index..];
 
-        if spec
-            .line_comments
-            .iter()
-            .any(|marker| rest.starts_with(*marker))
-        {
-            push(&mut tokens, index..line.len(), TokenClass::Comment);
-            break;
-        }
-
+        // Block openers may share a prefix with line comments (`--[[` vs `--`,
+        // `#[[` vs `#`), so match block comments first.
         if let Some((open, close)) = spec.block_comment
             && rest.starts_with(open)
         {
@@ -900,6 +1278,15 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
                 }
             }
             continue;
+        }
+
+        if spec
+            .line_comments
+            .iter()
+            .any(|marker| rest.starts_with(*marker))
+        {
+            push(&mut tokens, index..line.len(), TokenClass::Comment);
+            break;
         }
 
         if let Some((slot, string)) = spec
@@ -950,11 +1337,18 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
             let length = identifier_length(rest, &spec);
             let word = &rest[..length];
             let end = index + length;
-            let class = if spec.keywords.contains(&word) {
+            let contains = |list: &[&str]| {
+                if spec.case_insensitive {
+                    list.iter().any(|item| item.eq_ignore_ascii_case(word))
+                } else {
+                    list.contains(&word)
+                }
+            };
+            let class = if contains(spec.keywords) {
                 Some(TokenClass::Keyword)
-            } else if spec.literals.contains(&word) {
+            } else if contains(spec.literals) {
                 Some(TokenClass::Literal)
-            } else if spec.types.contains(&word) {
+            } else if contains(spec.types) {
                 Some(TokenClass::Type)
             } else if spec.call_functions && next_non_space(&rest[length..]) == Some('(') {
                 Some(TokenClass::Function)
@@ -1756,6 +2150,31 @@ mod tests {
             (Lang::Swift, "let x: Int = 1 // c"),
             (Lang::Java, "@Override public void f() {}"),
             (Lang::C, "int main(void) { return 0; }"),
+            (
+                Lang::PowerShell,
+                "function Get-Foo { param($x) return $true } # note",
+            ),
+            (Lang::Batch, "IF EXIST foo.txt ECHO hello"),
+            (Lang::Lua, "local function f(x) return x or nil end -- c"),
+            (Lang::Php, "public function f(string $x): void { echo $x; }"),
+            (
+                Lang::Zig,
+                "pub fn main() !void { const x: u32 = @intCast(1); }",
+            ),
+            (Lang::Nix, "let x = true; in if x then 1 else null"),
+            (Lang::Hcl, "resource \"aws_s3_bucket\" \"b\" { count = 1 }"),
+            (
+                Lang::Protobuf,
+                "message User { repeated string names = 1; }",
+            ),
+            (
+                Lang::Graphql,
+                "query GetUser($id: ID!) { user(id: $id) { name } }",
+            ),
+            (
+                Lang::CMake,
+                "cmake_minimum_required(VERSION 3.20)\nset(FOO ON)",
+            ),
         ];
         for (lang, source) in sources {
             for line in source.split('\n') {
@@ -1811,5 +2230,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn case_insensitive_and_extended_languages_highlight_keywords() {
+        assert_eq!(lang_for_tag("ps1"), Some(Lang::PowerShell));
+        assert_eq!(lang_for_tag("cmd"), Some(Lang::Batch));
+        assert_eq!(lang_for_tag("zig"), Some(Lang::Zig));
+        assert_eq!(lang_for_tag("tf"), Some(Lang::Hcl));
+        assert_eq!(lang_for_tag("proto"), Some(Lang::Protobuf));
+        assert_eq!(lang_for_tag("gql"), Some(Lang::Graphql));
+        assert_eq!(lang_for_tag("cmake"), Some(Lang::CMake));
+
+        let sql = spans(Lang::Sql, "SELECT * FROM users WHERE active = TRUE");
+        assert!(sql.contains(&("SELECT", TokenClass::Keyword)));
+        assert!(sql.contains(&("FROM", TokenClass::Keyword)));
+        assert!(sql.contains(&("WHERE", TokenClass::Keyword)));
+        assert!(sql.contains(&("TRUE", TokenClass::Literal)));
+
+        let ps = spans(Lang::PowerShell, "FUNCTION Test { RETURN $value }");
+        assert!(ps.contains(&("FUNCTION", TokenClass::Keyword)));
+        assert!(ps.contains(&("RETURN", TokenClass::Keyword)));
+        assert!(ps.contains(&("$value", TokenClass::Meta)));
+    }
+
+    #[test]
+    fn block_comments_sharing_line_comment_prefix_carry_across_lines() {
+        let lua = tokenize(Lang::Lua, "--[[ first\nmiddle_word\n]]\nlocal x = 1");
+        assert_eq!(lua[1].len(), 1);
+        assert_eq!(lua[1][0].range, 0.."middle_word".len());
+        assert_eq!(lua[1][0].class, TokenClass::Comment);
+        assert_eq!(lua[2][0].class, TokenClass::Comment);
+        assert!(lua[3].iter().any(|t| t.class == TokenClass::Keyword));
+
+        let cmake = tokenize(Lang::CMake, "#[[ first\nmiddle_word\n]]\nset(FOO 1)");
+        assert_eq!(cmake[1].len(), 1);
+        assert_eq!(cmake[1][0].range, 0.."middle_word".len());
+        assert_eq!(cmake[1][0].class, TokenClass::Comment);
+        assert_eq!(cmake[2][0].class, TokenClass::Comment);
+        assert!(cmake[3].iter().any(|t| t.class == TokenClass::Keyword));
     }
 }

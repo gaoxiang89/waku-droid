@@ -36,6 +36,18 @@ impl TextKey {
     }
 }
 
+/// How this element separates from the preceding selected element when copied.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CopySeparator {
+    /// Single newline (`\n`), e.g. code lines or table rows.
+    #[default]
+    Newline,
+    /// Blank line (`\n\n`), when starting a new Markdown block.
+    Paragraph,
+    /// Tab (`\t`), for subsequent cells in the same table row (TSV copy).
+    Tab,
+}
+
 /// One element's slice of the selection, in document order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Span {
@@ -45,9 +57,8 @@ pub struct Span {
     /// The element's full flat text. Snapshotted when the drag resolves, so
     /// copy still works after the element scrolls out of the registry.
     pub text: Rc<str>,
-    /// True when this element starts a new block, so joined copy inserts a
-    /// paragraph break rather than a single newline.
-    pub block_break: bool,
+    /// Separator inserted before this span when joining copied text.
+    pub separator: CopySeparator,
 }
 
 /// The selection state for one transcript.
@@ -84,7 +95,7 @@ impl Selection {
             key,
             range,
             text,
-            block_break: false,
+            separator: CopySeparator::Newline,
         }];
     }
 
@@ -145,9 +156,10 @@ impl Selection {
         let mut has_span = false;
         for span in &self.spans {
             if has_span {
-                out.push('\n');
-                if span.block_break {
-                    out.push('\n');
+                match span.separator {
+                    CopySeparator::Tab => out.push('\t'),
+                    CopySeparator::Newline => out.push('\n'),
+                    CopySeparator::Paragraph => out.push_str("\n\n"),
                 }
             }
             out.push_str(&span.text[span.range.clone()]);
@@ -164,8 +176,8 @@ impl Selection {
 pub struct RegisteredText<G = ()> {
     pub key: TextKey,
     pub text: Rc<str>,
-    /// True when this element begins a markdown block, for copy spacing.
-    pub block_break: bool,
+    /// Separator inserted before this element when copying across elements.
+    pub separator: CopySeparator,
     pub geometry: G,
 }
 
@@ -235,7 +247,11 @@ impl<G> SelectionRegistry<G> {
                     key: entry.key.clone(),
                     range: from..to,
                     text: entry.text.clone(),
-                    block_break: entry.block_break && !spans.is_empty(),
+                    separator: if spans.is_empty() {
+                        CopySeparator::Newline
+                    } else {
+                        entry.separator
+                    },
                 });
             }
         }
@@ -376,7 +392,11 @@ mod tests {
             registry.push(RegisteredText {
                 key: TextKey::new(*row, index),
                 text: Rc::from(*text),
-                block_break: index > 0,
+                separator: if index > 0 {
+                    CopySeparator::Paragraph
+                } else {
+                    CopySeparator::Newline
+                },
                 geometry: (),
             });
         }
@@ -480,9 +500,33 @@ mod tests {
         // The fixture marks later elements as block starts; Review overrides
         // that flag because every registered element is one logical code line.
         for span in &mut selection.spans {
-            span.block_break = false;
+            span.separator = CopySeparator::Newline;
         }
         assert_eq!(selection.text(), "one\n\ntwo");
+    }
+
+    #[test]
+    fn table_cells_copy_as_tsv_rows() {
+        let mut registry = SelectionRegistry::default();
+        let cells = [
+            ("t", 0, "Name", CopySeparator::Paragraph),
+            ("t", 1, "Value", CopySeparator::Tab),
+            ("t", 2, "a", CopySeparator::Newline),
+            ("t", 3, "1", CopySeparator::Tab),
+            ("t", 4, "b", CopySeparator::Newline),
+            ("t", 5, "2", CopySeparator::Tab),
+        ];
+        for (row, idx, text, separator) in cells {
+            registry.push(RegisteredText {
+                key: TextKey::new(row, idx),
+                text: Rc::from(text),
+                separator,
+                geometry: (),
+            });
+        }
+        let mut selection = Selection::default();
+        selection.set_spans(registry.resolve((0, 0), (5, 1)));
+        assert_eq!(selection.text(), "Name\tValue\na\t1\nb\t2");
     }
 
     #[test]
@@ -546,7 +590,7 @@ mod tests {
         registry.push(RegisteredText {
             key: TextKey::new("row-a", 0),
             text: Rc::from("a"),
-            block_break: false,
+            separator: CopySeparator::Newline,
             geometry: (),
         });
         assert_eq!(registry.position(&TextKey::new("row-a", 0)), Some(0));

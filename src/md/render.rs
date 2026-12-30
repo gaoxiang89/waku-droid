@@ -38,9 +38,13 @@ use super::highlight::{self, Lang, TokenClass};
 use super::image_path::{self, ImageBase, ImagePath, ImageTarget};
 use super::mend::PENDING_LINK_URL;
 use super::mermaid;
-use super::parser::{Block, IncrementalParser, InlineRun, ListItem, TableAlign, TopBlock};
+use super::parser::{
+    Block, CalloutKind, ImageItem, IncrementalParser, InlineRun, ListItem, TableAlign, TopBlock,
+    anchor_map, runs_plain_text,
+};
 use super::selection::{
-    RegisteredText, SelectionRegistry, SelectionState, TextKey, line_range, word_range,
+    CopySeparator, RegisteredText, SelectionRegistry, SelectionState, TextKey, line_range,
+    word_range,
 };
 use super::veil::{RowVeil, apply_veil};
 use crate::theme::Theme;
@@ -222,6 +226,9 @@ pub struct Palette {
     pub search_match: Hsla,
     pub active_search_match: Hsla,
     pub accent: Hsla,
+    pub info: Hsla,
+    pub important: Hsla,
+    pub warning: Hsla,
     pub added: Hsla,
     pub removed: Hsla,
     is_dark: bool,
@@ -259,6 +266,9 @@ impl Palette {
                 0.70
             }),
             accent: theme.accent,
+            info: theme.gauge,
+            important: hue(theme.is_dark, 0xB28DF5, 0x7C3AED),
+            warning: theme.warning,
             added: theme.success,
             removed: theme.danger,
             is_dark: theme.is_dark,
@@ -297,13 +307,15 @@ fn hue(is_dark: bool, dark: u32, light: u32) -> Hsla {
 
 /// One block's inline content, ready to shape: a flat string, the `TextRun`s
 /// that tile it exactly, plus the byte ranges that need paint-only decoration.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FlatText {
     pub text: SharedString,
     pub runs: Vec<TextRun>,
     pub links: Vec<(Range<usize>, String)>,
     pub code_ranges: Vec<Range<usize>>,
+    pub kbd_ranges: Vec<Range<usize>>,
     pub math: Option<Rc<math_text::MathData>>,
+    pub(crate) active_link: Rc<Cell<Option<usize>>>,
 }
 
 /// One literal find-in-page hit inside a shaped markdown text element.
@@ -337,6 +349,7 @@ pub fn flatten(
     let mut out: Vec<TextRun> = Vec::with_capacity(runs.len());
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
+    let mut kbd_ranges: Vec<Range<usize>> = Vec::new();
     let mut math = Vec::new();
 
     for run in runs {
@@ -354,7 +367,7 @@ pub fn flatten(
             });
         }
 
-        let mut run_font = font(if run.style.code {
+        let mut run_font = font(if run.style.code || run.style.kbd {
             MONO_FAMILY
         } else {
             SANS_FAMILY
@@ -374,11 +387,17 @@ pub fn flatten(
             FontStyle::Normal
         };
 
-        if run.style.code {
+        if run.style.code && !run.style.kbd {
             // Merge neighbouring code runs so their washes form one box.
             match code_ranges.last_mut() {
                 Some(range) if range.end == start => range.end = end,
                 _ => code_ranges.push(start..end),
+            }
+        }
+        if run.style.kbd {
+            match kbd_ranges.last_mut() {
+                Some(range) if range.end == start => range.end = end,
+                _ => kbd_ranges.push(start..end),
             }
         }
         if let Some(url) = &run.style.link {
@@ -392,19 +411,29 @@ pub fn flatten(
             }
         }
 
+        let color = if run.style.code || run.style.kbd {
+            palette.code_text
+        } else if run.style.sup && run.style.link.is_some() {
+            palette.accent
+        } else if run.style.sup || run.style.sub {
+            palette.secondary
+        } else {
+            base_color
+        };
+
         out.push(TextRun {
             len: run.text.len(),
             font: run_font,
-            color: if run.style.code {
-                palette.code_text
-            } else {
-                base_color
-            },
+            color,
             // Inline code's wash is painted as *rounded* quads by the canvas
             // underlay; a run background could only ever be a square box.
             background_color: None,
             underline: run.style.link.is_some().then_some(UnderlineStyle {
-                color: Some(palette.tertiary),
+                color: Some(if run.style.sup {
+                    palette.accent
+                } else {
+                    palette.tertiary
+                }),
                 thickness: px(1.0),
                 wavy: false,
             }),
@@ -420,7 +449,9 @@ pub fn flatten(
         runs: out,
         links,
         code_ranges,
+        kbd_ranges,
         math: (!math.is_empty()).then(|| Rc::new(math_text::MathData::new(math))),
+        active_link: Rc::new(Cell::new(None)),
     }
 }
 
@@ -451,7 +482,9 @@ pub fn flatten_plain(
         runs,
         links: Vec::new(),
         code_ranges: Vec::new(),
+        kbd_ranges: Vec::new(),
         math: None,
+        active_link: Rc::new(Cell::new(None)),
     }
 }
 
@@ -464,6 +497,11 @@ pub fn flatten_plain(
 /// elements and reuses every settled one.
 pub struct MarkdownView {
     parser: IncrementalParser,
+    /// Last `SharedString` passed to [`Self::set_shared_text`], enabling an
+    /// O(1) pointer check on unchanged frames instead of a full-document diff.
+    last_shared_source: Option<SharedString>,
+    /// Heading slug and footnote `#fn-*` anchor map to top-level block index.
+    anchors: HashMap<String, usize>,
     /// Mended replacement for the final block while streaming.
     tail: Vec<TopBlock>,
     flats: RefCell<HashMap<usize, Rc<FlatText>>>,
@@ -482,8 +520,12 @@ pub struct MarkdownView {
     /// outside the parsed/flattened caches so a three-second icon change never
     /// invalidates text shaping.
     copied_code_blocks: Rc<RefCell<HashMap<usize, u64>>>,
+    /// Code-block ordinals toggled by the user to disable line wrapping.
+    unwrapped_code_blocks: Rc<RefCell<HashSet<usize>>>,
     /// Mermaid-fence ordinals the user flipped to show their source.
     diagram_sources: Rc<RefCell<HashSet<usize>>>,
+    /// `<details>` ordinals whose expanded state the user explicitly toggled.
+    open_details: Rc<RefCell<HashMap<usize, bool>>>,
     streaming: Cell<bool>,
 }
 
@@ -497,13 +539,17 @@ impl MarkdownView {
     pub fn new() -> Self {
         Self {
             parser: IncrementalParser::new(),
+            last_shared_source: None,
+            anchors: HashMap::new(),
             tail: Vec::new(),
             flats: RefCell::new(HashMap::new()),
             volatile_from: Cell::new(0),
             style: Cell::new(None),
             veil: RefCell::new(RowVeil::default()),
             copied_code_blocks: Rc::new(RefCell::new(HashMap::new())),
+            unwrapped_code_blocks: Rc::new(RefCell::new(HashSet::new())),
             diagram_sources: Rc::new(RefCell::new(HashSet::new())),
+            open_details: Rc::new(RefCell::new(HashMap::new())),
             streaming: Cell::new(false),
         }
     }
@@ -530,7 +576,28 @@ impl MarkdownView {
         self.parser.text().len()
     }
 
+    /// Fast-path update from a [`SharedString`]: skips full-document byte
+    /// comparison when the backing buffer pointer and length are unchanged.
+    /// Returns `true` when the parsed block tree changed.
+    pub fn set_shared_text(&mut self, text: &SharedString, mend: bool) -> bool {
+        if self.streaming.get() == mend
+            && let Some(prev) = &self.last_shared_source
+            && std::ptr::eq(prev.as_ptr(), text.as_ptr())
+            && prev.len() == text.len()
+        {
+            return false;
+        }
+        let changed = self.set_text_inner(text.as_ref(), mend);
+        self.last_shared_source = Some(text.clone());
+        changed
+    }
+
     pub fn set_text(&mut self, text: &str, mend: bool) {
+        self.last_shared_source = None;
+        self.set_text_inner(text, mend);
+    }
+
+    fn set_text_inner(&mut self, text: &str, mend: bool) -> bool {
         let was_streaming = self.streaming.replace(mend);
         if !mend && was_streaming {
             *self.veil.borrow_mut() = RowVeil::default();
@@ -539,9 +606,13 @@ impl MarkdownView {
             // rendered baseline. Do not make that history dissolve again.
             *self.veil.borrow_mut() = RowVeil::seeded();
         }
+        let is_append =
+            text.len() > self.parser.text().len() && text.starts_with(self.parser.text());
         let changed = self.parser.text() != text;
         let changed_from = if changed {
-            self.parser.set_text(text)
+            let from = self.parser.set_text(text);
+            self.anchors = anchor_map(&self.parser.tree().blocks);
+            from
         } else {
             self.parser.display_tail_start()
         };
@@ -576,8 +647,89 @@ impl MarkdownView {
                 self.diagram_sources
                     .borrow_mut()
                     .retain(|ordinal| *ordinal < boundary);
+                // Pure appends preserve the ordinals of already-rendered
+                // elements, so live wrap/fold toggles (including ones inside
+                // the volatile tail block) survive streaming deltas. Only a
+                // wholesale rewrite invalidates them.
+                if !is_append {
+                    self.unwrapped_code_blocks.borrow_mut().clear();
+                    self.open_details.borrow_mut().clear();
+                }
             }
             self.volatile_from.set(block_ordinal_base(tail_start));
+        }
+        changed
+    }
+
+    /// Number of top-level blocks in the current display tree.
+    pub fn block_count(&self) -> usize {
+        let all = &self.parser.tree().blocks;
+        if self.tail.is_empty() {
+            all.len()
+        } else {
+            self.parser.display_tail_start() + self.tail.len()
+        }
+    }
+
+    /// Resolve a `#heading-slug` or `#fn-label` anchor to its top-level block index.
+    pub fn anchor_block_index(&self, target: &str) -> Option<usize> {
+        let slug = target.trim().strip_prefix('#').unwrap_or(target.trim());
+        if slug.is_empty() {
+            return None;
+        }
+        let decoded = image_path::percent_decode(slug);
+        let lower = decoded.to_lowercase();
+        self.anchors.get(&lower).copied().or_else(|| {
+            self.anchors
+                .get(&super::parser::heading_slug(&decoded))
+                .copied()
+        })
+    }
+
+    /// Search the already-parsed blocks without re-parsing the source.
+    pub fn search_matches(&self, regex: &Regex, cap: usize) -> (Vec<TextSearchMatch>, bool) {
+        let mut matches = Vec::new();
+        for (block_ix, top) in self.parser.tree().blocks.iter().enumerate() {
+            let mut ordinal = block_ordinal_base(block_ix);
+            if search_block(&top.block, &mut ordinal, regex, cap, &mut matches) {
+                return (matches, true);
+            }
+        }
+        (matches, false)
+    }
+
+    /// Render one top-level block at `block_ix` for virtualized `list()` views.
+    pub fn render_top_block<'a>(&'a self, block_ix: usize, ctx: &Ctx<'a>) -> Option<AnyElement> {
+        let block = self.block_at(block_ix)?;
+        self.sync_style(ctx.palette, &ctx.metrics);
+        self.volatile_from
+            .set(block_ordinal_base(self.parser.display_tail_start()));
+        let ctx = ctx.with_cache(self);
+        ctx.next_ordinal.set(block_ordinal_base(block_ix));
+        let element = render_block(block, &ctx);
+        let spaced = with_heading_space(block, block_ix == 0, element, &ctx);
+        let is_last = block_ix + 1 == self.block_count();
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .when(!is_last, |el| el.pb(px(ctx.metrics.block_gap)))
+                .child(spaced)
+                .into_any_element(),
+        )
+    }
+
+    fn block_at(&self, index: usize) -> Option<&Block> {
+        let all = &self.parser.tree().blocks;
+        if self.tail.is_empty() {
+            all.get(index).map(|top| &top.block)
+        } else {
+            let settled = self.parser.display_tail_start();
+            if index < settled {
+                all.get(index).map(|top| &top.block)
+            } else {
+                self.tail.get(index - settled).map(|top| &top.block)
+            }
         }
     }
 
@@ -637,11 +789,13 @@ pub struct Ctx<'a> {
     /// Cross-frame flatten cache, when this render has one to consult.
     cache: Option<&'a MarkdownView>,
     next_ordinal: Cell<usize>,
-    /// Set while rendering the first element of a block, for copy spacing.
-    starts_block: Cell<bool>,
+    /// Copy separator emitted before the next text element.
+    next_separator: Cell<CopySeparator>,
     /// Nesting depth of the list and block quote being rendered.
     list_depth: Cell<usize>,
     quote_depth: Cell<usize>,
+    /// Available logical width for adaptive layouts like tables.
+    content_width: Option<f32>,
     animate_streaming: bool,
     math_enabled: bool,
     math_menu: Option<ContextMenuHandle>,
@@ -668,9 +822,10 @@ impl<'a> Ctx<'a> {
             image_handler: None,
             cache: None,
             next_ordinal: Cell::new(0),
-            starts_block: Cell::new(true),
+            next_separator: Cell::new(CopySeparator::Paragraph),
             list_depth: Cell::new(0),
             quote_depth: Cell::new(0),
+            content_width: None,
             animate_streaming: true,
             math_enabled: true,
             math_menu: None,
@@ -681,6 +836,11 @@ impl<'a> Ctx<'a> {
 
     pub fn selection(&self) -> &TranscriptSelection {
         &self.selection
+    }
+
+    pub fn with_content_width(mut self, width: f32) -> Self {
+        self.content_width = Some(width.max(200.0));
+        self
     }
 
     pub fn with_link_handler(mut self, handler: LinkHandler) -> Self {
@@ -743,9 +903,10 @@ impl<'a> Ctx<'a> {
             image_handler: self.image_handler.clone(),
             cache: Some(view),
             next_ordinal: Cell::new(self.next_ordinal.get()),
-            starts_block: Cell::new(self.starts_block.get()),
+            next_separator: Cell::new(self.next_separator.get()),
             list_depth: Cell::new(self.list_depth.get()),
             quote_depth: Cell::new(self.quote_depth.get()),
+            content_width: self.content_width,
             animate_streaming: self.animate_streaming,
             math_enabled: self.math_enabled,
             math_menu: self.math_menu.clone(),
@@ -760,8 +921,8 @@ impl<'a> Ctx<'a> {
         TextKey::new(self.row.clone(), ordinal)
     }
 
-    fn take_block_break(&self) -> bool {
-        self.starts_block.replace(false)
+    fn take_separator(&self) -> CopySeparator {
+        self.next_separator.replace(CopySeparator::Newline)
     }
 
     /// Prose color at the current nesting: quoted text steps back a tone.
@@ -798,6 +959,7 @@ impl<'a> Ctx<'a> {
 /// it first — underneath the glyphs — while the text's prepaint has already
 /// filled in the shared [`TextLayout`]. That ordering is what lets a pure-paint
 /// pass read real glyph geometry without a second layout pass.
+#[allow(clippy::too_many_arguments)]
 fn text_element_with_selection(
     flat: &FlatText,
     runs: Vec<TextRun>,
@@ -806,28 +968,40 @@ fn text_element_with_selection(
     search: Option<SearchHighlights>,
     link_handler: Option<LinkHandler>,
     code_wash: Hsla,
+    kbd_bg: Hsla,
+    kbd_border: Hsla,
+    accent: Hsla,
     selection_wash: Hsla,
     search_match_wash: Hsla,
     active_search_match_wash: Hsla,
-    block_break: bool,
+    separator: CopySeparator,
 ) -> AnyElement {
     let styled = StyledText::new(flat.text.clone()).with_runs(runs);
     let layout = styled.layout().clone();
+    let has_links = !flat.links.is_empty();
 
-    let body: AnyElement = if flat.links.is_empty() {
+    let body: AnyElement = if !has_links {
         styled.into_any_element()
     } else {
         let (ranges, urls): (Vec<_>, Vec<_>) = flat.links.iter().cloned().unzip();
+        let tooltip_links = flat.links.clone();
+        let click_handler = link_handler.clone();
         let id = SharedString::from(format!("{}-t{}", key.row, key.index));
         InteractiveText::new(id, styled)
             .on_click(ranges, move |clicked, window, cx| {
                 if let Some(url) = urls.get(clicked) {
-                    if let Some(handler) = &link_handler {
+                    if let Some(handler) = &click_handler {
                         handler(url, window, cx);
                     } else {
                         cx.open_url(url);
                     }
                 }
+            })
+            .tooltip(move |index, window, cx| {
+                tooltip_links
+                    .iter()
+                    .find(|(range, _)| range.contains(&index))
+                    .map(|(_, url)| Tooltip::new(url.clone()).build(window, cx))
             })
             .into_any_element()
     };
@@ -835,6 +1009,9 @@ fn text_element_with_selection(
     let underlay = canvas(|_, _, _| (), {
         let text = flat.text.clone();
         let code_ranges = flat.code_ranges.clone();
+        let kbd_ranges = flat.kbd_ranges.clone();
+        let links = flat.links.clone();
+        let active_link = flat.active_link.clone();
         let layout = layout.clone();
         let key = key.clone();
         move |_, _, window, _| {
@@ -846,6 +1023,18 @@ fn text_element_with_selection(
                         code_wash,
                         px(0.0),
                         gpui::transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
+            }
+            for range in &kbd_ranges {
+                for rect in range_rects(&layout, range, CODE_WASH_PAD_X + 1.0, CODE_WASH_INSET_Y) {
+                    window.paint_quad(quad(
+                        rect,
+                        px(CODE_WASH_RADIUS),
+                        kbd_bg,
+                        px(1.0),
+                        kbd_border,
                         BorderStyle::default(),
                     ));
                 }
@@ -887,12 +1076,26 @@ fn text_element_with_selection(
                     ));
                 }
             }
+            if let Some(index) = active_link.get()
+                && let Some((range, _)) = links.get(index)
+            {
+                for rect in range_rects(&layout, range, 1.5, 0.5) {
+                    window.paint_quad(quad(
+                        rect,
+                        px(2.0),
+                        gpui::transparent_black(),
+                        px(1.0),
+                        accent,
+                        BorderStyle::default(),
+                    ));
+                }
+            }
             // Paint order is document order, so simply appending here
             // rebuilds the frame's selection continuity.
             selection.registry.borrow_mut().push(RegisteredText {
                 key: key.clone(),
                 text: Rc::from(text.as_ref()),
-                block_break,
+                separator,
                 geometry: TextGeometry::Text(layout.clone()),
             });
         }
@@ -900,13 +1103,48 @@ fn text_element_with_selection(
     .absolute()
     .size_full();
 
-    div()
+    let wrapper = div()
         .relative()
         .w_full()
         .min_w_0()
         .cursor(CursorStyle::IBeam)
         .child(underlay)
-        .child(body)
+        .child(body);
+    if !has_links {
+        return wrapper.into_any_element();
+    }
+    let focused_link = flat.active_link.clone();
+    let key_links = flat.links.clone();
+    let key_handler = link_handler;
+    wrapper
+        .id(SharedString::from(format!("{}-lk{}", key.row, key.index)))
+        .tab_index(0)
+        .rounded(px(3.0))
+        .focus_visible(move |style| style.border_1().border_color(accent))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            let current = focused_link.get().unwrap_or(0).min(key_links.len() - 1);
+            match event.keystroke.key.as_str() {
+                "right" | "down" => focused_link.set(Some((current + 1) % key_links.len())),
+                "left" | "up" => {
+                    focused_link.set(Some((current + key_links.len() - 1) % key_links.len()))
+                }
+                "home" => focused_link.set(Some(0)),
+                "end" => focused_link.set(Some(key_links.len() - 1)),
+                "escape" => focused_link.set(None),
+                "enter" | "space" => {
+                    let url = &key_links[current].1;
+                    if let Some(handler) = &key_handler {
+                        handler(url, window, cx);
+                    } else {
+                        cx.open_url(url);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify(window.current_view());
+        })
         .into_any_element()
 }
 
@@ -915,12 +1153,15 @@ fn text_element(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
         .cache
         .filter(|view| ctx.animate_streaming && view.streaming.get());
     if ctx.math_enabled && flat.math.is_some() {
-        let request_frame = streaming_veil.is_some_and(|view| {
-            let mut veil = view.veil.borrow_mut();
-            let _ = veil.advance(key.index, flat.text.as_ref(), ctx.now);
-            veil.is_fading()
-        });
-        return math_text::element(flat.clone(), key, ctx, request_frame);
+        if let Some(view) = streaming_veil {
+            let _ = view
+                .veil
+                .borrow_mut()
+                .advance(key.index, flat.text.as_ref(), ctx.now);
+        }
+        // MathText does not paint per-run veil opacity, so do not spin idle
+        // animation frames for it.
+        return math_text::element(flat.clone(), key, ctx, false);
     }
     let runs = match streaming_veil {
         Some(view) => {
@@ -940,10 +1181,13 @@ fn text_element(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
         ctx.search.clone(),
         ctx.link_handler.clone(),
         ctx.palette.code_wash,
+        ctx.palette.overlay,
+        ctx.palette.border,
+        ctx.palette.accent,
         ctx.palette.selection,
         ctx.palette.search_match,
         ctx.palette.active_search_match,
-        ctx.take_block_break(),
+        ctx.take_separator(),
     )
 }
 
@@ -969,10 +1213,17 @@ pub fn selectable_flat_text(
         None,
         None,
         code_wash,
+        gpui::transparent_black(),
+        gpui::transparent_black(),
+        gpui::transparent_black(),
         selection_wash,
         gpui::transparent_black(),
         gpui::transparent_black(),
-        block_break,
+        if block_break {
+            CopySeparator::Paragraph
+        } else {
+            CopySeparator::Newline
+        },
     )
 }
 
@@ -1247,6 +1498,7 @@ fn block_ordinal_base(block_ix: usize) -> usize {
 /// shapes and advances the same element ordinals as [`render_block`], keeping
 /// off-screen search results aligned with the exact glyph ranges that appear
 /// once their virtualized transcript row mounts.
+#[cfg(test)]
 pub fn markdown_search_matches(
     source: &str,
     regex: &Regex,
@@ -1275,6 +1527,41 @@ pub fn plain_search_matches(
     (matches, limited)
 }
 
+// Ordinal accounting is shared with `render_block`: every element ordinal a
+// block reserves is independent of transient UI state (`<details>` open or
+// collapsed), so cached `FlatText`s, selection keys, and search ordinals never
+// shift when a nested disclosure is toggled.
+fn blocks_ordinal_count(blocks: &[Block]) -> usize {
+    blocks.iter().map(block_ordinal_count).sum()
+}
+
+fn block_ordinal_count(block: &Block) -> usize {
+    match block {
+        Block::Paragraph { .. }
+        | Block::Heading { .. }
+        | Block::CodeBlock { .. }
+        | Block::DisplayMath { .. }
+        | Block::Image { .. }
+        | Block::Frontmatter { .. } => 1,
+        Block::ImageRow { images } => images.len(),
+        Block::BlockQuote { children, .. } | Block::Footnote { children, .. } => {
+            blocks_ordinal_count(children)
+        }
+        Block::Details { children, .. } => 1 + blocks_ordinal_count(children),
+        Block::List { items, .. } => items
+            .iter()
+            .map(|item| blocks_ordinal_count(&item.blocks))
+            .sum(),
+        Block::Table { header, rows, .. } => {
+            let columns = header
+                .len()
+                .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+            usize::from(!header.is_empty()) * columns + rows.len() * columns
+        }
+        Block::Rule => 0,
+    }
+}
+
 fn search_block(
     block: &Block,
     ordinal: &mut usize,
@@ -1301,23 +1588,66 @@ fn search_block(
             *ordinal += 1;
             false
         }
-        Block::BlockQuote { children } => children
+        Block::ImageRow { images } => {
+            *ordinal += images.len();
+            false
+        }
+        Block::BlockQuote { children, .. } | Block::Footnote { children, .. } => children
             .iter()
             .any(|child| search_block(child, ordinal, regex, cap, matches)),
+        Block::Frontmatter { raw } => {
+            let current = *ordinal;
+            *ordinal += 1;
+            search_text(raw, current, regex, cap, matches)
+        }
+        Block::Details {
+            summary, children, ..
+        } => {
+            let summary_text = runs_plain_text(summary);
+            let current = *ordinal;
+            *ordinal += 1;
+            if search_text(&summary_text, current, regex, cap, matches) {
+                return true;
+            }
+            children
+                .iter()
+                .any(|child| search_block(child, ordinal, regex, cap, matches))
+        }
         Block::List { items, .. } => items.iter().any(|item| {
             item.blocks
                 .iter()
                 .any(|child| search_block(child, ordinal, regex, cap, matches))
         }),
-        Block::Table { header, rows, .. } => header
-            .iter()
-            .chain(rows.iter().flat_map(|row| row.iter()))
-            .any(|cell| {
-                let text = cell.iter().map(|run| run.text.as_str()).collect::<String>();
-                let current = *ordinal;
-                *ordinal += 1;
-                search_text(&text, current, regex, cap, matches)
-            }),
+        Block::Table { header, rows, .. } => {
+            let columns = header
+                .len()
+                .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+            if !header.is_empty() {
+                for index in 0..columns {
+                    let current = *ordinal;
+                    *ordinal += 1;
+                    if let Some(cell) = header.get(index) {
+                        let text = cell.iter().map(|run| run.text.as_str()).collect::<String>();
+                        if search_text(&text, current, regex, cap, matches) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            for row in rows {
+                for index in 0..columns {
+                    let current = *ordinal;
+                    *ordinal += 1;
+                    if let Some(cell) = row.get(index) {
+                        let text = cell.iter().map(|run| run.text.as_str()).collect::<String>();
+                        if search_text(&text, current, regex, cap, matches) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
         Block::Rule => false,
     }
 }
@@ -1454,7 +1784,7 @@ fn markdown_block_refs<'a>(
 }
 
 fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
-    ctx.starts_block.set(true);
+    ctx.next_separator.set(CopySeparator::Paragraph);
     match block {
         Block::Paragraph { runs } => {
             let key = ctx.next_key();
@@ -1492,6 +1822,7 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
                 .into_any_element()
         }
         Block::Image { url, alt, link } => render_image(url, alt, link.as_deref(), ctx),
+        Block::ImageRow { images } => render_image_row(images, ctx),
         Block::DisplayMath { latex } => {
             let key = ctx.next_key();
             let flat = ctx.flat(key.index, || {
@@ -1511,44 +1842,60 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
                 flat
             });
             div()
+                .id(SharedString::from(format!(
+                    "display-math-{}-{}",
+                    key.row, key.index
+                )))
                 .w_full()
                 .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .text_size(px(ctx.metrics.text_size))
                 .line_height(px(ctx.metrics.line_height))
                 .child(text_element(&flat, key, ctx))
                 .into_any_element()
         }
         Block::CodeBlock { language, code } => render_code_block(language.as_deref(), code, ctx),
-        Block::BlockQuote { children } => {
-            ctx.quote_depth.set(ctx.quote_depth.get() + 1);
-            let rendered = render_children(children, ctx);
-            ctx.quote_depth.set(ctx.quote_depth.get() - 1);
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .w(px(3.0))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(ctx.palette.border),
-                )
-                .child(
-                    div()
-                        // flex_auto, not flex_1: a zero flex-basis erases the
-                        // content's intrinsic width, collapsing shrink-wrapped
-                        // user bubbles to the quote bar.
-                        .flex_auto()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(ctx.metrics.block_gap))
-                        .children(rendered),
-                )
-                .into_any_element()
-        }
+        Block::BlockQuote { kind, children } => match kind {
+            Some(kind) => render_callout(*kind, children, ctx),
+            None => {
+                ctx.quote_depth.set(ctx.quote_depth.get() + 1);
+                let rendered = render_children(children, ctx);
+                ctx.quote_depth.set(ctx.quote_depth.get() - 1);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(ctx.palette.border),
+                    )
+                    .child(
+                        div()
+                            // flex_auto, not flex_1: a zero flex-basis erases the
+                            // content's intrinsic width, collapsing shrink-wrapped
+                            // user bubbles to the quote bar.
+                            .flex_auto()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(ctx.metrics.block_gap))
+                            .children(rendered),
+                    )
+                    .into_any_element()
+            }
+        },
+        Block::Frontmatter { raw } => render_frontmatter(raw, ctx),
+        Block::Footnote { label, children } => render_footnote(label, children, ctx),
+        Block::Details {
+            summary,
+            children,
+            open,
+        } => render_details(summary, children, *open, ctx),
         Block::List {
             ordered_start,
             items,
@@ -1565,6 +1912,413 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
             .bg(ctx.palette.border)
             .into_any_element(),
     }
+}
+
+fn render_callout(kind: CalloutKind, children: &[Block], ctx: &Ctx) -> AnyElement {
+    let (accent, icon_path, label) = match kind {
+        CalloutKind::Note => (
+            ctx.palette.info,
+            "icons/info.svg",
+            tr!("markdown.callout_note"),
+        ),
+        CalloutKind::Tip => (
+            ctx.palette.added,
+            "icons/sparkle.svg",
+            tr!("markdown.callout_tip"),
+        ),
+        CalloutKind::Important => (
+            ctx.palette.important,
+            "icons/zap.svg",
+            tr!("markdown.callout_important"),
+        ),
+        CalloutKind::Warning => (
+            ctx.palette.warning,
+            "icons/alert.svg",
+            tr!("markdown.callout_warning"),
+        ),
+        CalloutKind::Caution => (
+            ctx.palette.removed,
+            "icons/block.svg",
+            tr!("markdown.callout_caution"),
+        ),
+    };
+    let rendered = render_children(children, ctx);
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(accent.opacity(if ctx.palette.is_dark() { 0.30 } else { 0.35 }))
+        .bg(accent.opacity(if ctx.palette.is_dark() { 0.08 } else { 0.06 }))
+        .flex()
+        .overflow_hidden()
+        .child(div().w(px(3.0)).flex_none().bg(accent))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px((ctx.metrics.block_gap * 0.7).round()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px((ctx.metrics.text_size - 0.5).max(12.5)))
+                        .line_height(px(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .child(crate::ui::icon(icon_path, 13.0, accent))
+                        .child(SharedString::from(label)),
+                )
+                .children(rendered),
+        )
+        .into_any_element()
+}
+
+fn render_frontmatter(raw: &str, ctx: &Ctx) -> AnyElement {
+    let key = ctx.next_key();
+    let flat = ctx.flat(key.index, || {
+        let mut code_font = font(MONO_FAMILY);
+        code_font.weight = FontWeight::NORMAL;
+        FlatText {
+            text: SharedString::from(raw.to_owned()),
+            runs: code_runs(raw, Some(Lang::Yaml), &code_font, ctx.palette),
+            links: Vec::new(),
+            code_ranges: Vec::new(),
+            kbd_ranges: Vec::new(),
+            math: None,
+            active_link: Rc::new(Cell::new(None)),
+        }
+    });
+    let body = div()
+        .px(px(10.0))
+        .py(px(8.0))
+        .text_size(px(ctx.metrics.code_text_size))
+        .line_height(px(ctx.metrics.code_line_height))
+        .text_color(ctx.palette.secondary)
+        .child(text_element(&flat, key, ctx))
+        .into_any_element();
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(ctx.palette.border)
+        .bg(ctx.palette.inset)
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .border_b_1()
+                .border_color(ctx.palette.border)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ctx.palette.ghost)
+                .child(crate::ui::icon("icons/tag.svg", 11.0, ctx.palette.ghost))
+                .child(tr!("markdown.frontmatter")),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+fn render_footnote(label: &str, children: &[Block], ctx: &Ctx) -> AnyElement {
+    let rendered = render_children(children, ctx);
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(8.0))
+        .pt(px(4.0))
+        .border_t_1()
+        .border_color(ctx.palette.border.opacity(0.5))
+        .child(
+            div()
+                .flex_none()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(ctx.palette.overlay)
+                .text_size(px((ctx.metrics.text_size - 2.0).max(11.5)))
+                .line_height(px((ctx.metrics.line_height - 4.0).max(16.0)))
+                .font_family(MONO_FAMILY)
+                .text_color(ctx.palette.accent)
+                .child(SharedString::from(format!("[{label}]"))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px((ctx.metrics.block_gap * 0.6).round()))
+                .children(rendered),
+        )
+        .into_any_element()
+}
+
+fn render_details(
+    summary: &[InlineRun],
+    children: &[Block],
+    default_open: bool,
+    ctx: &Ctx,
+) -> AnyElement {
+    let key = ctx.next_key();
+    let ordinal = key.index;
+    let state_map = ctx.cache.map(|view| view.open_details.clone());
+    let child_ordinal_count = blocks_ordinal_count(children);
+    let children_end = ordinal + 1 + child_ordinal_count;
+    // Auto-open only for the active find target; non-active matches leave the
+    // disclosure state alone, and an explicit user toggle always wins.
+    let active_child_match = ctx
+        .search
+        .as_ref()
+        .and_then(|search| search.active.as_ref())
+        .is_some_and(|found| found.ordinal > ordinal && found.ordinal < children_end);
+    let explicit_open = state_map
+        .as_ref()
+        .and_then(|map| map.borrow().get(&ordinal).copied());
+    let is_open = explicit_open.unwrap_or(default_open || active_child_match);
+
+    let flat_summary = ctx.flat(ordinal, || {
+        flatten(summary, ctx.palette, FontWeight::MEDIUM, ctx.prose_color())
+    });
+
+    let toggle = {
+        let state_map = state_map.clone();
+        move |cx: &mut gpui::App| {
+            if let Some(map) = &state_map {
+                map.borrow_mut().insert(ordinal, !is_open);
+                cx.refresh_windows();
+            }
+        }
+    };
+    let keyboard_toggle = toggle.clone();
+    let rendered_children = if is_open {
+        render_children(children, ctx)
+    } else {
+        ctx.next_ordinal.set(children_end);
+        Vec::new()
+    };
+    debug_assert_eq!(ctx.next_ordinal.get(), children_end);
+
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(ctx.palette.border)
+        .bg(ctx.palette.inset)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "details-toggle-{}-{}",
+                    key.row, key.index
+                )))
+                .tab_index(0)
+                .w_full()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .focus_visible(|style| style.border_1().border_color(ctx.palette.accent))
+                .hover(|style| style.bg(ctx.palette.overlay))
+                .on_click(move |_, _, cx| toggle(cx))
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        keyboard_toggle(cx);
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                })
+                .child(crate::ui::icon(
+                    if is_open {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    },
+                    12.0,
+                    ctx.palette.tertiary,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(ctx.metrics.text_size))
+                        .line_height(px(ctx.metrics.line_height))
+                        .child(text_element(&flat_summary, key, ctx)),
+                ),
+        )
+        .when(is_open && !rendered_children.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(ctx.palette.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(ctx.metrics.block_gap))
+                    .children(rendered_children),
+            )
+        })
+        .into_any_element()
+}
+
+/// Render a horizontal wrapping row of consecutive images (e.g. README badges).
+fn render_image_row(images: &[ImageItem], ctx: &Ctx) -> AnyElement {
+    let items = images
+        .iter()
+        .map(|item| render_inline_image_tile(&item.url, &item.alt, item.link.as_deref(), ctx))
+        .collect::<Vec<_>>();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .children(items)
+        .into_any_element()
+}
+
+fn render_inline_image_tile(url: &str, alt: &str, link: Option<&str>, ctx: &Ctx) -> AnyElement {
+    const MAX_TILE_HEIGHT: f32 = 160.0;
+    let key = ctx.next_key();
+    let id = SharedString::from(format!("image-tile-{}-{}", key.row, key.index));
+    let source: Option<gpui::ImageSource> = match image_path::classify(url, &ctx.image_base) {
+        ImageTarget::Data(url) => decode_data_url(url).map(Into::into),
+        ImageTarget::Path(path) => ctx.image_loader.as_ref().map(|load| load(&path)),
+        ImageTarget::Unsupported => None,
+    };
+    let palette = *ctx.palette;
+    let fallback_label = if alt.trim().is_empty() { url } else { alt };
+    let unavailable = {
+        let label = SharedString::from(fallback_label.to_owned());
+        move || {
+            div()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.inset)
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(palette.secondary)
+                .child(crate::ui::icon(
+                    "icons/file-types/image.svg",
+                    12.0,
+                    palette.ghost,
+                ))
+                .child(label.clone())
+                .into_any_element()
+        }
+    };
+    let preview = ctx
+        .image_handler
+        .as_ref()
+        .filter(|_| link.is_none())
+        .zip(source.as_ref())
+        .map(|(handler, source)| (handler.clone(), source.clone()));
+    let tile = match source {
+        Some(source) => img(source)
+            .id(id)
+            .when_some(preview, |image, (open, source)| {
+                let click = open.clone();
+                let clicked = source.clone();
+                image
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .focus_visible(move |style| style.border_1().border_color(palette.accent))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        click(clicked.clone(), window, cx);
+                    })
+                    .on_key_down(move |event, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            open(source.clone(), window, cx);
+                        }
+                    })
+            })
+            .max_h(px(MAX_TILE_HEIGHT))
+            .rounded(px(4.0))
+            .object_fit(gpui::ObjectFit::ScaleDown)
+            .with_loading(move || {
+                div()
+                    .w(px(64.0))
+                    .h(px(20.0))
+                    .rounded(px(4.0))
+                    .bg(palette.inset)
+                    .into_any_element()
+            })
+            .with_fallback(unavailable)
+            .into_any_element(),
+        None => unavailable(),
+    };
+    let Some(link_url) = link
+        .filter(|target| *target != PENDING_LINK_URL)
+        .map(str::to_owned)
+    else {
+        return tile;
+    };
+    let click_url = link_url.clone();
+    let tooltip_url = link_url.clone();
+    let click_handler = ctx.link_handler.clone();
+    let key_handler = ctx.link_handler.clone();
+    let accent = ctx.palette.accent;
+    div()
+        .id(SharedString::from(format!(
+            "image-tile-link-{}-{}",
+            key.row, key.index
+        )))
+        .tab_index(0)
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .focus_visible(move |style| style.border_1().border_color(accent))
+        .tooltip(Tooltip::text(tooltip_url))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(handler) = &click_handler {
+                handler(&click_url, window, cx);
+            } else {
+                cx.open_url(&click_url);
+            }
+        })
+        .on_key_down(move |event, window, cx| {
+            if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                return;
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            if let Some(handler) = &key_handler {
+                handler(&link_url, window, cx);
+            } else {
+                cx.open_url(&link_url);
+            }
+        })
+        .child(tile)
+        .into_any_element()
 }
 
 /// Sibling blocks of one container, with headings given room above them.
@@ -1921,7 +2675,9 @@ fn render_code_block(language: Option<&str>, code: &str, ctx: &Ctx) -> AnyElemen
             runs: code_runs(code, lang, &code_font, ctx.palette),
             links: Vec::new(),
             code_ranges: Vec::new(),
+            kbd_ranges: Vec::new(),
             math: None,
+            active_link: Rc::new(Cell::new(None)),
         }
     });
     let label = language
@@ -2005,8 +2761,18 @@ fn render_code_block(language: Option<&str>, code: &str, ctx: &Ctx) -> AnyElemen
     let toggle = diagram_sources
         .filter(|_| !volatile)
         .map(|sources| diagram_toggle(sources, &key, showing_source, ctx));
-    let body = if toggle.is_some() && !showing_source {
+    let showing_diagram = toggle.is_some() && !showing_source;
+    let unwrapped_set = ctx.cache.map(|view| view.unwrapped_code_blocks.clone());
+    let unwrapped = unwrapped_set
+        .as_ref()
+        .is_some_and(|set| set.borrow().contains(&key.index));
+    let wrap_toggle = (!showing_diagram)
+        .then(|| unwrapped_set.map(|set| code_wrap_toggle(set, &key, unwrapped, ctx)))
+        .flatten();
+    let body = if showing_diagram {
         render_diagram(&flat, key.clone(), ctx)
+    } else if unwrapped {
+        render_unwrapped_code_body(&flat, key.clone(), ctx)
     } else {
         div()
             .id(SharedString::from(format!(
@@ -2068,6 +2834,7 @@ fn render_code_block(language: Option<&str>, code: &str, ctx: &Ctx) -> AnyElemen
                         }),
                 )
                 .children(toggle)
+                .children(wrap_toggle)
                 .child(copy_button),
         )
         .child(body)
@@ -2118,6 +2885,90 @@ fn code_runs(code: &str, lang: Option<Lang>, code_font: &Font, palette: &Palette
         }
     }
     runs
+}
+
+/// Header button toggling between wrapped lines (default) and horizontal scroll.
+fn code_wrap_toggle(
+    unwrapped: Rc<RefCell<HashSet<usize>>>,
+    key: &TextKey,
+    is_unwrapped: bool,
+    ctx: &Ctx,
+) -> AnyElement {
+    let ordinal = key.index;
+    let toggle = move |cx: &mut gpui::App| {
+        let mut set = unwrapped.borrow_mut();
+        if !set.remove(&ordinal) {
+            set.insert(ordinal);
+        }
+        cx.refresh_windows();
+    };
+    let keyboard_toggle = toggle.clone();
+    div()
+        .id(SharedString::from(format!(
+            "code-wrap-{}-{}",
+            key.row, key.index
+        )))
+        .tab_index(0)
+        .size(px(24.0))
+        .flex_none()
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_default()
+        .focus_visible(|style| style.border_1().border_color(ctx.palette.accent))
+        .hover(|style| style.bg(ctx.palette.overlay))
+        .child(crate::ui::icon(
+            if is_unwrapped {
+                "icons/corner-down-right.svg"
+            } else {
+                "icons/arrow-left-right.svg"
+            },
+            11.0,
+            if is_unwrapped {
+                ctx.palette.accent
+            } else {
+                ctx.palette.ghost
+            },
+        ))
+        .tooltip(Tooltip::text(if is_unwrapped {
+            tr!("common.wrap_code")
+        } else {
+            tr!("common.unwrap_code")
+        }))
+        .on_click(move |_, _, cx| toggle(cx))
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                keyboard_toggle(cx);
+                cx.stop_propagation();
+            }
+        })
+        .into_any_element()
+}
+
+/// Horizontally scrollable code body when the user disables wrapping on a fence.
+fn render_unwrapped_code_body(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
+    div()
+        .id(SharedString::from(format!(
+            "code-scroll-{}-{}",
+            key.row, key.index
+        )))
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .px(px(10.0))
+        .py(px(8.0))
+        .child(
+            div()
+                .w_full()
+                .whitespace_nowrap()
+                .text_size(px(ctx.metrics.code_text_size))
+                .line_height(px(ctx.metrics.code_line_height))
+                .text_color(ctx.palette.secondary)
+                .child(text_element(flat, key, ctx)),
+        )
+        .into_any_element()
 }
 
 /// Header button flipping a Mermaid fence between its diagram and source.
@@ -2177,12 +3028,19 @@ fn diagram_toggle(
 
 /// A settled Mermaid fence drawn as an image. Compiling and rasterizing run
 /// as a background asset load; a diagram that cannot be drawn falls back to
-/// its source, still selectable, under a one-line notice.
+/// its source, still selectable, under a one-line notice with the error reason.
 fn render_diagram(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
     let diagram =
         mermaid::DiagramSource::new(flat.text.clone(), ctx.metrics.code_text_size, ctx.palette);
+    let last_error: std::sync::Arc<parking_lot::Mutex<Option<String>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let capture_error = last_error.clone();
     let source = gpui::ImageSource::Custom(std::sync::Arc::new(move |window, cx| {
-        window.use_asset::<mermaid::MermaidDiagram>(&diagram, cx)
+        let result = window.use_asset::<mermaid::MermaidDiagram>(&diagram, cx);
+        if let Some(Err(error)) = &result {
+            *capture_error.lock() = Some(error.to_string());
+        }
+        result
     }));
 
     // The fallback outlives this frame's `Ctx`, so it carries owned copies of
@@ -2194,7 +3052,7 @@ fn render_diagram(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
         let search = ctx.search.clone();
         let palette = *ctx.palette;
         let metrics = ctx.metrics;
-        let block_break = ctx.take_block_break();
+        let separator = ctx.take_separator();
         move || {
             let text = text_element_with_selection(
                 &flat,
@@ -2204,11 +3062,19 @@ fn render_diagram(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
                 search.clone(),
                 None,
                 palette.code_wash,
+                palette.overlay,
+                palette.border,
+                palette.accent,
                 palette.selection,
                 palette.search_match,
                 palette.active_search_match,
-                block_break,
+                separator,
             );
+            let error_detail = last_error
+                .lock()
+                .as_ref()
+                .map(|message| message.lines().next().unwrap_or(message).trim().to_owned())
+                .filter(|message| !message.is_empty());
             div()
                 .w_full()
                 .min_w_0()
@@ -2218,10 +3084,26 @@ fn render_diagram(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
                     div()
                         .px(px(10.0))
                         .pt(px(8.0))
-                        .text_size(px((metrics.text_size - 1.5).max(12.0)))
-                        .line_height(px(metrics.line_height - 3.0))
-                        .text_color(palette.ghost)
-                        .child(tr!("common.diagram_render_failed")),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px((metrics.text_size - 1.5).max(12.0)))
+                                .line_height(px(metrics.line_height - 3.0))
+                                .text_color(palette.ghost)
+                                .child(tr!("common.diagram_render_failed")),
+                        )
+                        .when_some(error_detail, |el, detail| {
+                            el.child(
+                                div()
+                                    .font_family(MONO_FAMILY)
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.0))
+                                    .text_color(palette.removed.opacity(0.85))
+                                    .child(SharedString::from(detail)),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -2239,6 +3121,12 @@ fn render_diagram(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
         }
     };
 
+    let preview = ctx
+        .image_handler
+        .as_ref()
+        .map(|handler| (handler.clone(), source.clone()));
+    let accent = ctx.palette.accent;
+
     div()
         .id(SharedString::from(format!(
             "diagram-{}-{}",
@@ -2252,6 +3140,30 @@ fn render_diagram(flat: &Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
         .p(px(12.0))
         .child(
             img(source)
+                .id(SharedString::from(format!(
+                    "diagram-img-{}-{}",
+                    key.row, key.index
+                )))
+                .when_some(preview, |image, (open, source)| {
+                    let click = open.clone();
+                    let clicked = source.clone();
+                    image
+                        .tab_index(0)
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .focus_visible(move |style| style.border_1().border_color(accent))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            click(clicked.clone(), window, cx);
+                        })
+                        .on_key_down(move |event, window, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                open(source.clone(), window, cx);
+                            }
+                        })
+                })
                 // Natural size, centered; a diagram wider than the block
                 // scrolls rather than shrinking its labels below legibility.
                 .flex_none()
@@ -2274,7 +3186,10 @@ fn render_table(
     if columns == 0 {
         return div().into_any_element();
     }
-    let widths = column_widths(header, rows, columns);
+    let table_units = ctx.content_width.map_or(72.0, |width| {
+        (width / (ctx.metrics.text_size * 0.72)).clamp(32.0, 140.0)
+    });
+    let widths = column_widths_for(header, rows, columns, table_units);
     const MIN_COLUMN_WIDTH: f32 = 84.0;
     let min_table_width = columns as f32 * MIN_COLUMN_WIDTH;
     let table_id = SharedString::from(format!("table-{}-{}", ctx.row, ctx.next_ordinal.get()));
@@ -2291,33 +3206,39 @@ fn render_table(
         .flex()
         .flex_col();
 
+    let mut is_first_row = true;
     if !header.is_empty() {
         table = table.child(
             table_row(
                 header,
+                columns,
                 &widths,
                 align,
                 ctx,
                 FontWeight::SEMIBOLD,
                 !rows.is_empty(),
                 min_table_width,
+                is_first_row,
             )
             .rounded_t(px(7.0))
             .when(rows.is_empty(), |row| row.rounded_b(px(7.0)))
             .bg(ctx.palette.overlay),
         );
+        is_first_row = false;
     }
     for (index, row) in rows.iter().enumerate() {
         let is_last = index + 1 == rows.len();
         table = table.child(
             table_row(
                 row,
+                columns,
                 &widths,
                 align,
                 ctx,
                 FontWeight::NORMAL,
                 !is_last,
                 min_table_width,
+                is_first_row,
             )
             .when(header.is_empty() && index == 0, |row| {
                 row.rounded_t(px(7.0))
@@ -2328,18 +3249,22 @@ fn render_table(
                 row.bg(ctx.palette.overlay.opacity(0.45))
             }),
         );
+        is_first_row = false;
     }
     table.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn table_row(
     cells: &[Vec<InlineRun>],
+    columns: usize,
     widths: &[f32],
     align: &[TableAlign],
     ctx: &Ctx,
     weight: FontWeight,
     divider: bool,
     min_table_width: f32,
+    is_first_row: bool,
 ) -> gpui::Div {
     let mut row = div()
         .w_full()
@@ -2349,10 +3274,20 @@ fn table_row(
         .when(divider, |element| {
             element.border_b_1().border_color(ctx.palette.border)
         });
-    for (index, cell) in cells.iter().enumerate() {
+    for index in 0..columns {
+        let cell = cells.get(index).map(Vec::as_slice).unwrap_or(&[]);
         let key = ctx.next_key();
         let flat = ctx.flat(key.index, || {
             flatten(cell, ctx.palette, weight, ctx.prose_color())
+        });
+        ctx.next_separator.set(if index == 0 {
+            if is_first_row {
+                CopySeparator::Paragraph
+            } else {
+                CopySeparator::Newline
+            }
+        } else {
+            CopySeparator::Tab
         });
         let alignment = align.get(index).copied().unwrap_or_default();
         let width_fraction = widths.get(index).copied().unwrap_or(0.0);
@@ -2380,17 +3315,23 @@ fn table_row(
 /// an auto table: each column first gets its longest unbreakable piece (a path
 /// in code, a word), and the room left is shared by how much longer its
 /// longest cell runs. Floored so a narrow column stays readable.
+#[cfg(test)]
 fn column_widths(
     header: &[Vec<InlineRun>],
     rows: &[Vec<Vec<InlineRun>>],
     columns: usize,
 ) -> Vec<f32> {
+    column_widths_for(header, rows, columns, 72.0)
+}
+
+fn column_widths_for(
+    header: &[Vec<InlineRun>],
+    rows: &[Vec<Vec<InlineRun>>],
+    columns: usize,
+    table_units: f32,
+) -> Vec<f32> {
     const MIN_FRACTION_SCALE: f32 = 0.55;
-    // Widths are in units of one average Latin character of table text. A
-    // transcript table is at most `CONTENT_MAX_WIDTH` (720px) wide, which
-    // measures about this many units at the body text size.
-    const TABLE_UNITS: f32 = 72.0;
-    // Horizontal cell padding, in the same units.
+    // Horizontal cell padding, in average Latin character units.
     const CELL_PADDING_UNITS: f32 = 2.0;
     // A URL or long identifier should wrap rather than starve its neighbours.
     const MAX_ATOM_UNITS: f32 = 28.0;
@@ -2430,15 +3371,15 @@ fn column_widths(
         .map(|(atom, content)| atom.min(*content) + CELL_PADDING_UNITS)
         .collect::<Vec<_>>();
     let (min_total, max_total) = (min.iter().sum::<f32>(), max.iter().sum::<f32>());
-    let content = if max_total <= TABLE_UNITS || min_total >= TABLE_UNITS {
+    let content = if max_total <= table_units || min_total >= table_units {
         // Everything fits on one line, or not even the unbreakable pieces do:
         // either way, proportional is the best there is.
-        if max_total <= TABLE_UNITS { max } else { min }
+        if max_total <= table_units { max } else { min }
     } else {
         let slack = max_total - min_total;
         min.iter()
             .zip(&max)
-            .map(|(min, max)| min + (TABLE_UNITS - min_total) * (max - min) / slack)
+            .map(|(min, max)| min + (table_units - min_total) * (max - min) / slack)
             .collect()
     };
 
@@ -2952,5 +3893,158 @@ mod tests {
         let flat = flatten(&runs, &palette(), FontWeight::SEMIBOLD, palette().text);
         assert_eq!(flat.runs[0].font.weight, FontWeight::SEMIBOLD);
         assert_eq!(flat.runs[1].font.weight, FontWeight::BOLD);
+    }
+
+    #[test]
+    fn shared_text_fast_path_anchors_and_kbd_flattening() {
+        let source = SharedString::from(
+            "# 快速开始\n\nPress <kbd>Ctrl</kbd>+<kbd>F</kbd>.\n\n> [!TIP]\n> Hidden needle.\n\n<details>\n<summary>More</summary>\n\nNested needle.\n\n</details>\n\n[^note]: Footnote needle.\n",
+        );
+        let mut view = MarkdownView::new();
+        assert!(view.set_shared_text(&source, false));
+        assert!(!view.set_shared_text(&source, false));
+        assert_eq!(view.anchor_block_index("#快速开始"), Some(0));
+        assert_eq!(
+            view.anchor_block_index("#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"),
+            Some(0)
+        );
+        assert_eq!(view.anchor_block_index("#fn-note"), Some(4));
+
+        let (matches, limited) = view.search_matches(&Regex::new("needle").unwrap(), 20);
+        assert!(!limited);
+        assert_eq!(matches.len(), 3);
+
+        let flat = flatten(
+            &runs_of("Press <kbd>Ctrl</kbd>+<kbd>F</kbd>"),
+            &palette(),
+            FontWeight::NORMAL,
+            palette().text,
+        );
+        assert_runs_tile(&flat);
+        assert_eq!(flat.kbd_ranges.len(), 2);
+        assert_eq!(&flat.text[flat.kbd_ranges[0].clone()], "Ctrl");
+        assert_eq!(&flat.text[flat.kbd_ranges[1].clone()], "F");
+        assert!(flat.code_ranges.is_empty());
+    }
+
+    #[test]
+    fn nested_details_toggles_keep_ordinals_flats_and_search_aligned() {
+        let source = "<details open>\n<summary>Outer</summary>\n\nbefore inner\n\n<details>\n<summary>Inner</summary>\n\ninner body unique\n\n</details>\n\nafter inner\n\n</details>\n";
+        let mut view = MarkdownView::new();
+        view.set_text(source, false);
+        let pal = palette();
+        let selection = TranscriptSelection::default();
+
+        let ctx1 = Ctx::new("row", &pal, Metrics::BODY, selection.clone());
+        assert!(markdown(&view, &ctx1).is_some());
+        let first: std::collections::HashMap<usize, String> = view
+            .flats
+            .borrow()
+            .iter()
+            .map(|(ordinal, flat)| (*ordinal, flat.text.to_string()))
+            .collect();
+        let after_ord = first
+            .iter()
+            .find_map(|(ordinal, text)| (text == "after inner").then_some(*ordinal))
+            .expect("sibling after inner details rendered");
+        let inner_summary_ord = first
+            .iter()
+            .find_map(|(ordinal, text)| (text == "Inner").then_some(*ordinal))
+            .expect("inner summary rendered");
+        assert!(!first.values().any(|text| text == "inner body unique"));
+
+        let after_matches = view
+            .search_matches(&Regex::new("after inner").unwrap(), 10)
+            .0;
+        assert_eq!(after_matches.len(), 1);
+        assert_eq!(after_matches[0].ordinal, after_ord);
+
+        view.open_details
+            .borrow_mut()
+            .insert(inner_summary_ord, true);
+        let ctx2 = Ctx::new("row", &pal, Metrics::BODY, selection);
+        assert!(markdown(&view, &ctx2).is_some());
+        let second: std::collections::HashMap<usize, String> = view
+            .flats
+            .borrow()
+            .iter()
+            .map(|(ordinal, flat)| (*ordinal, flat.text.to_string()))
+            .collect();
+        for (ordinal, text) in &first {
+            if let Some(next_text) = second.get(ordinal) {
+                assert_eq!(
+                    text, next_text,
+                    "cached flat text for ordinal {ordinal} changed when inner details opened"
+                );
+            }
+        }
+        let inner_body_ord = second
+            .iter()
+            .find_map(|(ordinal, text)| (text == "inner body unique").then_some(*ordinal))
+            .expect("inner body rendered after expanding inner details");
+        assert_ne!(inner_body_ord, after_ord);
+        let inner_matches = view
+            .search_matches(&Regex::new("inner body unique").unwrap(), 10)
+            .0;
+        assert_eq!(inner_matches.len(), 1);
+        assert_eq!(inner_matches[0].ordinal, inner_body_ord);
+
+        let block = &view.parser.tree().blocks[0].block;
+        let ctx3 = Ctx::new("row", &pal, Metrics::BODY, TranscriptSelection::default());
+        let _ = render_block(block, &ctx3);
+        assert_eq!(ctx3.next_ordinal.get(), block_ordinal_count(block));
+    }
+
+    #[test]
+    fn frontmatter_search_ordinal_matches_selectable_flat() {
+        let source = "---\ntitle: Demo\ntags:\n  - one\n  - two\n---\n\nBody.\n";
+        let mut view = MarkdownView::new();
+        view.set_text(source, false);
+        let pal = palette();
+        let ctx = Ctx::new("row", &pal, Metrics::BODY, TranscriptSelection::default());
+        assert!(view.render_top_block(0, &ctx).is_some());
+        let flat_text = view
+            .flats
+            .borrow()
+            .get(&0)
+            .map(|flat| flat.text.to_string());
+        assert_eq!(
+            flat_text.as_deref(),
+            Some("title: Demo\ntags:\n  - one\n  - two")
+        );
+
+        let (matches, limited) = view.search_matches(&Regex::new("- two").unwrap(), 10);
+        assert!(!limited);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].ordinal, 0);
+        assert_eq!(
+            &flat_text.as_deref().unwrap()[matches[0].range.clone()],
+            "- two"
+        );
+    }
+
+    #[test]
+    fn streaming_append_preserves_wrap_and_details_toggles() {
+        let mut view = MarkdownView::new();
+        view.set_text(
+            "<details>\n<summary>S</summary>\n\nbody\n\n</details>\n\n```rust\nlet a = 1;\n",
+            true,
+        );
+        let details_ordinal = block_ordinal_base(0);
+        let code_ordinal = block_ordinal_base(1);
+        view.open_details.borrow_mut().insert(details_ordinal, true);
+        view.unwrapped_code_blocks.borrow_mut().insert(code_ordinal);
+        view.volatile_from.set(block_ordinal_base(1));
+
+        view.set_text(
+            "<details>\n<summary>S</summary>\n\nbody\n\n</details>\n\n```rust\nlet a = 1;\nlet b = 2;\n",
+            true,
+        );
+        assert!(view.open_details.borrow().contains_key(&details_ordinal));
+        assert!(view.unwrapped_code_blocks.borrow().contains(&code_ordinal));
+
+        view.set_text("# different", false);
+        assert!(view.open_details.borrow().is_empty());
+        assert!(view.unwrapped_code_blocks.borrow().is_empty());
     }
 }

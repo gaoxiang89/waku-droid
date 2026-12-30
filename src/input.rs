@@ -1033,6 +1033,12 @@ impl TextInput {
         &self.content
     }
 
+    /// Cheap refcounted clone of the backing buffer, used by read-only
+    /// consumers (such as Markdown preview) to detect unchanged frames in O(1).
+    pub fn content_shared(&self) -> SharedString {
+        self.content.clone()
+    }
+
     /// The caret's byte offset into `content`.
     pub fn cursor(&self) -> usize {
         self.cursor_offset()

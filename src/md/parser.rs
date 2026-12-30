@@ -11,10 +11,13 @@
 //! Soundness guard: link reference definitions (`[label]: url`) resolve
 //! non-locally, so a source containing one drops back to full reparses.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use pulldown_cmark::{
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag,
+};
 use regex::Regex;
 
 /// CommonMark only recognizes angle-bracket autolinks. Transcript content is
@@ -32,10 +35,34 @@ pub struct InlineStyle {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
+    /// Inline `<kbd>` keyboard keycap.
+    pub kbd: bool,
     /// An indivisible LaTeX expression, kept separate from adjacent math runs.
     pub math: bool,
     pub strikethrough: bool,
+    /// Superscript (`<sup>` or footnote reference).
+    pub sup: bool,
+    /// Subscript (`<sub>`).
+    pub sub: bool,
     /// Destination URL when inside a link.
+    pub link: Option<String>,
+}
+
+/// GitHub Flavored Markdown alert/callout kind (`> [!NOTE]`, etc.).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+/// One image inside a standalone or horizontal image row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageItem {
+    pub url: String,
+    pub alt: String,
     pub link: Option<String>,
 }
 
@@ -100,6 +127,11 @@ pub enum Block {
         alt: String,
         link: Option<String>,
     },
+    /// Two or more consecutive images separated only by whitespace (such as a
+    /// README badge strip), laid out horizontally in a wrapping row.
+    ImageRow {
+        images: Vec<ImageItem>,
+    },
     Heading {
         level: u8,
         runs: Vec<InlineRun>,
@@ -112,7 +144,23 @@ pub enum Block {
         latex: String,
     },
     BlockQuote {
+        kind: Option<CalloutKind>,
         children: Vec<Block>,
+    },
+    /// YAML frontmatter (`--- ... ---`) at the start of a document, kept verbatim.
+    Frontmatter {
+        raw: String,
+    },
+    /// A GFM/Markdown footnote definition (`[^label]: ...`).
+    Footnote {
+        label: String,
+        children: Vec<Block>,
+    },
+    /// A collapsible `<details><summary>...</summary>...</details>` block.
+    Details {
+        summary: Vec<InlineRun>,
+        children: Vec<Block>,
+        open: bool,
     },
     List {
         /// `Some(n)` for an ordered list starting at `n`.
@@ -154,6 +202,9 @@ fn options() -> Options {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
+        | Options::ENABLE_GFM
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
 }
 
 /// Parse a whole source into a [`BlockTree`].
@@ -162,42 +213,85 @@ pub fn parse(source: &str) -> BlockTree {
         .into_offset_iter()
         .collect::<Vec<_>>();
     let mut cursor = Cursor {
+        source,
         events: &events,
         index: 0,
     };
-    let mut blocks = Vec::new();
-    while let Some((event, range)) = cursor.peek() {
-        let range = range.clone();
-        match event {
-            Event::Rule => {
-                cursor.bump();
-                blocks.push(TopBlock {
-                    range,
-                    block: Block::Rule,
-                });
-            }
-            Event::Start(_) => {
-                for block in parse_started_block(&mut cursor) {
-                    blocks.push(TopBlock {
-                        range: range.clone(),
-                        block,
-                    });
-                }
-            }
-            // Stray inline events at the top level should not occur; skip them
-            // rather than looping forever.
-            _ => cursor.bump(),
+    BlockTree {
+        blocks: fold_top_details(parse_raw_sequence(&mut cursor, true)),
+    }
+}
+
+/// Convert heading text into a GitHub-compatible anchor slug (underscores kept,
+/// whitespace to `-`, punctuation removed, ASCII/non-ASCII letters lowercased).
+pub fn heading_slug(text: &str) -> String {
+    let mut slug = String::with_capacity(text.len());
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '-') {
+            slug.extend(ch.to_lowercase());
+        } else if ch.is_whitespace() {
+            slug.push('-');
         }
     }
-    BlockTree { blocks }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+/// Plain text of inline runs, used for slug generation and summaries.
+pub fn runs_plain_text(runs: &[InlineRun]) -> String {
+    let mut out = String::new();
+    for run in runs {
+        out.push_str(&run.text);
+    }
+    out
+}
+
+/// Build an anchor lookup table (`slug -> top-level block index`) for a parsed
+/// document, matching GitHub's duplicate-heading `-1`, `-2` suffixing and
+/// footnote `#fn-{label}` targets.
+pub fn anchor_map(blocks: &[TopBlock]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (index, top) in blocks.iter().enumerate() {
+        match &top.block {
+            Block::Heading { runs, .. } => {
+                let base = heading_slug(&runs_plain_text(runs));
+                if base.is_empty() {
+                    continue;
+                }
+                let count = seen.entry(base.clone()).or_insert(0);
+                let slug = loop {
+                    let candidate = if *count == 0 {
+                        base.clone()
+                    } else {
+                        format!("{base}-{count}")
+                    };
+                    *count += 1;
+                    if !map.contains_key(&candidate) {
+                        break candidate;
+                    }
+                };
+                map.insert(slug, index);
+            }
+            Block::Footnote { label, .. } => {
+                map.entry(format!("fn-{}", label.to_lowercase()))
+                    .or_insert(index);
+            }
+            _ => {}
+        }
+    }
+    map
 }
 
 struct Cursor<'a, 'e> {
+    source: &'a str,
     events: &'a [(Event<'e>, Range<usize>)],
     index: usize,
 }
 
-impl<'e> Cursor<'_, 'e> {
+impl<'a, 'e> Cursor<'a, 'e> {
     fn peek(&self) -> Option<&(Event<'e>, Range<usize>)> {
         self.events.get(self.index)
     }
@@ -210,12 +304,16 @@ impl<'e> Cursor<'_, 'e> {
         self.index += 1;
     }
 
-    fn next_event(&mut self) -> Option<Event<'e>> {
-        let event = self.events.get(self.index).map(|(event, _)| event.clone());
-        if event.is_some() {
+    fn next(&mut self) -> Option<(Event<'e>, Range<usize>)> {
+        let item = self.events.get(self.index).cloned();
+        if item.is_some() {
             self.index += 1;
         }
-        event
+        item
+    }
+
+    fn next_event(&mut self) -> Option<Event<'e>> {
+        self.next().map(|(event, _)| event)
     }
 }
 
@@ -231,7 +329,18 @@ fn is_block_tag(tag: &Tag) -> bool {
             | Tag::Table(_)
             | Tag::HtmlBlock
             | Tag::FootnoteDefinition(_)
+            | Tag::MetadataBlock(_)
     )
+}
+
+fn callout_kind(kind: Option<BlockQuoteKind>) -> Option<CalloutKind> {
+    match kind? {
+        BlockQuoteKind::Note => Some(CalloutKind::Note),
+        BlockQuoteKind::Tip => Some(CalloutKind::Tip),
+        BlockQuoteKind::Important => Some(CalloutKind::Important),
+        BlockQuoteKind::Warning => Some(CalloutKind::Warning),
+        BlockQuoteKind::Caution => Some(CalloutKind::Caution),
+    }
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -281,7 +390,28 @@ fn parse_started_block(cursor: &mut Cursor) -> Vec<Block> {
             }
             vec![Block::CodeBlock { language, code }]
         }
-        Tag::BlockQuote(_) => vec![Block::BlockQuote {
+        Tag::BlockQuote(kind) => vec![Block::BlockQuote {
+            kind: callout_kind(kind),
+            children: parse_block_sequence(cursor),
+        }],
+        Tag::MetadataBlock(_) => {
+            let mut raw = String::new();
+            loop {
+                match cursor.next_event() {
+                    Some(Event::Text(text)) => raw.push_str(&text),
+                    Some(Event::End(_)) | None => break,
+                    Some(_) => {}
+                }
+            }
+            let raw = raw.trim().to_owned();
+            if raw.is_empty() {
+                Vec::new()
+            } else {
+                vec![Block::Frontmatter { raw }]
+            }
+        }
+        Tag::FootnoteDefinition(label) => vec![Block::Footnote {
+            label: label.to_string(),
             children: parse_block_sequence(cursor),
         }],
         Tag::List(ordered_start) => {
@@ -316,8 +446,6 @@ fn parse_started_block(cursor: &mut Cursor) -> Vec<Block> {
             vec![parse_table(cursor, align)]
         }
         Tag::HtmlBlock => {
-            // Raw HTML renders literally: an agent transcript is far more
-            // likely to be *discussing* markup than asking us to apply it.
             let mut text = String::new();
             loop {
                 match cursor.next_event() {
@@ -326,19 +454,404 @@ fn parse_started_block(cursor: &mut Cursor) -> Vec<Block> {
                     Some(_) => {}
                 }
             }
-            let text = text.trim_end_matches('\n').to_owned();
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![Block::Paragraph {
-                    runs: vec![InlineRun::plain(text)],
-                }]
-            }
+            html_block_to_blocks(&text)
         }
-        // Transparent containers (footnote definitions, and anything a future
-        // pulldown-cmark adds).
+        // Transparent containers (anything a future pulldown-cmark adds).
         _ => parse_block_sequence(cursor),
     }
+}
+
+enum RawTopBlock {
+    Block(TopBlock),
+    DetailsOpen {
+        range: Range<usize>,
+        summary: Vec<InlineRun>,
+        open: bool,
+        leading: Vec<Block>,
+    },
+    DetailsClose {
+        range: Range<usize>,
+    },
+}
+
+fn parse_html_block_raw(cursor: &mut Cursor, range: Range<usize>) -> Vec<RawTopBlock> {
+    let Some(Event::Start(Tag::HtmlBlock)) = cursor.next_event() else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    loop {
+        match cursor.next_event() {
+            Some(Event::Html(chunk) | Event::Text(chunk)) => text.push_str(&chunk),
+            Some(Event::End(_)) | None => break,
+            Some(_) => {}
+        }
+    }
+    let cleaned = strip_html_comments(&text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some((open, summary, body, closed)) = parse_details_open(trimmed) {
+        if closed {
+            let children = if body.trim().is_empty() {
+                Vec::new()
+            } else {
+                parse(body)
+                    .blocks
+                    .into_iter()
+                    .map(|top| top.block)
+                    .collect()
+            };
+            return vec![RawTopBlock::Block(TopBlock {
+                range,
+                block: Block::Details {
+                    summary,
+                    children,
+                    open,
+                },
+            })];
+        }
+        let leading = if body.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(body)
+                .blocks
+                .into_iter()
+                .map(|top| top.block)
+                .collect()
+        };
+        return vec![RawTopBlock::DetailsOpen {
+            range,
+            summary,
+            open,
+            leading,
+        }];
+    }
+    if is_details_close(trimmed) {
+        return vec![RawTopBlock::DetailsClose { range }];
+    }
+    html_block_to_blocks(trimmed)
+        .into_iter()
+        .map(|block| {
+            RawTopBlock::Block(TopBlock {
+                range: range.clone(),
+                block,
+            })
+        })
+        .collect()
+}
+
+fn fold_top_details(raw: Vec<RawTopBlock>) -> Vec<TopBlock> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        match &raw[index] {
+            RawTopBlock::Block(top) => {
+                out.push(top.clone());
+                index += 1;
+            }
+            RawTopBlock::DetailsOpen {
+                range,
+                summary,
+                open,
+                leading,
+            } => {
+                let mut depth = 1usize;
+                let mut scan = index + 1;
+                while scan < raw.len() {
+                    match &raw[scan] {
+                        RawTopBlock::DetailsOpen { .. } => depth += 1,
+                        RawTopBlock::DetailsClose { .. } => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        RawTopBlock::Block(_) => {}
+                    }
+                    scan += 1;
+                }
+                let inner_end = scan.min(raw.len());
+                let end_offset = match raw.get(scan) {
+                    Some(RawTopBlock::DetailsClose { range }) => range.end,
+                    _ => {
+                        raw.get(inner_end.saturating_sub(1))
+                            .map_or(range.end, |item| match item {
+                                RawTopBlock::Block(top) => top.range.end,
+                                RawTopBlock::DetailsOpen { range, .. }
+                                | RawTopBlock::DetailsClose { range } => range.end,
+                            })
+                    }
+                };
+                let mut children = leading.clone();
+                let nested = fold_top_details(
+                    raw[index + 1..inner_end]
+                        .iter()
+                        .map(|item| match item {
+                            RawTopBlock::Block(top) => RawTopBlock::Block(top.clone()),
+                            RawTopBlock::DetailsOpen {
+                                range,
+                                summary,
+                                open,
+                                leading,
+                            } => RawTopBlock::DetailsOpen {
+                                range: range.clone(),
+                                summary: summary.clone(),
+                                open: *open,
+                                leading: leading.clone(),
+                            },
+                            RawTopBlock::DetailsClose { range } => RawTopBlock::DetailsClose {
+                                range: range.clone(),
+                            },
+                        })
+                        .collect(),
+                );
+                children.extend(nested.into_iter().map(|top| top.block));
+                out.push(TopBlock {
+                    range: range.start..end_offset,
+                    block: Block::Details {
+                        summary: summary.clone(),
+                        children,
+                        open: *open,
+                    },
+                });
+                index = if scan < raw.len() {
+                    scan + 1
+                } else {
+                    raw.len()
+                };
+            }
+            RawTopBlock::DetailsClose { .. } => {
+                // Orphan closing tag; skip rather than polluting prose.
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+fn strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_details_open(text: &str) -> Option<(bool, Vec<InlineRun>, &str, bool)> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.starts_with("<details") {
+        return None;
+    }
+    let after_name = lower.as_bytes().get(8).copied()?;
+    if !matches!(after_name, b'>' | b' ' | b'\t' | b'\n' | b'\r') {
+        return None;
+    }
+    let tag_end = text.find('>')?;
+    let open_attr = lower[8..tag_end]
+        .split_whitespace()
+        .any(|part| part == "open" || part.starts_with("open="));
+    let mut rest = &text[tag_end + 1..];
+    let closed = if let Some(close_pos) = rest.to_ascii_lowercase().rfind("</details>") {
+        rest = &rest[..close_pos];
+        true
+    } else {
+        false
+    };
+    let rest_trimmed = rest.trim_start();
+    let lower_rest = rest_trimmed.to_ascii_lowercase();
+    let (summary_text, body) = if lower_rest.starts_with("<summary") {
+        if let Some(sum_tag_end) = rest_trimmed.find('>') {
+            let after_open = &rest_trimmed[sum_tag_end + 1..];
+            if let Some(sum_close) = after_open.to_ascii_lowercase().find("</summary>") {
+                (
+                    after_open[..sum_close].trim(),
+                    &after_open[sum_close + "</summary>".len()..],
+                )
+            } else {
+                ("Details", rest_trimmed)
+            }
+        } else {
+            ("Details", rest_trimmed)
+        }
+    } else {
+        ("Details", rest_trimmed)
+    };
+    let summary_runs = parse_inline_snippet(summary_text);
+    let summary = if summary_runs.is_empty() {
+        vec![InlineRun::plain("Details")]
+    } else {
+        summary_runs
+    };
+    Some((open_attr, summary, body, closed))
+}
+
+fn is_details_close(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("</details>")
+}
+
+fn parse_inline_snippet(snippet: &str) -> Vec<InlineRun> {
+    let parsed = parse(snippet);
+    for top in parsed.blocks {
+        if let Block::Paragraph { runs } = top.block {
+            return runs;
+        }
+    }
+    if snippet.is_empty() {
+        Vec::new()
+    } else {
+        vec![InlineRun::plain(snippet)]
+    }
+}
+
+fn html_block_to_blocks(raw: &str) -> Vec<Block> {
+    let cleaned = strip_html_comments(raw);
+    let trimmed = cleaned.trim_end_matches('\n');
+    if trimmed.trim().is_empty() {
+        return Vec::new();
+    }
+    if let Some((open, summary, body, true)) = parse_details_open(trimmed.trim()) {
+        let children = if body.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse(body)
+                .blocks
+                .into_iter()
+                .map(|top| top.block)
+                .collect()
+        };
+        return vec![Block::Details {
+            summary,
+            children,
+            open,
+        }];
+    }
+    if let Some(images) = extract_html_images_block(trimmed.trim()) {
+        return match images.len() {
+            0 => Vec::new(),
+            1 => {
+                let image = images.into_iter().next().unwrap();
+                vec![Block::Image {
+                    url: image.url,
+                    alt: image.alt,
+                    link: image.link,
+                }]
+            }
+            _ => vec![Block::ImageRow { images }],
+        };
+    }
+    vec![Block::Paragraph {
+        runs: vec![InlineRun::plain(trimmed)],
+    }]
+}
+
+/// Extract standalone `<img ...>` (optionally wrapped in `<p>`, `<div>`, `<a>`)
+/// from an HTML block — common in GitHub README headers and badge strips.
+fn extract_html_images_block(text: &str) -> Option<Vec<ImageItem>> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("<img") {
+        return None;
+    }
+    let mut images = Vec::new();
+    let mut rest = text;
+    let mut active_link: Option<String> = None;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        if !trimmed.starts_with('<') {
+            // Contains non-tag prose; keep the raw HTML block intact.
+            return None;
+        }
+        let close = trimmed.find('>')?;
+        let tag = &trimmed[..=close];
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_lower.starts_with("<img") {
+            let src = html_attr(tag, "src")?;
+            let alt = html_attr(tag, "alt").unwrap_or_default();
+            images.push(ImageItem {
+                url: src,
+                alt,
+                link: active_link.clone(),
+            });
+        } else if tag_lower.starts_with("<a ")
+            || tag_lower.starts_with("<a\t")
+            || tag_lower.starts_with("<a\n")
+        {
+            active_link = html_attr(tag, "href");
+        } else if tag_lower.starts_with("</a") {
+            active_link = None;
+        } else if matches!(
+            tag_name(&tag_lower),
+            Some(
+                "p" | "/p"
+                    | "div"
+                    | "/div"
+                    | "picture"
+                    | "/picture"
+                    | "source"
+                    | "br"
+                    | "center"
+                    | "/center"
+            )
+        ) {
+            // Structural wrapper around images.
+        } else {
+            return None;
+        }
+        rest = &trimmed[close + 1..];
+    }
+    (!images.is_empty()).then_some(images)
+}
+
+fn tag_name(tag_lower: &str) -> Option<&str> {
+    let inner = tag_lower
+        .strip_prefix('<')?
+        .trim_end_matches('>')
+        .trim_end_matches('/')
+        .trim();
+    inner.split_whitespace().next()
+}
+
+fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(pos) = lower[search..].find(name) {
+        let start = search + pos;
+        let before_ok = start == 0
+            || lower.as_bytes()[start - 1].is_ascii_whitespace()
+            || lower.as_bytes()[start - 1] == b'<';
+        let after = start + name.len();
+        if before_ok {
+            let rest = tag[after..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    let value_rest = &rest[1..];
+                    if let Some(end) = value_rest.find(quote) {
+                        return Some(value_rest[..end].to_owned());
+                    }
+                } else {
+                    let end = rest
+                        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                        .unwrap_or(rest.len());
+                    if end > 0 {
+                        return Some(rest[..end].to_owned());
+                    }
+                }
+            }
+        }
+        search = after;
+    }
+    None
 }
 
 /// Parse a list item, lifting a leading task-list marker out of its content.
@@ -357,36 +870,137 @@ fn parse_list_item(cursor: &mut Cursor) -> ListItem {
     }
 }
 
-/// Parse blocks until the container's `End` (which is consumed). Bare inline
-/// events — tight list items — accumulate into an implicit paragraph.
-fn parse_block_sequence(cursor: &mut Cursor) -> Vec<Block> {
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut inline: Vec<InlinePiece> = Vec::new();
-    while let Some(event) = cursor.peek_event() {
-        match event {
-            Event::End(_) => {
-                cursor.bump();
-                break;
-            }
-            Event::Start(tag) if is_block_tag(tag) => {
-                flush_paragraph(&mut blocks, &mut inline);
-                blocks.extend(parse_started_block(cursor));
-            }
-            Event::Rule => {
-                flush_paragraph(&mut blocks, &mut inline);
-                cursor.bump();
-                blocks.push(Block::Rule);
-            }
-            _ => parse_inline_event(cursor, &mut inline, &InlineStyle::default()),
-        }
-    }
-    flush_paragraph(&mut blocks, &mut inline);
-    blocks
+/// Inline HTML tag state active within one inline container (`<kbd>`, `<sup>`,
+/// `<sub>`, `<a href="...">`).
+#[derive(Default)]
+struct HtmlInlineState {
+    kbd: u8,
+    sup: u8,
+    sub: u8,
+    links: Vec<String>,
 }
 
-fn flush_paragraph(blocks: &mut Vec<Block>, inline: &mut Vec<InlinePiece>) {
+impl HtmlInlineState {
+    fn apply(&self, base: &InlineStyle) -> InlineStyle {
+        let mut style = base.clone();
+        if self.kbd > 0 {
+            style.kbd = true;
+        }
+        if self.sup > 0 {
+            style.sup = true;
+        }
+        if self.sub > 0 {
+            style.sub = true;
+        }
+        if style.link.is_none()
+            && let Some(link) = self.links.last()
+        {
+            style.link = Some(link.clone());
+        }
+        style
+    }
+}
+
+/// Parse blocks until the container's `End` (which is consumed). Bare inline
+/// events — tight list items — accumulate into an implicit paragraph, and
+/// multi-block `<details>` are folded across HTML-block boundaries just like
+/// at the document root.
+fn parse_block_sequence(cursor: &mut Cursor) -> Vec<Block> {
+    fold_top_details(parse_raw_sequence(cursor, false))
+        .into_iter()
+        .map(|top| top.block)
+        .collect()
+}
+
+/// Shared block collector behind document and container sequences.
+///
+/// `top_level` selects document behavior (stray inline events skipped, stray
+/// `End` skipped) versus container behavior (tight-list inline runs gathered
+/// into implicit paragraphs, `End` consumed to terminate the sequence).
+fn parse_raw_sequence(cursor: &mut Cursor, top_level: bool) -> Vec<RawTopBlock> {
+    let mut raw: Vec<RawTopBlock> = Vec::new();
+    let mut inline: Vec<InlinePiece> = Vec::new();
+    let mut inline_range = 0..0;
+    let mut html = HtmlInlineState::default();
+
+    while let Some(event) = cursor.peek_event() {
+        let is_end = matches!(event, Event::End(_));
+        let is_rule = matches!(event, Event::Rule);
+        let is_html_block = matches!(event, Event::Start(Tag::HtmlBlock));
+        let is_block_start = matches!(event, Event::Start(tag) if is_block_tag(tag));
+        let range = cursor.peek().map(|(_, r)| r.clone()).unwrap_or(0..0);
+
+        if is_end {
+            flush_inline_raw(&mut raw, &mut inline, inline_range.clone());
+            cursor.bump();
+            if !top_level {
+                break;
+            }
+            continue;
+        }
+        if is_rule {
+            flush_inline_raw(&mut raw, &mut inline, inline_range.clone());
+            html = HtmlInlineState::default();
+            cursor.bump();
+            raw.push(RawTopBlock::Block(TopBlock {
+                range,
+                block: Block::Rule,
+            }));
+            continue;
+        }
+        if is_block_start {
+            flush_inline_raw(&mut raw, &mut inline, inline_range.clone());
+            html = HtmlInlineState::default();
+            if is_html_block {
+                raw.extend(parse_html_block_raw(cursor, range));
+            } else {
+                for block in parse_started_block(cursor) {
+                    raw.push(RawTopBlock::Block(TopBlock {
+                        range: range.clone(),
+                        block,
+                    }));
+                }
+            }
+            continue;
+        }
+
+        if top_level {
+            // Stray inline events at the document root should not occur.
+            cursor.bump();
+        } else {
+            if inline.is_empty() {
+                inline_range.start = range.start;
+            }
+            parse_inline_event(cursor, &mut inline, &InlineStyle::default(), &mut html);
+            inline_range.end = cursor
+                .events
+                .get(cursor.index.saturating_sub(1))
+                .map_or(range.end, |(_, r)| r.end);
+        }
+    }
     if !inline.is_empty() {
-        blocks.extend(pieces_into_blocks(merge_pieces(std::mem::take(inline))));
+        let end = cursor
+            .peek()
+            .map_or(cursor.source.len(), |(_, range)| range.start);
+        inline_range.end = end.max(inline_range.start);
+    }
+    flush_inline_raw(&mut raw, &mut inline, inline_range);
+    raw
+}
+
+fn flush_inline_raw(
+    raw: &mut Vec<RawTopBlock>,
+    inline: &mut Vec<InlinePiece>,
+    range: Range<usize>,
+) {
+    if inline.is_empty() {
+        return;
+    }
+    for block in pieces_into_blocks(merge_pieces(std::mem::take(inline))) {
+        raw.push(RawTopBlock::Block(TopBlock {
+            range: range.clone(),
+            block,
+        }));
     }
 }
 
@@ -440,18 +1054,20 @@ fn parse_table_row(cursor: &mut Cursor) -> Vec<Vec<InlineRun>> {
 /// Collect inline pieces until the container's `End` (which is consumed).
 fn parse_inline_container(cursor: &mut Cursor) -> Vec<InlinePiece> {
     let mut pieces = Vec::new();
+    let mut html = HtmlInlineState::default();
     while let Some(event) = cursor.peek_event() {
         if matches!(event, Event::End(_)) {
             cursor.bump();
             break;
         }
-        parse_inline_event(cursor, &mut pieces, &InlineStyle::default());
+        parse_inline_event(cursor, &mut pieces, &InlineStyle::default(), &mut html);
     }
     merge_pieces(pieces)
 }
 
 /// Split inline pieces into blocks, so images become their own block and the
-/// text around them keeps its order.
+/// text around them keeps its order. Consecutive images separated only by
+/// whitespace collapse into a horizontal [`Block::ImageRow`].
 fn pieces_into_blocks(pieces: Vec<InlinePiece>) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut runs: Vec<InlineRun> = Vec::new();
@@ -459,6 +1075,35 @@ fn pieces_into_blocks(pieces: Vec<InlinePiece>) -> Vec<Block> {
         match piece {
             InlinePiece::Run(run) => runs.push(run),
             InlinePiece::Image { url, alt, style } => {
+                let only_whitespace = runs.iter().all(|run| run.text.trim().is_empty());
+                if only_whitespace
+                    && matches!(
+                        blocks.last(),
+                        Some(Block::Image { .. } | Block::ImageRow { .. })
+                    )
+                {
+                    runs.clear();
+                    let next_item = ImageItem {
+                        url,
+                        alt,
+                        link: style.link,
+                    };
+                    match blocks.last_mut() {
+                        Some(Block::ImageRow { images }) => images.push(next_item),
+                        Some(last @ Block::Image { .. }) => {
+                            let Block::Image { url, alt, link } =
+                                std::mem::replace(last, Block::Rule)
+                            else {
+                                unreachable!()
+                            };
+                            *last = Block::ImageRow {
+                                images: vec![ImageItem { url, alt, link }, next_item],
+                            };
+                        }
+                        _ => unreachable!(),
+                    }
+                    continue;
+                }
                 if !runs.is_empty() {
                     blocks.push(Block::Paragraph {
                         runs: std::mem::take(&mut runs),
@@ -508,53 +1153,69 @@ fn pieces_into_runs(pieces: Vec<InlinePiece>) -> Vec<InlineRun> {
 
 /// Consume one inline event, appending its runs with `style` applied. Nested
 /// emphasis and links recurse with an extended style.
-fn parse_inline_event(cursor: &mut Cursor, pieces: &mut Vec<InlinePiece>, style: &InlineStyle) {
-    let Some(event) = cursor.next_event() else {
+fn parse_inline_event(
+    cursor: &mut Cursor,
+    pieces: &mut Vec<InlinePiece>,
+    style: &InlineStyle,
+    html: &mut HtmlInlineState,
+) {
+    let Some((event, range)) = cursor.next() else {
         return;
     };
-    let mut push_run = |run: InlineRun| pieces.push(InlinePiece::Run(run));
+    let effective = html.apply(style);
     match event {
-        Event::Text(text) => push_run(InlineRun {
-            text: text.to_string(),
-            style: style.clone(),
-        }),
+        Event::Text(text) => {
+            if try_parse_backslash_math(cursor, &text, &range, &effective, pieces) {
+                return;
+            }
+            pieces.push(InlinePiece::Run(InlineRun {
+                text: text.to_string(),
+                style: effective,
+            }));
+        }
         Event::Code(text) => {
-            let mut style = style.clone();
+            let mut style = effective;
             style.code = true;
-            push_run(InlineRun {
+            pieces.push(InlinePiece::Run(InlineRun {
                 text: text.to_string(),
                 style,
-            });
+            }));
         }
         Event::InlineMath(text) => {
-            let mut style = style.clone();
+            let mut style = effective;
             style.math = true;
-            push_run(InlineRun {
+            pieces.push(InlinePiece::Run(InlineRun {
                 text: text.into_string(),
                 style,
-            });
+            }));
         }
         Event::DisplayMath(text) => pieces.push(InlinePiece::DisplayMath {
             latex: text.into_string(),
-            style: style.clone(),
+            style: effective,
         }),
         // A hard or soft break inside a paragraph is a line break in the
         // rendered run: shaped text splits on '\n' on its own.
-        Event::SoftBreak | Event::HardBreak => push_run(InlineRun {
+        Event::SoftBreak | Event::HardBreak => pieces.push(InlinePiece::Run(InlineRun {
             text: "\n".to_owned(),
-            style: style.clone(),
-        }),
+            style: effective,
+        })),
         Event::Start(Tag::Image {
             dest_url, title, ..
         }) => {
             // The image's children are its alt text.
             let mut alt_pieces = Vec::new();
+            let mut alt_html = HtmlInlineState::default();
             while let Some(event) = cursor.peek_event() {
                 if matches!(event, Event::End(_)) {
                     cursor.bump();
                     break;
                 }
-                parse_inline_event(cursor, &mut alt_pieces, &InlineStyle::default());
+                parse_inline_event(
+                    cursor,
+                    &mut alt_pieces,
+                    &InlineStyle::default(),
+                    &mut alt_html,
+                );
             }
             let alt = pieces_into_runs(alt_pieces)
                 .into_iter()
@@ -568,7 +1229,7 @@ fn parse_inline_event(cursor: &mut Cursor, pieces: &mut Vec<InlinePiece>, style:
             pieces.push(InlinePiece::Image {
                 url: dest_url.to_string(),
                 alt,
-                style: style.clone(),
+                style: effective,
             });
         }
         Event::Start(tag) => {
@@ -585,24 +1246,213 @@ fn parse_inline_event(cursor: &mut Cursor, pieces: &mut Vec<InlinePiece>, style:
                     cursor.bump();
                     break;
                 }
-                parse_inline_event(cursor, pieces, &nested);
+                parse_inline_event(cursor, pieces, &nested, html);
             }
         }
-        // Inline HTML renders literally, matching the block-level choice.
-        Event::Html(text) | Event::InlineHtml(text) => push_run(InlineRun {
-            text: text.to_string(),
-            style: style.clone(),
-        }),
-        Event::FootnoteReference(label) => push_run(InlineRun {
-            text: format!("[{label}]"),
-            style: style.clone(),
-        }),
-        Event::TaskListMarker(checked) => push_run(InlineRun {
+        Event::Html(text) | Event::InlineHtml(text) => {
+            handle_inline_html(&text, pieces, &effective, html);
+        }
+        Event::FootnoteReference(label) => {
+            let mut ref_style = effective;
+            ref_style.sup = true;
+            if ref_style.link.is_none() {
+                ref_style.link = Some(format!("#fn-{}", label.to_lowercase()));
+            }
+            pieces.push(InlinePiece::Run(InlineRun {
+                text: format!("[{label}]"),
+                style: ref_style,
+            }));
+        }
+        Event::TaskListMarker(checked) => pieces.push(InlinePiece::Run(InlineRun {
             text: if checked { "[x] " } else { "[ ] " }.to_owned(),
-            style: style.clone(),
-        }),
+            style: effective,
+        })),
         Event::End(_) | Event::Rule => {}
     }
+}
+
+fn has_odd_preceding_backslashes(source: &str, pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let backslashes = source.as_bytes()[..pos]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count();
+    backslashes % 2 == 1
+}
+
+/// Match LaTeX `\(...\)` (inline) and `\[...\]` (display) math spans directly
+/// against `cursor.source` using the exact byte ranges from pulldown-cmark, so
+/// code spans/blocks are never touched and inner TeX punctuation stays verbatim.
+fn try_parse_backslash_math(
+    cursor: &mut Cursor,
+    text: &str,
+    range: &Range<usize>,
+    style: &InlineStyle,
+    pieces: &mut Vec<InlinePiece>,
+) -> bool {
+    if !has_odd_preceding_backslashes(cursor.source, range.start) {
+        return false;
+    }
+    let (close_char, display) = if text.starts_with('(') {
+        (')', false)
+    } else if text.starts_with('[') {
+        (']', true)
+    } else {
+        return false;
+    };
+    let inner_start = range.start + 1;
+    let mut scan = cursor.index;
+    let mut depth = 0usize;
+    while let Some((event, close_range)) = cursor.events.get(scan) {
+        match event {
+            Event::Start(tag) => {
+                if is_block_tag(tag) {
+                    return false;
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Event::Code(_) => return false,
+            Event::Text(candidate) if depth == 0 => {
+                // A second escaped opener before a closer means the first
+                // opener never closed; never span across it.
+                let open_byte = if display { b'[' } else { b'(' };
+                let has_inner_opener = cursor.source[close_range.clone()]
+                    .as_bytes()
+                    .iter()
+                    .enumerate()
+                    .any(|(offset, &byte)| {
+                        byte == open_byte
+                            && has_odd_preceding_backslashes(
+                                cursor.source,
+                                close_range.start + offset,
+                            )
+                    });
+                if has_inner_opener {
+                    return false;
+                }
+                if candidate.starts_with(close_char)
+                    && has_odd_preceding_backslashes(cursor.source, close_range.start)
+                {
+                    let close_backslash = close_range.start - 1;
+                    let Some(raw_inner) = cursor.source.get(inner_start..close_backslash) else {
+                        return false;
+                    };
+                    let trimmed = raw_inner.trim();
+                    if trimmed.is_empty() {
+                        return false;
+                    }
+                    let trailing = &candidate[close_char.len_utf8()..];
+                    cursor.index = scan + 1;
+                    if display {
+                        pieces.push(InlinePiece::DisplayMath {
+                            latex: trimmed.to_owned(),
+                            style: style.clone(),
+                        });
+                    } else {
+                        let mut math_style = style.clone();
+                        math_style.math = true;
+                        pieces.push(InlinePiece::Run(InlineRun {
+                            text: trimmed.to_owned(),
+                            style: math_style,
+                        }));
+                    }
+                    if !trailing.is_empty() {
+                        pieces.push(InlinePiece::Run(InlineRun {
+                            text: trailing.to_owned(),
+                            style: style.clone(),
+                        }));
+                    }
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        scan += 1;
+    }
+    false
+}
+
+fn handle_inline_html(
+    raw: &str,
+    pieces: &mut Vec<InlinePiece>,
+    style: &InlineStyle,
+    html: &mut HtmlInlineState,
+) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(tag_name(&lower), Some("br")) {
+        pieces.push(InlinePiece::Run(InlineRun {
+            text: "\n".to_owned(),
+            style: style.clone(),
+        }));
+        return;
+    }
+    match tag_name(&lower) {
+        Some("kbd") => {
+            html.kbd = html.kbd.saturating_add(1);
+            return;
+        }
+        Some("/kbd") => {
+            html.kbd = html.kbd.saturating_sub(1);
+            return;
+        }
+        Some("sup") => {
+            html.sup = html.sup.saturating_add(1);
+            return;
+        }
+        Some("/sup") => {
+            html.sup = html.sup.saturating_sub(1);
+            return;
+        }
+        Some("sub") => {
+            html.sub = html.sub.saturating_add(1);
+            return;
+        }
+        Some("/sub") => {
+            html.sub = html.sub.saturating_sub(1);
+            return;
+        }
+        Some("a") => {
+            if let Some(href) = html_attr(trimmed, "href") {
+                html.links.push(href);
+                return;
+            }
+        }
+        Some("/a") => {
+            if !html.links.is_empty() {
+                html.links.pop();
+                return;
+            }
+        }
+        Some("img") => {
+            if let Some(src) = html_attr(trimmed, "src") {
+                let alt = html_attr(trimmed, "alt").unwrap_or_default();
+                pieces.push(InlinePiece::Image {
+                    url: src,
+                    alt,
+                    style: style.clone(),
+                });
+                return;
+            }
+        }
+        _ => {}
+    }
+    pieces.push(InlinePiece::Run(InlineRun {
+        text: raw.to_owned(),
+        style: style.clone(),
+    }));
 }
 
 /// Sentence punctuation and unmatched closing delimiters are prose around a
@@ -935,7 +1785,7 @@ pub struct IncrementalParser {
     tree: BlockTree,
     /// Blocks before this index are settled: no append can change them.
     stable_prefix: usize,
-    /// A link reference definition anywhere forces full reparses.
+    /// Link reference definitions or `<details>` tags force full reparses.
     full_reparse_only: bool,
 }
 
@@ -986,7 +1836,7 @@ impl IncrementalParser {
     pub fn reset(&mut self, text: &str) {
         self.text = text.to_owned();
         self.tree = parse(&self.text);
-        self.full_reparse_only = has_link_definition(&self.text);
+        self.full_reparse_only = requires_full_reparse(&self.text);
         self.stable_prefix = self.settled_prefix();
     }
 
@@ -1009,7 +1859,7 @@ impl IncrementalParser {
             .get(self.stable_prefix)
             .map_or(self.text.len(), |block| block.range.start);
         self.text.push_str(delta);
-        if has_link_definition(&self.text[boundary..]) {
+        if requires_full_reparse(&self.text[boundary..]) {
             let text = std::mem::take(&mut self.text);
             self.reset(&text);
             return 0;
@@ -1121,9 +1971,10 @@ impl IncrementalParser {
     }
 }
 
-/// Cheap scan for a link reference definition (`[label]: destination`), which
-/// resolves references anywhere in the document and so breaks locality.
-fn has_link_definition(text: &str) -> bool {
+/// Cheap scan for constructs whose meaning spans blocks or the whole document:
+/// link reference definitions (`[label]: destination`) resolve non-locally, and
+/// `<details>` folding can pair across many top-level blocks.
+fn requires_full_reparse(text: &str) -> bool {
     let mut fence: Option<(char, usize)> = None;
     let mut open_label = false;
     for raw_line in text.lines() {
@@ -1142,6 +1993,16 @@ fn has_link_definition(text: &str) -> bool {
             fence = Some(opened);
             open_label = false;
             continue;
+        }
+        if line
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<details"))
+            && line[8..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == '>' || c.is_whitespace())
+        {
+            return true;
         }
 
         if open_label {
@@ -1742,5 +2603,186 @@ mod tests {
             ("src/app.rs", Some((42, Some(10))))
         );
         assert_eq!(parse_file_location("src/app.rs"), ("src/app.rs", None));
+    }
+
+    #[test]
+    fn parses_frontmatter_callouts_footnotes_and_details() {
+        let source = "\
+---
+title: Architecture
+author: \"Waku\"
+---
+
+> [!NOTE]
+> Useful info
+
+Text with footnote[^1].
+
+[^1]: Footnote body.
+
+<details>
+<summary>More <b>info</b></summary>
+
+Hidden paragraph.
+
+</details>
+";
+        let tree = parse(source);
+        assert!(matches!(
+            &tree.blocks[0].block,
+            Block::Frontmatter { raw }
+                if raw.contains("title: Architecture") && raw.contains("author: \"Waku\"")
+        ));
+        assert!(matches!(
+            &tree.blocks[1].block,
+            Block::BlockQuote {
+                kind: Some(CalloutKind::Note),
+                ..
+            }
+        ));
+        let Block::Paragraph { runs } = &tree.blocks[2].block else {
+            panic!("expected paragraph with footnote ref");
+        };
+        assert!(runs.iter().any(|run| {
+            run.text == "[1]" && run.style.sup && run.style.link.as_deref() == Some("#fn-1")
+        }));
+        assert!(matches!(
+            &tree.blocks[3].block,
+            Block::Footnote { label, .. } if label == "1"
+        ));
+        assert!(matches!(
+            &tree.blocks[4].block,
+            Block::Details { children, open: false, .. } if children.len() == 1
+        ));
+    }
+
+    #[test]
+    fn handles_safe_html_br_comments_kbd_sup_sub_and_img_rows() {
+        let tree = parse(
+            "<!-- secret comment -->\n\n\
+             Press <kbd>Ctrl</kbd>+<kbd>K</kbd> for H<sub>2</sub>O<sup>+</sup>.\n\n\
+             | Col |\n|---|\n| line1<br>line2 |\n\n\
+             [![CI](ci.svg)](https://ci.example) [![License](lic.svg)](https://lic.example)\n",
+        );
+        // Comment block is stripped cleanly.
+        let Block::Paragraph { runs } = &tree.blocks[0].block else {
+            panic!("expected paragraph, got {:?}", tree.blocks[0].block);
+        };
+        assert!(runs.iter().any(|run| run.text == "Ctrl" && run.style.kbd));
+        assert!(runs.iter().any(|run| run.text == "2" && run.style.sub));
+        assert!(runs.iter().any(|run| run.text == "+" && run.style.sup));
+
+        let Block::Table { rows, .. } = &tree.blocks[1].block else {
+            panic!("expected table");
+        };
+        assert_eq!(runs_plain_text(&rows[0][0]), "line1\nline2");
+
+        let Block::ImageRow { images } = &tree.blocks[2].block else {
+            panic!("expected badge image row, got {:?}", tree.blocks[2].block);
+        };
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].url, "ci.svg");
+        assert_eq!(images[0].link.as_deref(), Some("https://ci.example"));
+        assert_eq!(images[1].url, "lic.svg");
+    }
+
+    #[test]
+    fn parses_backslash_latex_delimiters_and_keeps_code_literal() {
+        let tree = parse(r"Inline \(a_1 + b_2\) and `\(literal\)` then \[\frac{1}{2}\]");
+        let Block::Paragraph { runs } = &tree.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        assert!(
+            runs.iter()
+                .any(|run| run.style.math && run.text == "a_1 + b_2")
+        );
+        assert!(
+            runs.iter()
+                .any(|run| run.style.code && !run.style.math && run.text == r"\(literal\)")
+        );
+        assert!(matches!(
+            &tree.blocks[1].block,
+            Block::DisplayMath { latex } if latex == r"\frac{1}{2}"
+        ));
+    }
+
+    #[test]
+    fn heading_slugs_and_anchor_map_deduplicate() {
+        assert_eq!(heading_slug("Hello, World!"), "hello-world");
+        assert_eq!(heading_slug("快速开始 Quick Start"), "快速开始-quick-start");
+        let tree = parse("# Intro\n\n## Intro\n\n## Intro\n\n[^a]: note\n");
+        let anchors = anchor_map(&tree.blocks);
+        assert_eq!(anchors.get("intro"), Some(&0));
+        assert_eq!(anchors.get("intro-1"), Some(&1));
+        assert_eq!(anchors.get("intro-2"), Some(&2));
+        assert_eq!(anchors.get("fn-a"), Some(&3));
+    }
+
+    #[test]
+    fn container_details_fold_across_html_blocks() {
+        let source = "- before\n\n  <details open>\n  <summary>List summary</summary>\n\n  List body paragraph.\n\n  </details>\n\n- after\n\n> <details>\n> <summary>Quote summary</summary>\n>\n> Quote body.\n>\n> </details>\n";
+        let tree = parse(source);
+        assert_eq!(tree.blocks.len(), 2, "{:#?}", tree.blocks);
+
+        let Block::List { items, .. } = &tree.blocks[0].block else {
+            panic!("expected list, got {:?}", tree.blocks[0].block);
+        };
+        assert_eq!(items.len(), 2);
+        let details = items[0]
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Details { open, children, .. } => Some((*open, children)),
+                _ => None,
+            })
+            .expect("list item contains folded Details block");
+        assert!(details.0);
+        assert!(details.1.iter().any(|child| matches!(
+            child,
+            Block::Paragraph { runs } if runs_plain_text(runs).contains("List body paragraph.")
+        )));
+        assert!(!items[0].blocks.iter().any(|block| matches!(
+            block,
+            Block::Paragraph { runs } if runs_plain_text(runs).contains("<details")
+        )));
+
+        let Block::BlockQuote { children, .. } = &tree.blocks[1].block else {
+            panic!("expected blockquote");
+        };
+        assert!(
+            children
+                .iter()
+                .any(|block| matches!(block, Block::Details { open: false, .. }))
+        );
+    }
+
+    #[test]
+    fn frontmatter_raw_keeps_nested_yaml_lines_and_anchor_slugs_keep_underscores() {
+        let tree = parse(
+            "---\ntitle: T\ntags:\n  - one\n  - two\n---\n\n# foo_bar\n\n# Intro\n\n# Intro 1\n\n# Intro\n",
+        );
+        assert!(matches!(
+            &tree.blocks[0].block,
+            Block::Frontmatter { raw } if raw.contains("  - one\n  - two")
+        ));
+        let anchors = anchor_map(&tree.blocks);
+        assert_eq!(anchors.get("foo_bar"), Some(&1));
+        assert_eq!(anchors.get("intro"), Some(&2));
+        assert_eq!(anchors.get("intro-1"), Some(&3));
+        assert_eq!(anchors.get("intro-2"), Some(&4));
+
+        let math = parse(r"Price is \(5 and \(10\) more");
+        let Block::Paragraph { runs } = &math.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        assert!(
+            runs.iter()
+                .any(|run| !run.style.math && run.text.contains("5 and"))
+        );
+        assert!(
+            !runs
+                .iter()
+                .any(|run| run.style.math && run.text.contains("5 and"))
+        );
     }
 }

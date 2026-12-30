@@ -351,7 +351,9 @@ impl Waku {
                     MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size),
                     self.file_preview_selection.clone(),
                 )
+                .with_content_width((width - 32.0).max(200.0))
                 .with_math_enabled(false)
+                .with_image_handler(Self::image_preview_handler(cx))
                 .with_link_handler(self.markdown_link_handler.clone())
                 .with_images(md::image_path::ImageBase::directory("/"), images.clone());
                 let document = md::render::markdown(view, &ctx);
