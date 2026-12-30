@@ -1080,8 +1080,13 @@ mod host {
                         // Resumed on the foreground executor, i.e. the UI thread.
                         let response =
                             unsafe { SHCreateMemStream(Some(&resource.body)) }.and_then(|stream| {
+                                let disposition = if resource.content_type == "application/pdf" {
+                                    "\r\nContent-Disposition: inline"
+                                } else {
+                                    ""
+                                };
                                 let headers = HSTRING::from(format!(
-                                    "Content-Type: {}\r\nCache-Control: no-store",
+                                    "Content-Type: {}\r\nCache-Control: no-store{disposition}",
                                     resource.content_type
                                 ));
                                 let reason = HSTRING::from(reason_phrase(resource.status));
@@ -1317,6 +1322,26 @@ impl BrowserView {
     #[cfg(target_os = "windows")]
     pub fn reload_page(&mut self, cx: &mut Context<Self>) {
         self.reload(cx);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn open_devtools_window(&mut self) {
+        self.toggle_devtools();
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn can_go_back_page(&self) -> bool {
+        self.can_go_back
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn go_back_page(&mut self, cx: &mut Context<Self>) {
+        self.go_back(cx);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn current_page_url(&self) -> Option<&str> {
+        self.current_url.as_deref()
     }
 
     fn new_blank(window: &mut Window, cx: &mut Context<Self>) -> Self {

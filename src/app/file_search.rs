@@ -326,6 +326,33 @@ impl Waku {
         });
     }
 
+    fn is_text_or_markdown_searchable(&self, path: &str) -> bool {
+        if office::supports(path) {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if html_preview::is_pdf_file(path) {
+            return false;
+        }
+        let Some(editor) = self.right_panel_file_editors.get(path) else {
+            return false;
+        };
+        if editor.error.is_some() {
+            return false;
+        }
+        if editor.image.is_some() && !editor.show_svg_source {
+            return false;
+        }
+        if editor.show_table_preview && office::is_delimited_table(path) {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if editor.show_html_preview && html_preview::is_html_file(path) {
+            return false;
+        }
+        true
+    }
+
     fn open_file_search(
         &mut self,
         with_replace: bool,
@@ -338,6 +365,9 @@ impl Waku {
         let Some(path) = self.visible_right_panel_file_path() else {
             return;
         };
+        if !self.is_text_or_markdown_searchable(&path) {
+            return;
+        }
         self.ensure_file_search(window, cx);
 
         // Seed the query from the active surface's single-line selection.

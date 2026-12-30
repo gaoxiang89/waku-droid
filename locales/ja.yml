@@ -452,10 +452,19 @@ files.preview_image: 画像をプレビュー
 files.zoom_out: 縮小
 files.zoom_in: 拡大
 files.fit_image: ウィンドウに合わせる
+files.expand_image: フルスクリーン表示
+files.toggle_checkerboard: 市松模様の背景を切り替え
 files.image_unavailable: この画像を表示できません
 files.preview_markdown: Markdown をプレビュー
+files.preview_table: テーブルをプレビュー
+files.preview_truncated: パフォーマンス維持のため一部のみプレビューしています
 files.preview_html: HTML をプレビュー
-files.refresh_html_preview: HTML プレビューを更新
+files.refresh_html_preview: プレビューを更新
+files.html_preview_back: 戻る
+files.html_preview_home: 元のファイルに戻る
+files.html_preview_devtools: 開発者ツールを開く
+files.open_externally: 既定のアプリで開く
+files.download_file: ダウンロード
 files.edit_markdown_source: ソースを編集
 files.resize_tree: ファイルツリーの幅を変更
 files.refresh: ファイルを更新

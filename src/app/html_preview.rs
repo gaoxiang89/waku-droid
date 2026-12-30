@@ -21,6 +21,13 @@ use crate::browser::{PREVIEW_ORIGIN, WebResource, WebResourceProvider};
 
 /// Per-asset ceiling; `read_workspace_bytes` also chunks larger requests.
 const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+/// Ceiling for embedded PDF documents served over the virtual origin.
+const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+
+enum PreviewContent {
+    Html(RwLock<String>),
+    Pdf,
+}
 
 pub struct HtmlPreviewSource {
     preview_id: Uuid,
@@ -28,12 +35,13 @@ pub struct HtmlPreviewSource {
     root: PathBuf,
     /// Workspace-relative path with `/` separators.
     main_relative: String,
-    html: RwLock<String>,
+    content: PreviewContent,
 }
 
 pub struct HtmlFilePreview {
     pub(super) view: Entity<crate::browser::BrowserView>,
     pub(super) source: Arc<HtmlPreviewSource>,
+    pub(super) entry_url: String,
 }
 
 pub(super) fn is_html_file(path: &str) -> bool {
@@ -43,6 +51,13 @@ pub(super) fn is_html_file(path: &str) -> bool {
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
         })
+}
+
+pub(super) fn is_pdf_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
 fn preview_url(preview_id: Uuid, relative_path: &str) -> String {
@@ -81,19 +96,59 @@ impl Waku {
     /// Copy the current editor buffer into the preview source and reload an
     /// already-open webview. First-time creation reads the buffer directly and
     /// loads the URL itself once the native host lands.
-    fn sync_html_preview_document(&mut self, relative_path: &str, cx: &mut Context<Self>) {
+    pub(super) fn sync_html_preview_document(&mut self, relative_path: &str, cx: &mut Context<Self>) {
         let Some(editor) = self.right_panel_file_editors.get(relative_path) else {
             return;
         };
         let content = editor.state.read(cx).content().to_owned();
         if let Some(preview) = &editor.html_preview {
-            *preview.source.html.write() = content;
+            if let PreviewContent::Html(html) = &preview.source.content {
+                *html.write() = content;
+            }
             preview.view.update(cx, |view, cx| view.reload_page(cx));
         }
     }
 
     pub(super) fn refresh_html_preview(&mut self, relative_path: &str, cx: &mut Context<Self>) {
         self.sync_html_preview_document(relative_path, cx);
+    }
+
+    pub(super) fn go_back_html_preview(&mut self, relative_path: &str, cx: &mut Context<Self>) {
+        if let Some(preview) = self
+            .right_panel_file_editors
+            .get(relative_path)
+            .and_then(|editor| editor.html_preview.as_ref())
+        {
+            preview.view.update(cx, |view, cx| view.go_back_page(cx));
+        }
+    }
+
+    pub(super) fn reset_html_preview_home(&mut self, relative_path: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.right_panel_file_editors.get(relative_path) else {
+            return;
+        };
+        let content = editor.state.read(cx).content().to_owned();
+        if let Some(preview) = &editor.html_preview {
+            if let PreviewContent::Html(html) = &preview.source.content {
+                *html.write() = content;
+            }
+            let entry_url = preview.entry_url.clone();
+            preview
+                .view
+                .update(cx, |view, cx| view.navigate_to_url(entry_url, cx));
+        }
+    }
+
+    pub(super) fn open_html_preview_devtools(&mut self, relative_path: &str, cx: &mut Context<Self>) {
+        if let Some(preview) = self
+            .right_panel_file_editors
+            .get(relative_path)
+            .and_then(|editor| editor.html_preview.as_ref())
+        {
+            preview
+                .view
+                .update(cx, |view, _| view.open_devtools_window());
+        }
     }
 
     pub(super) fn render_file_html_preview_body(
@@ -124,14 +179,18 @@ impl Waku {
             let Some(editor) = self.right_panel_file_editors.get(relative_path) else {
                 return div();
             };
-            let content = editor.state.read(cx).content().to_owned();
             let preview_id = Uuid::new_v4();
+            let content = if is_pdf_file(relative_path) {
+                PreviewContent::Pdf
+            } else {
+                PreviewContent::Html(RwLock::new(editor.state.read(cx).content().to_owned()))
+            };
             let source = Arc::new(HtmlPreviewSource {
                 preview_id,
                 workspace: waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone()),
                 root,
                 main_relative: relative_path.replace('\\', "/"),
-                html: RwLock::new(content),
+                content,
             });
             let url = preview_url(preview_id, relative_path);
             let provider = make_provider(source.clone());
@@ -141,11 +200,12 @@ impl Waku {
             // app must re-render so `sync_browser_webviews` flips the portal
             // visible even if the window is otherwise idle.
             cx.observe(&view, |_, _, cx| cx.notify()).detach();
-            view.update(cx, |view, cx| view.navigate_to_url(url, cx));
+            view.update(cx, |view, cx| view.navigate_to_url(url.clone(), cx));
             if let Some(editor) = self.right_panel_file_editors.get_mut(relative_path) {
                 editor.html_preview = Some(HtmlFilePreview {
                     view: view.clone(),
                     source,
+                    entry_url: url,
                 });
             }
             view
@@ -158,12 +218,34 @@ impl Waku {
 fn serve(source: &HtmlPreviewSource, uri: &str) -> WebResource {
     let resolved = resolve_request(source.preview_id, &source.main_relative, uri);
     match resolved {
-        Ok(Resolved::MainDocument) => WebResource {
-            status: 200,
-            content_type: "text/html; charset=utf-8",
-            body: source.html.read().as_bytes().to_vec(),
+        Ok(Resolved::MainDocument) => match &source.content {
+            PreviewContent::Html(html) => WebResource {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: html.read().as_bytes().to_vec(),
+            },
+            PreviewContent::Pdf => {
+                match markdown_images::read_workspace_bytes(
+                    &source.workspace,
+                    &source.root,
+                    &source.main_relative,
+                    MAX_PDF_BYTES,
+                ) {
+                    Ok(bytes) => WebResource {
+                        status: 200,
+                        content_type: "application/pdf",
+                        body: bytes,
+                    },
+                    Err(error) => {
+                        plain_text_error(404, format!("Unable to load PDF: {error}").as_bytes())
+                    }
+                }
+            }
         },
         Ok(Resolved::File(relative_path)) => {
+            if matches!(source.content, PreviewContent::Pdf) {
+                return plain_text_error(404, b"Asset not found");
+            }
             match markdown_images::read_workspace_bytes(
                 &source.workspace,
                 &source.root,
@@ -296,6 +378,7 @@ fn mime_for_path(path: &str) -> &'static str {
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
         "otf" => "font/otf",
+        "pdf" => "application/pdf",
         "wasm" => "application/wasm",
         "xml" => "application/xml",
         "txt" => "text/plain; charset=utf-8",
@@ -399,6 +482,23 @@ mod tests {
         assert_eq!(mime_for_path("a/app.mjs"), "text/javascript; charset=utf-8");
         assert_eq!(mime_for_path("logo.svg"), "image/svg+xml");
         assert_eq!(mime_for_path("font.woff2"), "font/woff2");
+        assert_eq!(mime_for_path("docs/spec.PDF"), "application/pdf");
         assert_eq!(mime_for_path("data.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn pdf_detection_and_url_resolution() {
+        assert!(is_pdf_file("docs/report.pdf"));
+        assert!(is_pdf_file("SPEC.PDF"));
+        assert!(!is_pdf_file("docs/report.pdf.txt"));
+        assert!(!is_pdf_file("index.html"));
+
+        let id = Uuid::new_v4();
+        let relative = "docs/季度报告 v1.pdf";
+        let url = preview_url(id, relative);
+        assert_eq!(
+            resolve_request(id, relative, &url),
+            Ok(Resolved::MainDocument)
+        );
     }
 }

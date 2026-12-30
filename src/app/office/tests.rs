@@ -42,22 +42,53 @@ fn workbook(rows: &str) -> Vec<u8> {
 
 #[test]
 fn word_long_tables_repeat_headers_without_dropping_rows() {
-    let rows = (0..75)
+    let rows = (0..135)
         .map(|i| format!("<tr><tc><p><r><t>item{i}</t></r></p></tc></tr>"))
         .collect::<String>();
     let bytes = package(&[(
         "word/document.xml",
         &format!("<document><body><tbl>{rows}</tbl></body></document>"),
     )]);
-    let Content::Document { pages, .. } = parse::parse(&bytes, false).unwrap() else {
+    let Content::Document {
+        markdown,
+        truncated,
+        ..
+    } = parse::parse(&bytes, false).unwrap()
+    else {
         panic!()
     };
-    assert_eq!(pages.len(), 3);
-    assert!(pages.iter().all(|p| p.starts_with("|item0 |\n|---|")));
-    let text = pages.join("");
-    for i in 1..75 {
-        assert_eq!(text.matches(&format!("item{i} |")).count(), 1);
+    assert!(!truncated);
+    assert_eq!(markdown.matches("|item0 |\n|---|").count(), 3);
+    for i in 1..135 {
+        assert_eq!(markdown.matches(&format!("item{i} |")).count(), 1);
     }
+}
+
+#[test]
+fn word_preserves_ordered_lists_nesting_and_strikethrough() {
+    let bytes = package(&[
+        (
+            "word/numbering.xml",
+            r#"<w:numbering xmlns:w="urn:word">
+              <w:abstractNum w:abstractNumId="1">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl>
+                <w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/></w:lvl>
+              </w:abstractNum>
+              <w:num w:numId="7"><w:abstractNumId w:val="1"/></w:num>
+            </w:numbering>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="urn:word"><w:body>
+              <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p>
+              <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:rPr><w:strike/></w:rPr><w:t>Nested</w:t></w:r></w:p>
+            </w:body></w:document>"#,
+        ),
+    ]);
+    let Content::Document { markdown, .. } = parse::parse(&bytes, false).unwrap() else {
+        panic!()
+    };
+    assert!(markdown.contains("1. First\n  - ~~Nested~~"), "{markdown}");
 }
 
 #[test]
@@ -83,18 +114,22 @@ fn excel_dates_apply_only_to_cells_with_date_styles() {
                 r#"<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="22"/></cellXfs></styleSheet>"#,
             ),
         ]);
-        let Content::Workbook(sheets) = parse::parse(&bytes, true).unwrap() else {
+        let Content::Workbook { sheets, truncated } = parse::parse(&bytes, true).unwrap() else {
             panic!()
         };
+        assert!(!truncated);
         assert_eq!(&*sheets[0].cells[&(0, 0)], expected);
         assert_eq!(&*sheets[0].cells[&(0, 1)], "61.5");
     }
 }
 
 #[test]
-fn routes_modern_office_only() {
+fn routes_modern_office_and_delimited_tables() {
     assert!(supports("data/BOM.XLSX"));
     assert!(supports("notes.DoCx"));
+    assert!(is_delimited_table("metrics.csv"));
+    assert!(is_delimited_table("data/report.TSV"));
+    assert!(!is_delimited_table("notes.txt"));
     for name in [
         "x.xls",
         "x.doc",
@@ -110,13 +145,37 @@ fn routes_modern_office_only() {
 }
 
 #[test]
+fn parses_csv_and_tsv_with_quotes_escapes_and_bom() {
+    let csv = "\u{feff}name,note,count\r\n\"Alice, Jr.\",\"says \"\"hi\"\"\nline2\",42\r\nBob,,7\r\n";
+    let (sheet, truncated) = parse::parse_delimited(csv, b',', "test.csv".into());
+    assert!(!truncated);
+    assert_eq!(sheet.rows, 3);
+    assert_eq!(sheet.cols, 3);
+    assert_eq!(&*sheet.cells[&(0, 0)], "name");
+    assert_eq!(&*sheet.cells[&(1, 0)], "Alice, Jr.");
+    assert_eq!(&*sheet.cells[&(1, 1)], "says \"hi\"\nline2");
+    assert_eq!(&*sheet.cells[&(1, 2)], "42");
+    assert_eq!(&*sheet.cells[&(2, 0)], "Bob");
+    assert!(!sheet.cells.contains_key(&(2, 1)));
+    assert_eq!(&*sheet.cells[&(2, 2)], "7");
+
+    let tsv = "a\tb\n1\t2";
+    let (sheet, truncated) = parse::parse_delimited(tsv, b'\t', "test.tsv".into());
+    assert!(!truncated);
+    assert_eq!(sheet.rows, 2);
+    assert_eq!(sheet.cols, 2);
+    assert_eq!(&*sheet.cells[&(1, 1)], "2");
+}
+
+#[test]
 fn workbook_preserves_sparse_addresses_sheet_order_and_formula_results() {
     let bytes = workbook(
         r#"<row r="2"><c r="C2" t="s"><v>0</v></c><c r="AA2"><f>1+2</f><v>3</v></c><c r="AB2"><f>A1</f></c></row><row r="1048576"><c r="XFD1048576" t="b"><v>1</v></c></row>"#,
     );
-    let Content::Workbook(sheets) = parse::parse(&bytes, true).unwrap() else {
+    let Content::Workbook { sheets, truncated } = parse::parse(&bytes, true).unwrap() else {
         panic!()
     };
+    assert!(!truncated);
     assert_eq!(sheets[0].name, "清单");
     assert_eq!(sheets[0].cells.len(), 4);
     assert_eq!(&*sheets[0].cells[&(1, 2)], "零件");
@@ -147,7 +206,10 @@ fn word_formats_body_and_resolves_only_embedded_images() {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#,
         ),
     ]);
-    let Content::Document { pages, images } = parse::parse(&bytes, false).unwrap() else {
+    let Content::Document {
+        markdown, images, ..
+    } = parse::parse(&bytes, false).unwrap()
+    else {
         panic!()
     };
     for fragment in [
@@ -159,7 +221,7 @@ fn word_formats_body_and_resolves_only_embedded_images() {
         "|---|",
         "\\!\\[file\\]",
     ] {
-        assert!(pages[0].contains(fragment), "{fragment}: {:?}", pages);
+        assert!(markdown.contains(fragment), "{fragment}: {markdown:?}");
     }
     assert_eq!(images["/media/0"].format(), gpui::ImageFormat::Svg);
 }
@@ -187,7 +249,7 @@ fn large_sheet_keeps_only_populated_cells() {
         .collect::<String>();
     let bytes = workbook(&rows);
     let start = Instant::now();
-    let Content::Workbook(sheets) = parse::parse(&bytes, true).unwrap() else {
+    let Content::Workbook { sheets, truncated } = parse::parse(&bytes, true).unwrap() else {
         panic!()
     };
     eprintln!(
@@ -195,6 +257,7 @@ fn large_sheet_keeps_only_populated_cells() {
         bytes.len(),
         start.elapsed()
     );
+    assert!(!truncated);
     assert_eq!(sheets[0].cells.len(), 50000);
     assert_eq!(sheets[0].cols, 702);
     assert!(Arc::ptr_eq(

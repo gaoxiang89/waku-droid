@@ -9,10 +9,16 @@ use zip::ZipArchive;
 
 use super::super::markdown_images::image_format_for_name;
 
+pub(super) const CELL_BUDGET: usize = 300_000;
+
 pub(super) enum Content {
-    Workbook(Vec<Sheet>),
+    Workbook {
+        sheets: Vec<Sheet>,
+        truncated: bool,
+    },
     Document {
-        pages: Vec<String>,
+        markdown: String,
+        truncated: bool,
         images: HashMap<String, Arc<gpui::Image>>,
     },
 }
@@ -22,6 +28,111 @@ pub(super) struct Sheet {
     pub rows: usize,
     pub cols: usize,
     pub cells: HashMap<(usize, usize), Arc<str>>,
+}
+
+/// Parses RFC-4180 CSV or TSV text into a sparse `Sheet` for virtualized table
+/// preview. Caps at `CELL_BUDGET` cells and reports `truncated = true` instead
+/// of failing on large exports.
+pub(super) fn parse_delimited(text: &str, delimiter: u8, name: String) -> (Sheet, bool) {
+    let mut sheet = Sheet {
+        name,
+        rows: 1,
+        cols: 1,
+        cells: HashMap::new(),
+    };
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    // Strip UTF-8 BOM if present.
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut budget = CELL_BUDGET;
+    let mut truncated = false;
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut field_started = false;
+
+    let push_cell = |sheet: &mut Sheet,
+                     row: usize,
+                     col: usize,
+                     field: &mut String,
+                     budget: &mut usize,
+                     truncated: &mut bool| {
+        if !field.is_empty() {
+            if *budget == 0 {
+                *truncated = true;
+                field.clear();
+                return;
+            }
+            *budget -= 1;
+            let value: Arc<str> = Arc::from(field.as_str());
+            sheet.cells.insert((row, col), value);
+        }
+        sheet.rows = sheet.rows.max(row + 1);
+        sheet.cols = sheet.cols.max(col + 1);
+        field.clear();
+    };
+
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_quotes {
+            if ch == '"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    field.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+            } else {
+                field.push(ch);
+            }
+            i += ch_len;
+            continue;
+        }
+        if !field_started && ch == '"' {
+            in_quotes = true;
+            field_started = true;
+            i += 1;
+            continue;
+        }
+        if ch as u32 == u32::from(delimiter) {
+            push_cell(&mut sheet, row, col, &mut field, &mut budget, &mut truncated);
+            if truncated {
+                break;
+            }
+            col = (col + 1).min(16383);
+            field_started = false;
+            i += ch_len;
+            continue;
+        }
+        if ch == '\r' || ch == '\n' {
+            push_cell(&mut sheet, row, col, &mut field, &mut budget, &mut truncated);
+            if truncated {
+                break;
+            }
+            if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            row += 1;
+            col = 0;
+            field_started = false;
+            continue;
+        }
+        field_started = true;
+        field.push(ch);
+        i += ch_len;
+    }
+
+    if !truncated && (field_started || col > 0) {
+        push_cell(&mut sheet, row, col, &mut field, &mut budget, &mut truncated);
+    }
+
+    (sheet, truncated)
 }
 
 // Never extract to disk. Limit actual expanded bytes, not just ZIP metadata.
@@ -173,7 +284,8 @@ fn sheets(p: &mut Package<'_>) -> Result<Content> {
         .collect();
     let book = p.text("xl/workbook.xml")?;
     let mut sheets = Vec::new();
-    let mut budget = 300_000usize;
+    let mut budget = CELL_BUDGET;
+    let mut truncated = false;
     let workbook = xml(&book)?;
     let epoch_1904 = child(workbook.root_element(), "workbookPr")
         .is_some_and(|n| matches!(attr(n, "date1904"), Some("1" | "true")));
@@ -197,7 +309,7 @@ fn sheets(p: &mut Package<'_>) -> Result<Content> {
             cells: HashMap::new(),
         };
         let mut next_row = 0;
-        for row in grid.children().filter(|n| n.has_tag_name("row")) {
+        'rows: for row in grid.children().filter(|n| n.has_tag_name("row")) {
             let r = attr(row, "r")
                 .map(str::parse::<usize>)
                 .transpose()?
@@ -206,9 +318,11 @@ fn sheets(p: &mut Package<'_>) -> Result<Content> {
             next_row = r;
             let mut col = 0;
             for c in row.children().filter(|n| n.has_tag_name("c")) {
-                budget = budget
-                    .checked_sub(1)
-                    .context("Too many cells for preview")?;
+                if budget == 0 {
+                    truncated = true;
+                    break 'rows;
+                }
+                budget -= 1;
                 if let Some(address) = attr(c, "r") {
                     col = 0;
                     for ch in address.bytes().take_while(u8::is_ascii_alphabetic) {
@@ -250,7 +364,7 @@ fn sheets(p: &mut Package<'_>) -> Result<Content> {
         sheets.push(sheet);
     }
     ensure!(!sheets.is_empty(), "No visible worksheets");
-    Ok(Content::Workbook(sheets))
+    Ok(Content::Workbook { sheets, truncated })
 }
 
 fn escape(s: &str) -> String {
@@ -264,9 +378,58 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// Maps `(numId, ilvl)` -> whether that Word list level is ordered (decimal/roman/letter).
+fn numbering_ordered_map(numbering_xml: &str) -> HashMap<(String, usize), bool> {
+    let Ok(doc) = xml(numbering_xml) else {
+        return HashMap::new();
+    };
+    let mut abstract_levels: HashMap<String, HashMap<usize, bool>> = HashMap::new();
+    for node in doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("abstractNum"))
+    {
+        let Some(id) = attr(node, "abstractNumId") else {
+            continue;
+        };
+        let mut levels = HashMap::new();
+        for lvl in node.children().filter(|n| n.has_tag_name("lvl")) {
+            let ilvl = attr(lvl, "ilvl")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let fmt = child(lvl, "numFmt")
+                .and_then(|n| attr(n, "val"))
+                .unwrap_or("bullet");
+            let ordered = !matches!(fmt, "bullet" | "none");
+            levels.insert(ilvl, ordered);
+        }
+        abstract_levels.insert(id.to_owned(), levels);
+    }
+    let mut out = HashMap::new();
+    for node in doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("num"))
+    {
+        let Some(num_id) = attr(node, "numId") else {
+            continue;
+        };
+        let Some(abstract_id) = child(node, "abstractNumId").and_then(|n| attr(n, "val")) else {
+            continue;
+        };
+        if let Some(levels) = abstract_levels.get(abstract_id) {
+            for (&ilvl, &ordered) in levels {
+                out.insert((num_id.to_owned(), ilvl), ordered);
+            }
+        }
+    }
+    out
+}
+
 struct Word<'a, 'b> {
     package: &'a mut Package<'b>,
     rels: HashMap<String, String>,
+    ordered_lists: HashMap<(String, usize), bool>,
     images: HashMap<String, Arc<gpui::Image>>,
     names: HashMap<String, String>,
 }
@@ -287,9 +450,9 @@ impl Word<'_, '_> {
         self.names.insert(target.clone(), name.clone());
         Some(name)
     }
-    fn paragraph(&mut self, p: Node<'_, '_>) -> Result<String> {
+    fn paragraph(&mut self, p: Node<'_, '_>, in_table_cell: bool) -> Result<String> {
         let mut out = String::new();
-        if let Some(props) = child(p, "pPr") {
+        if !in_table_cell && let Some(props) = child(p, "pPr") {
             let style = child(props, "pStyle")
                 .and_then(|n| attr(n, "val"))
                 .unwrap_or("")
@@ -305,9 +468,25 @@ impl Word<'_, '_> {
                 out.push_str(&"#".repeat(level));
                 out.push(' ');
             } else if style == "title" {
-                out.push_str("# ")
-            } else if child(props, "numPr").is_some() || style.starts_with("list") {
-                out.push_str("- ")
+                out.push_str("# ");
+            } else if let Some(num_pr) = child(props, "numPr") {
+                let ilvl = child(num_pr, "ilvl")
+                    .and_then(|n| attr(n, "val"))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(6);
+                let num_id = child(num_pr, "numId")
+                    .and_then(|n| attr(n, "val"))
+                    .unwrap_or("");
+                let ordered = self
+                    .ordered_lists
+                    .get(&(num_id.to_owned(), ilvl))
+                    .copied()
+                    .unwrap_or(false);
+                out.push_str(&"  ".repeat(ilvl));
+                out.push_str(if ordered { "1. " } else { "- " });
+            } else if style.starts_with("list") {
+                out.push_str("- ");
             }
         }
         for run in p.descendants().filter(|n| n.has_tag_name("r")) {
@@ -327,11 +506,16 @@ impl Word<'_, '_> {
                 match n.tag_name().name() {
                     "t" => {
                         let mut text = escape(n.text().unwrap_or(""));
-                        if enabled("b") {
-                            text = format!("**{text}**")
-                        }
-                        if enabled("i") {
-                            text = format!("*{text}*")
+                        if !text.is_empty() {
+                            if enabled("strike") {
+                                text = format!("~~{text}~~");
+                            }
+                            if enabled("b") {
+                                text = format!("**{text}**");
+                            }
+                            if enabled("i") {
+                                text = format!("*{text}*");
+                            }
                         }
                         if let Some(url) = run
                             .ancestors()
@@ -347,16 +531,20 @@ impl Word<'_, '_> {
                         out.push_str(&text);
                     }
                     "tab" => out.push_str("    "),
-                    "br" | "cr" => out.push_str("  \n"),
+                    "br" | "cr" => out.push_str(if in_table_cell { " " } else { "  \n" }),
                     "drawing" | "pict" => {
                         for node in n.descendants() {
                             if let Some(id) = attr(node, "embed").or_else(|| {
                                 attr(node, "id").filter(|_| node.has_tag_name("imagedata"))
                             }) {
                                 if let Some(name) = self.image(id) {
-                                    out.push_str(&format!("\n\n![image]({name})\n\n"))
+                                    if in_table_cell {
+                                        out.push_str("[image]");
+                                    } else {
+                                        out.push_str(&format!("\n\n![image]({name})\n\n"));
+                                    }
                                 } else {
-                                    out.push_str("[image]")
+                                    out.push_str("[image]");
                                 }
                             }
                         }
@@ -371,43 +559,56 @@ impl Word<'_, '_> {
 }
 
 fn word(p: &mut Package<'_>) -> Result<Content> {
+    const MAX_WORD_MARKDOWN_BYTES: usize = 4 << 20;
+
     let rels = relationships(&p.optional("word/_rels/document.xml.rels")?)?;
+    let ordered_lists = numbering_ordered_map(&p.optional("word/numbering.xml")?);
     let data = p.text("word/document.xml")?;
     let doc = xml(&data)?;
     let body = child(doc.root_element(), "body").context("Missing document body")?;
     let mut word = Word {
         package: p,
         rels,
+        ordered_lists,
         images: HashMap::new(),
         names: HashMap::new(),
     };
-    let mut pages = vec![String::new()];
-    let mut total = 0;
-    let mut blocks = 0;
+    let mut markdown = String::new();
+    let mut truncated = false;
+    let mut prev_was_list = false;
+
     for n in body.children().filter(Node::is_element) {
         let mut block = String::new();
+        let mut is_list = false;
         match n.tag_name().name() {
-            "p" => block = word.paragraph(n)?,
+            "p" => {
+                block = word.paragraph(n, false)?;
+                let trimmed = block.trim_start();
+                is_list = trimmed.starts_with("- ") || trimmed.starts_with("1. ");
+            }
             "tbl" => {
                 let mut header = String::new();
                 for (i, row) in n.children().filter(|r| r.has_tag_name("tr")).enumerate() {
-                    // Repeat the header instead of laying out a whole large table every frame.
-                    if i > 1 && (i % 32 == 0 || block.len() >= 16000) {
-                        total += block.len();
-                        ensure!(total <= 4 << 20, "Document too large for preview");
-                        if pages.last().unwrap().is_empty() {
-                            pages.pop();
+                    // Break very long tables into consecutive virtualized table
+                    // blocks with repeated headers so no single list item lays
+                    // out hundreds of rows at once.
+                    if i > 1 && (i % 64 == 0 || block.len() >= 16000) {
+                        if markdown.len() + block.len() + 2 > MAX_WORD_MARKDOWN_BYTES {
+                            truncated = true;
+                            break;
                         }
-                        pages.push(std::mem::replace(&mut block, header.clone()));
-                        pages.push(String::new());
-                        blocks = 0;
+                        if !markdown.is_empty() {
+                            markdown.push_str("\n\n");
+                        }
+                        markdown.push_str(&block);
+                        block.clone_from(&header);
                     }
                     let mut cols = 0;
                     block.push('|');
                     for cell in row.children().filter(|c| c.has_tag_name("tc")) {
                         cols += 1;
                         for para in cell.children().filter(|c| c.has_tag_name("p")) {
-                            block.push_str(&word.paragraph(para)?.replace('\n', " "));
+                            block.push_str(&word.paragraph(para, true)?.replace('\n', " "));
                             block.push(' ');
                         }
                         block.push('|');
@@ -426,22 +627,31 @@ fn word(p: &mut Package<'_>) -> Result<Content> {
             }
             _ => continue,
         }
+        if truncated {
+            break;
+        }
         if block.trim().is_empty() {
+            prev_was_list = false;
             continue;
         }
-        total += block.len() + 2;
-        ensure!(total <= 4 << 20, "Document too large for preview");
-        if blocks >= 48 || pages.last().unwrap().len() >= 16000 {
-            pages.push(String::new());
-            blocks = 0;
+        let separator = if markdown.is_empty() {
+            ""
+        } else if prev_was_list && is_list {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        if markdown.len() + separator.len() + block.len() > MAX_WORD_MARKDOWN_BYTES {
+            truncated = true;
+            break;
         }
-        let page = pages.last_mut().unwrap();
-        page.push_str(&block);
-        page.push_str("\n\n");
-        blocks += 1;
+        markdown.push_str(separator);
+        markdown.push_str(&block);
+        prev_was_list = is_list;
     }
     Ok(Content::Document {
-        pages,
+        markdown,
+        truncated,
         images: word.images,
     })
 }

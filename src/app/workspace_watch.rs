@@ -207,13 +207,26 @@ impl Waku {
         if editor
             && self.workspace_watch.content_pending
             && let Some(path) = self.visible_right_panel_file_path()
-            && self
+        {
+            if office::supports(&path) {
+                self.workspace_watch.content_pending = false;
+                self.reload_office_preview(&path, cx);
+            } else if self
                 .right_panel_file_editors
                 .get(&path)
                 .is_some_and(|editor| !editor.reading)
-        {
-            self.workspace_watch.content_pending = false;
-            self.reload_right_panel_file_if_clean(&path, cx);
+            {
+                self.workspace_watch.content_pending = false;
+                self.reload_right_panel_file_if_clean(&path, cx);
+                #[cfg(target_os = "windows")]
+                if self
+                    .right_panel_file_editors
+                    .get(&path)
+                    .is_some_and(|editor| editor.show_html_preview && editor.html_preview.is_some())
+                {
+                    self.refresh_html_preview(&path, cx);
+                }
+            }
         }
         if review
             && self.workspace_watch.review_pending

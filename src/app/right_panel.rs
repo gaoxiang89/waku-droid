@@ -1484,6 +1484,23 @@ fn svg_preview(source: &str) -> Arc<gpui::Image> {
     ))
 }
 
+fn encoding_label(encoding: waku_client::workspace::TextFileEncoding) -> &'static str {
+    use waku_client::workspace::TextFileEncoding;
+    match encoding {
+        TextFileEncoding::Utf8 => "UTF-8",
+        TextFileEncoding::Utf8Bom => "UTF-8 BOM",
+        TextFileEncoding::Utf16Le => "UTF-16 LE",
+        TextFileEncoding::Utf16Be => "UTF-16 BE",
+        TextFileEncoding::Gb18030 => "GB18030",
+        TextFileEncoding::Big5 => "Big5",
+        TextFileEncoding::ShiftJis => "Shift_JIS",
+        TextFileEncoding::EucJp => "EUC-JP",
+        TextFileEncoding::EucKr => "EUC-KR",
+        TextFileEncoding::Windows1252 => "Windows-1252",
+        TextFileEncoding::Windows1251 => "Windows-1251",
+    }
+}
+
 enum PanelFile {
     Text(
         String,
@@ -1491,6 +1508,8 @@ enum PanelFile {
         waku_client::workspace::TextFileEncoding,
     ),
     Image(Arc<gpui::Image>),
+    #[cfg(target_os = "windows")]
+    Pdf,
     Error(String),
 }
 
@@ -1504,6 +1523,10 @@ fn read_right_panel_file(
     project_path: &Path,
     relative_path: &str,
 ) -> PanelFile {
+    #[cfg(target_os = "windows")]
+    if html_preview::is_pdf_file(relative_path) {
+        return PanelFile::Pdf;
+    }
     if let Some(format) = binary_image_format(relative_path) {
         return match markdown_images::read_workspace_bytes(
             workspace,
@@ -3333,6 +3356,16 @@ mod tests {
     }
 
     #[test]
+    fn encoding_labels_cover_supported_encodings() {
+        use waku_client::workspace::TextFileEncoding;
+        assert_eq!(encoding_label(TextFileEncoding::Utf8), "UTF-8");
+        assert_eq!(encoding_label(TextFileEncoding::Utf8Bom), "UTF-8 BOM");
+        assert_eq!(encoding_label(TextFileEncoding::Utf16Le), "UTF-16 LE");
+        assert_eq!(encoding_label(TextFileEncoding::Gb18030), "GB18030");
+        assert_eq!(encoding_label(TextFileEncoding::ShiftJis), "Shift_JIS");
+    }
+
+    #[test]
     fn tab_scroll_fades_only_show_toward_hidden_content() {
         assert_eq!(
             tab_scroll_fade_visibility(px(0.0), px(120.0)),
@@ -4032,11 +4065,35 @@ impl Waku {
                     self.right_panel_surfaces[active] = requested;
                     self.reveal_right_panel_tab(active);
                 }
+                self.prune_unused_right_panel_file_editors();
                 self.set_right_panel_visible(true, cx);
                 cx.notify();
             }
             _ => self.open_right_panel_surface(RightPanelSurface::File(relative_path), cx),
         }
+    }
+
+    /// Drops file editors (and any embedded WebView2 previews or large image
+    /// buffers they hold) once no open tab in the active workspace refers to
+    /// their path.
+    pub(super) fn prune_unused_right_panel_file_editors(&mut self) {
+        let mut retained = HashSet::new();
+        for surface in &self.right_panel_surfaces {
+            match surface {
+                RightPanelSurface::File(path) => {
+                    retained.insert(path.as_str());
+                }
+                RightPanelSurface::Files => {
+                    if let Some(path) = self.right_panel_files_selected_path.as_deref() {
+                        retained.insert(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let retained: HashSet<String> = retained.into_iter().map(str::to_owned).collect();
+        self.right_panel_file_editors
+            .retain(|path, _| retained.contains(path));
     }
 
     fn close_right_panel_surface(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4056,6 +4113,7 @@ impl Waku {
             self.right_panel_browsers.remove(&browser_id);
         }
         self.right_panel_surfaces.remove(index);
+        self.prune_unused_right_panel_file_editors();
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
             None
         } else {
@@ -4541,6 +4599,13 @@ impl Waku {
         self.menus.borrow().values().any(ContextMenuHandle::is_open)
             || self.command_palette_open
             || self.commit_dialog.is_some()
+            || self.project_delete_confirm.is_some()
+            || self.right_panel_delete_confirm.is_some()
+            || self.right_panel_upload_confirm.is_some()
+            || self.connections.has_dialog()
+            || self.git_graph_ui.has_dialog()
+            || self.remote_folder_picker.is_some()
+            || self.image_viewer.is_some()
             || self
                 .right_panel_browsers
                 .values()
@@ -4577,6 +4642,7 @@ impl Waku {
         // not apply to it: shown mid-slide it would hang over the transcript
         // at full width. Keep it down until the panel has finished moving.
         let panel_usable = self.settings_page.is_none()
+            && self.image_viewer.is_none()
             && !self.is_bottom_panel_maximized()
             && self.right_panel_visible
             && self.right_panel_slide.is_none();
@@ -4598,18 +4664,14 @@ impl Waku {
         #[cfg(target_os = "windows")]
         {
             let active_file = if panel_usable {
-                self.active_right_panel_surface()
-                    .and_then(|surface| match surface {
-                        RightPanelSurface::File(path) => Some(path.as_str()),
-                        _ => None,
-                    })
+                self.visible_right_panel_file_path()
             } else {
                 None
             };
             for (path, editor) in &self.right_panel_file_editors {
                 if let Some(preview) = &editor.html_preview {
                     let surface_visible =
-                        active_file == Some(path.as_str()) && editor.show_html_preview;
+                        active_file.as_deref() == Some(path.as_str()) && editor.show_html_preview;
                     preview.view.update(cx, |view, cx| {
                         view.sync_native_state(surface_visible, overlay_open, cx);
                     });
@@ -6550,6 +6612,163 @@ impl Waku {
         gpui::deferred(layer).with_priority(4).into_any_element()
     }
 
+    pub(super) fn render_file_error_placeholder(
+        &self,
+        relative_path: &str,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        let file_name = relative_path
+            .rsplit(['/', '\\'])
+            .find(|segment| !segment.is_empty())
+            .unwrap_or(relative_path)
+            .to_owned();
+        let local_path = (!self.selected_daemon().is_remote()).then(|| {
+            self.selected_workspace_path()
+                .map(|root| root.join(relative_path))
+        }).flatten();
+        let open_button = local_path.map(|abs_path| {
+            let focus = self.transcript_control_focus("file-error-open-external", cx);
+            div()
+                .id("file-error-open-external")
+                .track_focus(&focus)
+                .tab_index(0)
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .bg(theme.overlay)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_default()
+                .text_size(sp(12.0))
+                .text_color(theme.text)
+                .hover(|s| s.bg(theme.overlay_strong))
+                .focus_visible(|s| s.border_color(theme.accent))
+                .child(icon("icons/external-link.svg", 12.0, theme.text_secondary))
+                .child(tr!("files.open_externally"))
+                .on_activation(cx, move |_, _, cx| {
+                    crate::platform::open_with_default_app(&abs_path, cx);
+                })
+        });
+        let download_path = relative_path.to_owned();
+        let download_name = file_name.clone();
+        let download_focus = self.transcript_control_focus("file-error-download", cx);
+        let download_button = div()
+            .id("file-error-download")
+            .track_focus(&download_focus)
+            .tab_index(0)
+            .h(px(30.0))
+            .px(px(12.0))
+            .rounded(px(7.0))
+            .bg(theme.overlay)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_default()
+            .text_size(sp(12.0))
+            .text_color(theme.text)
+            .hover(|s| s.bg(theme.overlay_strong))
+            .focus_visible(|s| s.border_color(theme.accent))
+            .child(icon("icons/download.svg", 12.0, theme.text_secondary))
+            .child(tr!("files.download_file"))
+            .on_activation(cx, move |this, _, cx| {
+                this.download_right_panel_path(
+                    download_path.clone(),
+                    download_name.clone(),
+                    false,
+                    cx,
+                );
+            });
+        let retry_path = relative_path.to_owned();
+        let retry_focus = self.transcript_control_focus("file-error-retry", cx);
+        let retry_button = div()
+            .id("file-error-retry")
+            .track_focus(&retry_focus)
+            .tab_index(0)
+            .h(px(30.0))
+            .px(px(12.0))
+            .rounded(px(7.0))
+            .bg(theme.overlay)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_default()
+            .text_size(sp(12.0))
+            .text_color(theme.text)
+            .hover(|s| s.bg(theme.overlay_strong))
+            .focus_visible(|s| s.border_color(theme.accent))
+            .child(icon("icons/rotate-cw.svg", 12.0, theme.text_secondary))
+            .child(tr!("common.refresh"))
+            .on_activation(cx, move |this, _, cx| {
+                if office::supports(&retry_path) {
+                    this.reload_office_preview(&retry_path, cx);
+                } else {
+                    if let Some(editor) = this.right_panel_file_editors.get_mut(&retry_path) {
+                        editor.error = None;
+                    }
+                    this.read_right_panel_file_into_editor(retry_path.clone(), cx);
+                    cx.notify();
+                }
+            });
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .bg(theme.surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .child(
+                div()
+                    .max_w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .p(px(20.0))
+                    .rounded(px(10.0))
+                    .bg(theme.canvas)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(file_icon(file_icon_for_path(relative_path), 28.0))
+                    .child(
+                        div()
+                            .text_size(sp(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(file_name),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(sp(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(message.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .children(open_button)
+                            .child(download_button)
+                            .child(retry_button),
+                    ),
+            )
+    }
+
     fn render_right_panel_file(
         &mut self,
         relative_path: String,
@@ -6564,22 +6783,64 @@ impl Waku {
         let (editor_state, writable, _) =
             self.ensure_right_panel_file_editor(&relative_path, window, cx);
 
-        let editor = &self.right_panel_file_editors[&relative_path];
         let is_svg = writable
             && markdown_images::image_format_for_name(&relative_path)
                 == Some(gpui::ImageFormat::Svg);
         let is_markdown = file_highlighter_language(&relative_path) == "markdown";
+        let is_table = writable && office::is_delimited_table(&relative_path);
         #[cfg(target_os = "windows")]
         let is_html = writable && html_preview::is_html_file(&relative_path);
         #[cfg(not(target_os = "windows"))]
         let is_html = false;
         #[cfg(target_os = "windows")]
-        let html_preview_active = is_html && editor.show_html_preview;
+        let is_pdf = html_preview::is_pdf_file(&relative_path);
         #[cfg(not(target_os = "windows"))]
-        let html_preview_active = false;
+        let is_pdf = false;
+
+        let (
+            html_preview_active,
+            table_preview_active,
+            show_svg_source,
+            image,
+            error,
+            encoding,
+            html_can_go_back,
+            html_away_from_entry,
+        ) = {
+            let editor = &self.right_panel_file_editors[&relative_path];
+            #[cfg(target_os = "windows")]
+            let html_preview_active = is_pdf || (is_html && editor.show_html_preview);
+            #[cfg(not(target_os = "windows"))]
+            let html_preview_active = false;
+            #[cfg(target_os = "windows")]
+            let (html_can_go_back, html_away_from_entry) = editor
+                .html_preview
+                .as_ref()
+                .map(|preview| {
+                    let view = preview.view.read(cx);
+                    let away = view
+                        .current_page_url()
+                        .is_some_and(|url| url != preview.entry_url);
+                    (view.can_go_back_page(), away)
+                })
+                .unwrap_or((false, false));
+            #[cfg(not(target_os = "windows"))]
+            let (html_can_go_back, html_away_from_entry) = (false, false);
+            (
+                html_preview_active,
+                is_table && editor.show_table_preview,
+                editor.show_svg_source,
+                editor.image.clone(),
+                editor.error.clone(),
+                editor.encoding,
+                html_can_go_back,
+                html_away_from_entry,
+            )
+        };
         let preview = html_preview_active
+            || table_preview_active
             || (is_markdown && self.state.markdown_preview)
-            || (is_svg && !editor.show_svg_source);
+            || (is_svg && !show_svg_source);
         let body = if html_preview_active {
             #[cfg(target_os = "windows")]
             let html = self.render_file_html_preview_body(&relative_path, window, cx);
@@ -6593,27 +6854,29 @@ impl Waku {
                 cx,
             );
             html
-        } else if let Some(image) = editor.image.clone().filter(|_| !editor.show_svg_source) {
-            use gpui::StyledImage as _;
-            div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .overflow_hidden()
-                .p(px(12.0))
-                .text_color(theme.text_secondary)
-                .child(
-                    gpui::img(image)
-                        .id("file-image-preview")
-                        .size_full()
-                        .object_fit(gpui::ObjectFit::Contain)
-                        .with_loading(|| div().child(tr!("files.loading_file")).into_any_element())
-                        .with_fallback(|| {
-                            div()
-                                .child(tr!("files.image_unavailable"))
-                                .into_any_element()
-                        }),
-                )
+        } else if let Some(error) = error {
+            self.render_file_error_placeholder(&relative_path, &error, cx)
+        } else if let Some(image) = image.filter(|_| !show_svg_source) {
+            let existing_viewer = self
+                .right_panel_file_editors
+                .get(&relative_path)
+                .and_then(|editor| editor.image_view.clone());
+            let viewer = if let Some(viewer) = existing_viewer {
+                viewer
+            } else {
+                let owner = cx.entity().downgrade();
+                let source = gpui::ImageSource::from(image);
+                let viewer = cx.new(|cx| {
+                    image_viewer::ImageViewer::new_inline(owner, source, is_svg, cx)
+                });
+                if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
+                    editor.image_view = Some(viewer.clone());
+                }
+                viewer
+            };
+            div().flex_1().min_h_0().min_w_0().child(viewer)
+        } else if table_preview_active {
+            self.render_delimited_table_preview(&relative_path, &editor_state, panel_width, cx)
         } else if is_markdown && preview {
             self.render_file_markdown_preview(
                 &relative_path,
@@ -6632,7 +6895,7 @@ impl Waku {
                 cx,
             )
         };
-        let preview_toggle = (is_markdown || is_svg || is_html).then(|| {
+        let preview_toggle = (is_markdown || is_svg || is_html || is_table).then(|| {
             let path = relative_path.clone();
             let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
                 #[cfg(target_os = "windows")]
@@ -6640,11 +6903,23 @@ impl Waku {
                     this.toggle_html_preview(&path, cx);
                     return;
                 }
+                if is_table {
+                    if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
+                        editor.show_table_preview = !editor.show_table_preview;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if is_svg {
                     if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
                         editor.show_svg_source = !editor.show_svg_source;
                         if !editor.show_svg_source {
-                            editor.image = Some(svg_preview(editor.state.read(cx).content()));
+                            let img = svg_preview(editor.state.read(cx).content());
+                            editor.image = Some(img.clone());
+                            if let Some(viewer) = &editor.image_view {
+                                let source = gpui::ImageSource::from(img);
+                                viewer.update(cx, |v, cx| v.set_source(source, cx));
+                            }
                         }
                         cx.notify();
                     }
@@ -6660,6 +6935,8 @@ impl Waku {
                 ("icons/eye.svg", tr!("files.preview_image"))
             } else if is_html {
                 ("icons/eye.svg", tr!("files.preview_html"))
+            } else if is_table {
+                ("icons/list.svg", tr!("files.preview_table"))
             } else {
                 ("icons/eye.svg", tr!("files.preview_markdown"))
             };
@@ -6688,12 +6965,64 @@ impl Waku {
         });
 
         #[cfg(target_os = "windows")]
-        let html_refresh = (is_html && html_preview_active).then(|| {
+        let html_back = (is_html && html_preview_active && html_can_go_back).then(|| {
             let path = relative_path.clone();
-            let refresh = move |this: &mut Self, cx: &mut Context<Self>| {
-                this.refresh_html_preview(&path, cx);
-            };
-            let click = refresh.clone();
+            let focus = self.transcript_control_focus("file-html-preview-back", cx);
+            div()
+                .id("file-html-preview-back")
+                .track_focus(&focus)
+                .tab_index(0)
+                .size(px(26.0))
+                .rounded(px(7.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_default()
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .hover(|style| style.bg(theme.overlay))
+                .child(icon("icons/arrow-left.svg", 12.0, theme.text_tertiary))
+                .tooltip(|window, cx| {
+                    Tooltip::new(tr!("files.html_preview_back")).build(window, cx)
+                })
+                .on_activation(cx, move |this, _, cx| {
+                    this.go_back_html_preview(&path, cx);
+                })
+        });
+        #[cfg(not(target_os = "windows"))]
+        let html_back: Option<Div> = None;
+
+        #[cfg(target_os = "windows")]
+        let html_home = (is_html && html_preview_active && html_away_from_entry).then(|| {
+            let path = relative_path.clone();
+            let focus = self.transcript_control_focus("file-html-preview-home", cx);
+            div()
+                .id("file-html-preview-home")
+                .track_focus(&focus)
+                .tab_index(0)
+                .size(px(26.0))
+                .rounded(px(7.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_default()
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .hover(|style| style.bg(theme.overlay))
+                .child(icon("icons/rewind.svg", 12.0, theme.text_tertiary))
+                .tooltip(|window, cx| {
+                    Tooltip::new(tr!("files.html_preview_home")).build(window, cx)
+                })
+                .on_activation(cx, move |this, _, cx| {
+                    this.reset_html_preview_home(&path, cx);
+                })
+        });
+        #[cfg(not(target_os = "windows"))]
+        let html_home: Option<Div> = None;
+
+        #[cfg(target_os = "windows")]
+        let html_refresh = ((is_html || is_pdf) && html_preview_active).then(|| {
+            let path = relative_path.clone();
             let focus = self.transcript_control_focus("file-html-preview-refresh", cx);
             div()
                 .id("file-html-preview-refresh")
@@ -6712,16 +7041,52 @@ impl Waku {
                 .tooltip(|window, cx| {
                     Tooltip::new(tr!("files.refresh_html_preview")).build(window, cx)
                 })
-                .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        refresh(this, cx);
-                        cx.stop_propagation();
-                    }
-                }))
+                .on_activation(cx, move |this, _, cx| {
+                    this.refresh_html_preview(&path, cx);
+                })
         });
         #[cfg(not(target_os = "windows"))]
         let html_refresh: Option<Div> = None;
+
+        #[cfg(target_os = "windows")]
+        let html_devtools = (is_html && html_preview_active).then(|| {
+            let path = relative_path.clone();
+            let focus = self.transcript_control_focus("file-html-preview-devtools", cx);
+            div()
+                .id("file-html-preview-devtools")
+                .track_focus(&focus)
+                .tab_index(0)
+                .size(px(26.0))
+                .rounded(px(7.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_default()
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .hover(|style| style.bg(theme.overlay))
+                .child(icon("icons/wrench.svg", 12.0, theme.text_tertiary))
+                .tooltip(|window, cx| {
+                    Tooltip::new(tr!("files.html_preview_devtools")).build(window, cx)
+                })
+                .on_activation(cx, move |this, _, cx| {
+                    this.open_html_preview_devtools(&path, cx);
+                })
+        });
+        #[cfg(not(target_os = "windows"))]
+        let html_devtools: Option<Div> = None;
+
+        let encoding_badge = (writable && !preview).then(|| {
+            div()
+                .flex_none()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(theme.overlay)
+                .text_size(sp(11.0))
+                .text_color(theme.text_tertiary)
+                .child(encoding_label(encoding))
+        });
 
         let editor = div()
             .flex_1()
@@ -6749,8 +7114,12 @@ impl Waku {
                             .text_color(theme.text_secondary)
                             .child(relative_path.clone()),
                     )
+                    .children(encoding_badge)
+                    .children(html_back)
+                    .children(html_home)
                     .children(preview_toggle)
-                    .children(html_refresh),
+                    .children(html_refresh)
+                    .children(html_devtools),
             )
             .child(body);
 
@@ -6790,13 +7159,16 @@ impl Waku {
             relative_path.to_owned(),
             RightPanelFileEditor {
                 image: None,
+                image_view: None,
                 show_svg_source: pending_goto.is_some()
                     && markdown_images::image_format_for_name(relative_path)
                         == Some(gpui::ImageFormat::Svg),
+                show_table_preview: false,
                 #[cfg(target_os = "windows")]
-                show_html_preview: false,
+                show_html_preview: html_preview::is_pdf_file(relative_path),
                 #[cfg(target_os = "windows")]
                 html_preview: None,
+                error: None,
                 state: state.clone(),
                 disk_content: String::new(),
                 encoding: waku_client::workspace::TextFileEncoding::Utf8,
@@ -6915,19 +7287,29 @@ impl Waku {
                     }
                     return;
                 }
-                let (content, writable, image, encoding) = match read {
-                    PanelFile::Text(text, image, encoding) => (text, true, image, encoding),
+                let (content, writable, image, encoding, error) = match read {
+                    PanelFile::Text(text, image, encoding) => (text, true, image, encoding, None),
                     PanelFile::Image(image) => (
                         String::new(),
                         false,
                         Some(image),
                         waku_client::workspace::TextFileEncoding::Utf8,
+                        None,
                     ),
-                    PanelFile::Error(message) => (
-                        message,
+                    #[cfg(target_os = "windows")]
+                    PanelFile::Pdf => (
+                        String::new(),
                         false,
                         None,
                         waku_client::workspace::TextFileEncoding::Utf8,
+                        None,
+                    ),
+                    PanelFile::Error(message) => (
+                        String::new(),
+                        false,
+                        None,
+                        waku_client::workspace::TextFileEncoding::Utf8,
+                        Some(message),
                     ),
                 };
                 let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path) else {
@@ -6947,12 +7329,20 @@ impl Waku {
                 if editor.disk_content == content
                     && editor.encoding == encoding
                     && editor.writable == writable
+                    && editor.error == error
                     && editor.image.as_ref().map(|i| i.id()) == image.as_ref().map(|i| i.id())
                 {
                     return;
                 }
                 editor.show_svg_source &= writable && image.is_some();
+                if let (Some(viewer), Some(new_image)) = (&editor.image_view, &image) {
+                    let source = gpui::ImageSource::from(new_image.clone());
+                    viewer.update(cx, |v, cx| v.set_source(source, cx));
+                } else if image.is_none() {
+                    editor.image_view = None;
+                }
                 editor.image = image;
+                editor.error = error;
                 editor.disk_content = content.clone();
                 editor.encoding = encoding;
                 editor.writable = writable;
@@ -6960,6 +7350,8 @@ impl Waku {
                 editor.overwrite_on_next_save = false;
                 let pending_goto = editor.pending_goto;
                 let state = editor.state.clone();
+                #[cfg(target_os = "windows")]
+                let should_sync_html = editor.show_html_preview && editor.html_preview.is_some();
                 state.update(cx, |state, cx| {
                     state.set_read_only(!writable);
                     state.set_content(content, cx);
@@ -6968,6 +7360,10 @@ impl Waku {
                         state.select_range(range, cx);
                     }
                 });
+                #[cfg(target_os = "windows")]
+                if should_sync_html {
+                    waku.sync_html_preview_document(&relative_path, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -7519,6 +7915,8 @@ impl Waku {
                 }
                 match result {
                     Ok(()) => {
+                        #[cfg(target_os = "windows")]
+                        let mut sync_html = false;
                         if let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path)
                             && editor.read_epoch == epoch
                         {
@@ -7526,6 +7924,15 @@ impl Waku {
                             editor.disk_content = content.clone();
                             editor.dirty = current != content;
                             editor.overwrite_on_next_save = false;
+                            #[cfg(target_os = "windows")]
+                            {
+                                sync_html =
+                                    editor.show_html_preview && editor.html_preview.is_some();
+                            }
+                        }
+                        #[cfg(target_os = "windows")]
+                        if sync_html {
+                            waku.sync_html_preview_document(&relative_path, cx);
                         }
                     }
                     Err(error) => {
@@ -7833,7 +8240,11 @@ impl Waku {
             }
             None
         }
-        if let Some(editor) = self.right_panel_file_editors.remove(from_relative) {
+        if let Some(mut editor) = self.right_panel_file_editors.remove(from_relative) {
+            #[cfg(target_os = "windows")]
+            {
+                editor.html_preview = None;
+            }
             self.right_panel_file_editors
                 .insert(to_relative.to_owned(), editor);
         } else {
@@ -7845,7 +8256,11 @@ impl Waku {
                 })
                 .collect();
             for (from, to) in editor_moves {
-                if let Some(editor) = self.right_panel_file_editors.remove(&from) {
+                if let Some(mut editor) = self.right_panel_file_editors.remove(&from) {
+                    #[cfg(target_os = "windows")]
+                    {
+                        editor.html_preview = None;
+                    }
                     self.right_panel_file_editors.insert(to, editor);
                 }
             }

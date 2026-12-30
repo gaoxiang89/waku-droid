@@ -426,11 +426,16 @@ impl Render for WakuPane {
 pub(super) struct RightPanelFileEditor {
     pub(super) state: Entity<TextInput>,
     pub(super) image: Option<Arc<gpui::Image>>,
+    pub(super) image_view: Option<Entity<image_viewer::ImageViewer>>,
     pub(super) show_svg_source: bool,
+    pub(super) show_table_preview: bool,
     #[cfg(target_os = "windows")]
     pub(super) show_html_preview: bool,
     #[cfg(target_os = "windows")]
     pub(super) html_preview: Option<html_preview::HtmlFilePreview>,
+    /// Read/format error shown in a dedicated placeholder instead of inside the
+    /// code editor buffer.
+    pub(super) error: Option<String>,
     pub(super) disk_content: String,
     /// Encoding the file was loaded with; saves write the same encoding back.
     pub(super) encoding: waku_client::workspace::TextFileEncoding,
@@ -662,6 +667,7 @@ pub struct Waku {
     pub(super) file_preview_selection: TranscriptSelection,
     image_viewer: Option<Entity<image_viewer::ImageViewer>>,
     office_preview: Option<office::CachedPreview>,
+    csv_preview: Option<office::CsvPreview>,
     pub(super) file_preview_scroll_handle: ScrollHandle,
     pub(super) file_preview_scrollbar: Rc<ScrollbarState>,
     pub(super) file_preview_list_state: ListState,
@@ -1805,6 +1811,7 @@ impl Waku {
                 file_preview_selection: TranscriptSelection::default(),
                 image_viewer: None,
                 office_preview: None,
+                csv_preview: None,
                 file_preview_scroll_handle: ScrollHandle::new(),
                 file_preview_scrollbar: ScrollbarState::new(),
                 file_preview_list_state: ListState::new(0, ListAlignment::Top, px(360.0)),

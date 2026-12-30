@@ -77,6 +77,10 @@ pub(super) struct GitGraphUi {
 }
 
 impl GitGraphUi {
+    pub(super) fn has_dialog(&self) -> bool {
+        self.dialog.is_some()
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         let name_input = cx.new(|cx| TextInput::new(window, cx));
         let message_input = cx

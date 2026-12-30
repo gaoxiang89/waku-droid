@@ -880,14 +880,32 @@ files.zoom_in:
   en: Zoom in
 files.fit_image:
   en: Fit to window
+files.expand_image:
+  en: Fullscreen view
+files.toggle_checkerboard:
+  en: Toggle checkerboard background
 files.image_unavailable:
   en: Unable to display this image
 files.preview_markdown:
   en: Preview markdown
+files.preview_table:
+  en: Preview table
+files.preview_truncated:
+  en: Preview truncated for performance
 files.preview_html:
   en: Preview HTML
 files.refresh_html_preview:
-  en: Refresh HTML preview
+  en: Refresh preview
+files.html_preview_back:
+  en: Back
+files.html_preview_home:
+  en: Return to entry file
+files.html_preview_devtools:
+  en: Open DevTools
+files.open_externally:
+  en: Open in default app
+files.download_file:
+  en: Download
 files.edit_markdown_source:
   en: Edit source
 files.resize_tree:

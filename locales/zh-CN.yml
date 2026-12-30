@@ -428,10 +428,19 @@ files.preview_image: 预览图片
 files.zoom_out: 缩小
 files.zoom_in: 放大
 files.fit_image: 适应窗口
+files.expand_image: 全屏查看
+files.toggle_checkerboard: 切换棋盘格背景
 files.image_unavailable: 无法显示此图片
 files.preview_markdown: 预览 Markdown
+files.preview_table: 预览表格
+files.preview_truncated: 为保证性能，预览内容已截断
 files.preview_html: 预览 HTML
-files.refresh_html_preview: 刷新 HTML 预览
+files.refresh_html_preview: 刷新预览
+files.html_preview_back: 返回上一页
+files.html_preview_home: 回到当前文件
+files.html_preview_devtools: 打开开发者工具
+files.open_externally: 使用系统默认程序打开
+files.download_file: 下载文件
 files.edit_markdown_source: 编辑源码
 files.resize_tree: 调整文件树宽度
 files.refresh: 刷新文件

@@ -154,6 +154,10 @@ pub(super) struct ConnectionsUi {
 }
 
 impl ConnectionsUi {
+    pub(super) fn has_dialog(&self) -> bool {
+        self.replace_confirm.is_some()
+    }
+
     pub(super) fn is_replace_confirm_for(&self, connection_id: &str) -> bool {
         self.replace_confirm
             .as_ref()
