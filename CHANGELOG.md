@@ -16,6 +16,17 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.72]
+
+- Add per-tab side-by-side split preview for Markdown, HTML, SVG, and CSV/TSV files, updating live as you edit.
+- Preview the first and last 256 KB of files larger than 8 MiB instead of refusing to open them.
+- Find text with Ctrl+F in Word, Excel, CSV/TSV, and HTML previews, and keep each tab's scroll position, Markdown preview, CSV grid, and Office preview when switching tabs.
+- Undo changes for a single file from Review, with confirmation and snapshot checks that keep the action bound to the changes you saw.
+- Upgrade image and SVG previews with interactive zoom, pan, and fullscreen, and add Back, Home, and DevTools controls to HTML previews.
+- Improve PDF preview with a virtual origin, automatic refresh on file changes, and PDF find; refresh HTML previews on save or disk changes.
+- Upgrade Word previews to continuous scrolling with nested lists and strikethrough, add clickable Excel sheet tabs, and open CSV/TSV files as tables.
+- Show the text encoding in the file toolbar, replace read-only preview errors with an actionable card, and release closed file editors and previews.
+
 ## [0.1.71]
 
 - Preview HTML files (.html, .htm) directly in the file panel on Windows, loading relative stylesheets, scripts, and images from local or remote workspaces and previewing unsaved edits.
