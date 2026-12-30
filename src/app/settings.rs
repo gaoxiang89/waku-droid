@@ -501,6 +501,45 @@ impl Waku {
                 &theme,
             )));
         }
+        column = column.child(
+            div()
+                .mt(px(15.0))
+                .w_full()
+                .px(px(20.0))
+                .py(px(14.0))
+                .rounded(px(13.0))
+                .bg(theme.raised)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(sp(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(tr!("settings.about")),
+                        )
+                        .child(
+                            div()
+                                .text_size(sp(13.0))
+                                .text_color(theme.text_secondary)
+                                .child(format!(
+                                    "{} {}",
+                                    crate::identity::APP_NAME,
+                                    env!("CARGO_PKG_VERSION")
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .text_size(sp(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(tr!("settings.about_provenance")),
+                ),
+        );
         column.into_any_element()
     }
 
