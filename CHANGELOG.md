@@ -16,6 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.70]
+
+- Zoom and pan images in Markdown previews.
+- Edit legacy-encoded text files (GBK/GB18030, Big5, Shift_JIS, EUC-JP, EUC-KR, Windows-1251/1252, and UTF-16) and save them in their original encoding.
+- Resolve relative links and images in Markdown previews against the document's directory.
+- Copy selected diff text in Review and Git commit views with Ctrl+C or the right-click menu.
+- Show the app version and provenance in Settings.
+
 ## [0.1.69]
 
 - Preview images directly in the file panel for local, WSL, and SSH projects. Switch between an SVG preview and its editable source, including unsaved changes.
