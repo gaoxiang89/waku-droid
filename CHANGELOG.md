@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.71]
+
+- Preview HTML files (.html, .htm) directly in the file panel on Windows, loading relative stylesheets, scripts, and images from local or remote workspaces and previewing unsaved edits.
+- Find text inside rendered Markdown previews, with keyboard navigation and selection copy.
+- Render GFM callouts, YAML frontmatter, footnotes, `<details>` blocks, inline HTML tags, and `\(...\)` math in Markdown previews.
+- Toggle code block wrapping, highlight Lua and ten additional languages, and copy tables as TSV.
+
 ## [0.1.70]
 
 - Zoom and pan images in Markdown previews.
