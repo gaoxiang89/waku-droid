@@ -1150,6 +1150,7 @@ impl Waku {
                     index,
                     &key,
                     &self.git_graph_ui.selection,
+                    None,
                     style,
                     theme,
                 ),

@@ -973,6 +973,22 @@ fn diff_row_selection_key(
     }
 }
 
+/// Right-click actions for Review's diff text. An empty selection offers no
+/// menu, and the chosen text is snapshotted so closing the menu or clicking it
+/// cannot clear the spans before they are copied.
+fn review_diff_selection_menu_items(selection: &TranscriptSelection) -> Vec<MenuItem> {
+    let Some(text) = selection.selection.borrow().selected_text() else {
+        return Vec::new();
+    };
+    vec![
+        MenuItem::new(tr!("common.copy_selection"), move |_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        })
+        .icon("icons/copy.svg")
+        .shortcut(crate::platform::primary_shortcut("⌘C", "Ctrl+C")),
+    ]
+}
+
 /// One context, addition, or deletion row, shared by the Review panel and the
 /// diff inside an expanded file-change activity so the two never drift.
 pub(super) fn render_diff_code_row(
@@ -980,6 +996,7 @@ pub(super) fn render_diff_code_row(
     index: usize,
     key_prefix: &str,
     selection: &TranscriptSelection,
+    focus: Option<&FocusHandle>,
     style: DiffRowStyle,
     theme: &Theme,
 ) -> AnyElement {
@@ -1072,6 +1089,14 @@ pub(super) fn render_diff_code_row(
         .text_size(px(style.text_size))
         .line_height(px(style.row_height))
         .when_some(edge, |row, edge| row.border_l_2().border_color(edge))
+        // Clicking a code row hands focus to the diff pane rather than leaving
+        // it in a filter input or terminal that would shadow Ctrl+C. Rows with
+        // their own focus handle (e.g. git commit view) keep their own wiring.
+        .when_some(focus.cloned(), |row, focus| {
+            row.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&focus, cx);
+            })
+        })
         .child(gutter)
         .child(body)
         .into_any_element()
@@ -2446,6 +2471,236 @@ mod tests {
             diff_row_selection_key("review-diff", &numbered, 9),
             "review-diff-line-0-context-4-6",
         );
+    }
+
+    #[gpui::test]
+    fn copy_transcript_selection_leaves_clipboard_untouched_when_empty(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let review = TranscriptSelection::default();
+        let preview = TranscriptSelection::default();
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+            assert!(!copy_transcript_selection(&[&review, &preview], cx));
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("sentinel")
+            );
+
+            preview.selection.borrow_mut().begin_with_span(
+                crate::md::selection::TextKey::new("preview", 0),
+                std::rc::Rc::from("let answer = 42;"),
+                4..10,
+            );
+            assert!(copy_transcript_selection(&[&review, &preview], cx));
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("answer")
+            );
+        });
+    }
+
+    struct ReviewSelectionHarness {
+        selection: TranscriptSelection,
+        menu: ContextMenuHandle,
+        lines: Vec<crate::review_diff::Line>,
+        focus: FocusHandle,
+    }
+
+    impl ReviewSelectionHarness {
+        fn on_copy_selection(
+            &mut self,
+            _: &crate::CopySelection,
+            _: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) {
+            copy_transcript_selection(&[&self.selection], cx);
+        }
+    }
+
+    impl gpui::Render for ReviewSelectionHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let selection = self.selection.clone();
+            let input_selection = self.selection.clone();
+            let menu_selection = self.selection.clone();
+            let theme = Theme::dark();
+            let style = DiffRowStyle::review(13.0);
+            context_menu(
+                div()
+                    .key_context("Waku")
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(Self::on_copy_selection))
+                    .size_full()
+                    .font_family(md::render::MONO_FAMILY)
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .child(md::render::frame_reset(self.selection.clone()))
+                    .children(
+                        self.lines
+                            .iter()
+                            .enumerate()
+                            .map(|(index, line)| {
+                                render_diff_code_row(
+                                    line,
+                                    index,
+                                    "test-review-diff",
+                                    &selection,
+                                    Some(&self.focus),
+                                    style,
+                                    &theme,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                md::render::install_selection_input(window, &input_selection)
+                            },
+                        )
+                        .absolute()
+                        .w(px(0.0))
+                        .h(px(0.0)),
+                    ),
+                "test-review-diff-context",
+                &self.menu,
+                move |_| review_diff_selection_menu_items(&menu_selection),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn review_diff_selection_copies_via_shortcut_and_context_menu(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "secondary-c",
+                crate::CopySelection,
+                Some("Waku"),
+            )])
+        });
+        let diff = crate::review_diff::parse_collected(
+            ReviewDiffSource::Uncommitted,
+            "0\t2\ta.rs\n",
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,2 @@\n fn alpha() {}\n+fn beta() {}\n",
+            true,
+        );
+        let code_lines = diff
+            .lines
+            .into_iter()
+            .filter(|line| {
+                matches!(
+                    line.kind,
+                    crate::review_diff::LineKind::Context | crate::review_diff::LineKind::Addition
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(code_lines.len(), 2);
+        let expected = format!("{}\n{}", code_lines[0].content, code_lines[1].content);
+        let menu = cx.update(ContextMenuHandle::new);
+        let (view, cx) = cx.add_window_view(|_, cx| ReviewSelectionHarness {
+            selection: TranscriptSelection::default(),
+            menu: menu.clone(),
+            lines: code_lines,
+            focus: cx.focus_handle(),
+        });
+        cx.run_until_parked();
+
+        let (start, end) = view.read_with(cx, |view, _| {
+            let registry = view.selection.registry.borrow();
+            assert_eq!(registry.entries().len(), 2, "two code rows painted");
+            let entry_point = |index: usize, offset: usize, dx: Pixels| {
+                let entry = &registry.entries()[index];
+                let md::render::TextGeometry::Text(layout) = &entry.geometry else {
+                    panic!("expected laid-out text")
+                };
+                let glyph = layout.position_for_index(offset).unwrap();
+                point(glyph.x + dx, layout.bounds().top() + px(10.0))
+            };
+            let start = entry_point(0, 0, px(1.0));
+            let end = entry_point(1, registry.entries()[1].text.len(), px(0.0));
+            for (index, position, expected_offset) in
+                [(0, start, 0), (1, end, registry.entries()[1].text.len())]
+            {
+                let md::render::TextGeometry::Text(layout) = &registry.entries()[index].geometry
+                else {
+                    unreachable!()
+                };
+                assert!(layout.bounds().contains(&position));
+                let hit = layout.index_for_position(position);
+                assert!(
+                    matches!(hit, Ok(offset) | Err(offset) if offset == expected_offset),
+                    "expected offset {expected_offset}, got {hit:?}"
+                );
+            }
+            (start, end)
+        });
+
+        // Right-click before selecting offers no menu.
+        cx.simulate_mouse_down(start, MouseButton::Right, gpui::Modifiers::none());
+        assert!(!menu.is_open());
+        cx.simulate_mouse_up(start, MouseButton::Right, gpui::Modifiers::none());
+
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.focused(cx),
+                Some(view.read(cx).focus.clone()),
+                "clicking a diff code row focuses the diff pane"
+            );
+        });
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.selection.selection.borrow().anchor().is_some(),
+                "mouse down anchors a selection in a diff row"
+            );
+        });
+        cx.simulate_mouse_move(end, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.selection.selection.borrow().selected_text().as_deref(),
+                Some(expected.as_str())
+            );
+        });
+
+        // Keyboard: Ctrl+C (Cmd+C on macOS) copies the active selection.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected.as_str())
+            );
+        });
+
+        // Mouse: right-click keeps the selection and Copy Selection puts it on
+        // the clipboard through the menu's keyboard action.
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("before-menu".to_owned()))
+        });
+        cx.simulate_mouse_down(start, MouseButton::Right, gpui::Modifiers::none());
+        assert!(menu.is_open());
+        cx.update(|window, cx| window.focus(menu.focus_handle(), cx));
+        cx.simulate_keystrokes("down enter");
+        assert!(!menu.is_open());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected.as_str())
+            );
+        });
     }
 
     fn review_file(path: &str) -> crate::review_diff::File {
@@ -8209,34 +8464,43 @@ impl Waku {
         }
         let sticky_header = self.render_right_panel_diff_sticky_header(&snapshot, cx);
         let entity = cx.entity().downgrade();
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .relative()
-            .overflow_hidden()
-            .child(
-                list(
-                    self.right_panel_diff_list_state.clone(),
-                    move |index, _window, cx| {
-                        entity
-                            .upgrade()
-                            .map(|entity| {
-                                entity.update(cx, |this, cx| {
-                                    this.render_right_panel_diff_line(index, cx)
+        let selection = self.right_panel_diff_selection.clone();
+        let menu = self.menu_handle("review-diff-context", cx);
+        let focus = self.transcript_control_focus("right-panel-diff", cx);
+        context_menu(
+            div()
+                .track_focus(&focus)
+                .tab_stop(false)
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .relative()
+                .overflow_hidden()
+                .child(
+                    list(
+                        self.right_panel_diff_list_state.clone(),
+                        move |index, _window, cx| {
+                            entity
+                                .upgrade()
+                                .map(|entity| {
+                                    entity.update(cx, |this, cx| {
+                                        this.render_right_panel_diff_line(index, cx)
+                                    })
                                 })
-                            })
-                            .unwrap_or_else(|| div().into_any_element())
-                    },
+                                .unwrap_or_else(|| div().into_any_element())
+                        },
+                    )
+                    .size_full(),
                 )
-                .size_full(),
-            )
-            .when_some(sticky_header, |container, header| container.child(header))
-            .child(scrollbar::vertical(
-                &self.right_panel_diff_list_state,
-                &self.right_panel_diff_scrollbar,
-            ))
-            .into_any_element()
+                .when_some(sticky_header, |container, header| container.child(header))
+                .child(scrollbar::vertical(
+                    &self.right_panel_diff_list_state,
+                    &self.right_panel_diff_scrollbar,
+                )),
+            "review-diff-context",
+            &menu,
+            move |_| review_diff_selection_menu_items(&selection),
+        )
     }
 
     fn render_right_panel_diff_sticky_header(
@@ -8505,14 +8769,18 @@ impl Waku {
                 .into_any_element(),
             crate::review_diff::LineKind::Context
             | crate::review_diff::LineKind::Addition
-            | crate::review_diff::LineKind::Deletion => render_diff_code_row(
-                line,
-                index,
-                "review-diff",
-                &self.right_panel_diff_selection,
-                style,
-                &theme,
-            ),
+            | crate::review_diff::LineKind::Deletion => {
+                let focus = self.transcript_control_focus("right-panel-diff", cx);
+                render_diff_code_row(
+                    line,
+                    index,
+                    "review-diff",
+                    &self.right_panel_diff_selection,
+                    Some(&focus),
+                    style,
+                    &theme,
+                )
+            }
         }
     }
 

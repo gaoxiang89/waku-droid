@@ -729,9 +729,15 @@ impl Waku {
             match &line.kind {
                 crate::review_diff::LineKind::Context
                 | crate::review_diff::LineKind::Addition
-                | crate::review_diff::LineKind::Deletion => {
-                    render_diff_code_row(line, index, "git-commit-diff", &selection, style, &theme)
-                }
+                | crate::review_diff::LineKind::Deletion => render_diff_code_row(
+                    line,
+                    index,
+                    "git-commit-diff",
+                    &selection,
+                    None,
+                    style,
+                    &theme,
+                ),
                 crate::review_diff::LineKind::Gap(gap) => div()
                     .px(px(10.0))
                     .py(px(5.0))

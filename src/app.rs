@@ -56,6 +56,21 @@ use crate::{
     ToggleRightPanel, ToggleSidebar,
 };
 
+/// Copy the non-empty selection among `selections` to the clipboard. Clicking
+/// in one surface clears the others' spans, so at most one has text; when
+/// nothing is selected the existing clipboard content is left untouched.
+pub(super) fn copy_transcript_selection(selections: &[&TranscriptSelection], cx: &mut App) -> bool {
+    let text = selections
+        .iter()
+        .find_map(|state| state.selection.borrow().selected_text());
+    if let Some(text) = text {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    } else {
+        false
+    }
+}
+
 /// Collapse provider- or page-supplied text into a label that cannot contain
 /// hard line breaks. GPUI's `truncate()` prevents wrapping, but explicit
 /// newlines still produce multiple visual lines.
@@ -870,10 +885,18 @@ impl Waku {
         &mut self,
         _: &CopySelection,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         // Terminals, browsers, and text inputs handle copy inside their own
         // key contexts; the window-level binding exists for them to shadow.
+        copy_transcript_selection(
+            &[
+                &self.right_panel_diff_selection,
+                &self.git_graph_ui.selection,
+                &self.file_preview_selection,
+            ],
+            cx,
+        );
     }
 
     pub(super) fn primary_workspace_focus(&self, cx: &App) -> FocusHandle {
