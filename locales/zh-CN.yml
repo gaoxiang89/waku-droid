@@ -457,6 +457,13 @@ diff.source_unstaged: 未暂存
 diff.source_staged: 已暂存
 diff.source_committed: 已提交
 diff.source_branch: 分支
+diff.undo_changes: 撤销修改
+diff.changes_undone: "已撤销对“%{name}”的修改"
+diff.discard_unstaged: "撤销“%{name}”的未暂存修改？已暂存的修改会保留，未暂存的修改将永久丢失。"
+diff.discard_staged: "撤销“%{name}”的已暂存修改？工作区和暂存区都将还原到上次提交的版本，当前修改将永久丢失。"
+diff.discard_uncommitted: "撤销“%{name}”的所有未提交修改？这些修改将永久丢失，包括已暂存的修改。"
+diff.discard_added: "撤销新增文件“%{name}”的操作会永久删除该文件。如果文件已暂存，也会从暂存区移除。"
+diff.discard_dirty: "“%{name}”有未保存的编辑，请先保存并检查修改，再决定是否撤销。"
 diff.loading: 正在加载更改…
 diff.preparing_review: 正在准备审阅…
 diff.loading_description: 正在捕获一致的 Git 快照以供审阅

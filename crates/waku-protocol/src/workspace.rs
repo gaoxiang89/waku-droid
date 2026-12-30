@@ -66,6 +66,9 @@ pub enum ReviewDiffSource {
 #[serde(rename_all = "camelCase")]
 pub struct ReviewDiffData {
     pub source: ReviewDiffSource,
+    /// Immutable Git objects used to validate the file before a discard.
+    pub from: String,
+    pub to: String,
     pub numstat: String,
     pub patch: String,
     pub complete_context: bool,
@@ -274,6 +277,17 @@ pub enum WorkspaceOperation {
         #[ts(type = "string")]
         cwd: PathBuf,
         source: ReviewDiffSource,
+    },
+    /// Discard only the reviewed change, refusing newer or hidden edits.
+    DiscardReviewFile {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+        source: ReviewDiffSource,
+        path: String,
+        from: String,
+        to: String,
+        /// The confirmation explicitly warned that the file will be removed.
+        remove_file: bool,
     },
     /// Commit graph for the right-panel Git Graph. `limit` is a page size;
     /// the daemon clamps it.

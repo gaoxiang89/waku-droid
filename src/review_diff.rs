@@ -112,6 +112,8 @@ pub struct Line {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub source: Source,
+    /// Only live, editable Review snapshots carry the daemon's Git object IDs.
+    pub discard_range: Option<(String, String)>,
     pub files: Vec<File>,
     pub lines: Vec<Line>,
     pub additions: u64,
@@ -281,13 +283,18 @@ pub fn parse_collected(
     snapshot
 }
 
-/// A snapshot over the file changes a provider reported for one tool call.
-///
-/// The normalization that produced those bodies already ran when the tool
-/// event arrived, so this only reassembles them into the patch text [`parse`]
-/// already understands. `Source` is meaningless here — nothing reads it on a
-/// tool-call diff — and context is never complete, because the provider sent
-/// hunks rather than whole files.
+pub fn parse_review(source: Source, data: waku_client::workspace::ReviewDiffData) -> Snapshot {
+    let mut snapshot = parse_collected(source, &data.numstat, &data.patch, data.complete_context);
+    if matches!(
+        source,
+        Source::Uncommitted | Source::Unstaged | Source::Staged
+    ) && data.source == wire_source(source)
+    {
+        snapshot.discard_range = Some((data.from, data.to));
+    }
+    snapshot
+}
+
 pub fn wire_source(source: Source) -> waku_client::workspace::ReviewDiffSource {
     match source {
         Source::Uncommitted => waku_client::workspace::ReviewDiffSource::Uncommitted,
@@ -362,7 +369,10 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
             continue;
         }
         if raw.starts_with("Binary files ") || raw == "GIT binary patch" {
-            files[file_index].status = FileStatus::Binary;
+            // Keep the addition/deletion marker for the discard confirmation.
+            if files[file_index].status == FileStatus::Modified {
+                files[file_index].status = FileStatus::Binary;
+            }
             lines.push(Line {
                 file_index,
                 old_line: None,
@@ -506,6 +516,7 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
     let deletions = files.iter().map(|file| file.deletions).sum();
     Snapshot {
         source,
+        discard_range: None,
         files,
         lines,
         additions,
@@ -674,7 +685,11 @@ fn parse_numstat(output: &str) -> Vec<File> {
             let mut columns = line.splitn(3, '\t');
             let additions = columns.next()?;
             let deletions = columns.next()?;
-            let path = columns.next()?.to_owned();
+            let path = columns.next()?;
+            let path = match path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                Some(quoted) => unescape_git_path(quoted),
+                None => path.to_owned(),
+            };
             Some(File {
                 path,
                 additions: additions.parse().unwrap_or(0),
@@ -692,36 +707,52 @@ fn parse_numstat(output: &str) -> Vec<File> {
 
 fn parse_diff_header_path(line: &str) -> Option<String> {
     let rest = line.strip_prefix("diff --git ")?;
-    let path = if let Some((_, right)) = rest.rsplit_once(" b/") {
-        right
-    } else if let Some((_, right)) = rest.rsplit_once(" \"b/") {
-        right.strip_suffix('"').unwrap_or(right)
-    } else {
-        return None;
-    };
-    Some(unescape_git_path(path))
+    // A quoted target can itself contain " b/". Its opening quote, unlike
+    // quotes inside the path, is never escaped.
+    if let Some((_, quoted)) = rest.rsplit_once(" \"b/") {
+        return Some(unescape_git_path(quoted.strip_suffix('"')?));
+    }
+    // Review uses --no-renames, so the separator is exactly halfway through
+    // the two paths. Splitting at the last " b/" can target a different file.
+    if let Some((left, right)) = rest.split_at_checked(rest.len() / 2)
+        && let Some(path) = left.strip_prefix("a/")
+        && right.strip_prefix(" b/") == Some(path)
+    {
+        return Some(path.to_owned());
+    }
+    // Other patch sources can include renames.
+    rest.rsplit_once(" b/").map(|(_, path)| path.to_owned())
 }
 
 fn unescape_git_path(path: &str) -> String {
-    let mut output = String::with_capacity(path.len());
-    let mut chars = path.chars();
-    while let Some(character) = chars.next() {
-        if character == '\\' {
-            if let Some(escaped) = chars.next() {
-                output.push(match escaped {
-                    't' => '\t',
-                    'n' => '\n',
-                    'r' => '\r',
-                    '\\' => '\\',
-                    '"' => '"',
-                    other => other,
-                });
-            }
-        } else {
-            output.push(character);
+    // Git's octal escapes encode individual bytes, including UTF-8 sequences.
+    let mut output = Vec::with_capacity(path.len());
+    let mut bytes = path.as_bytes();
+    while let Some((&byte, tail)) = bytes.split_first() {
+        bytes = tail;
+        if byte != b'\\' || bytes.is_empty() {
+            output.push(byte);
+            continue;
         }
+        if let [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', rest @ ..] = bytes {
+            output.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+            bytes = rest;
+            continue;
+        }
+        output.push(match bytes[0] {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            other => other,
+        });
+        bytes = &bytes[1..];
     }
-    output
+    String::from_utf8(output)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 pub fn parse_hunk_starts(line: &str) -> Option<(u32, u32)> {
@@ -760,6 +791,75 @@ pub fn tokenize(language: Option<Lang>, content: &str, carry: Carry) -> (Vec<Tok
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_live_workspace_diffs_offer_discard() {
+        let data = |source| {
+            waku_client::workspace::ReviewDiffData {
+            source: wire_source(source),
+            from: "base".into(),
+            to: "tip".into(),
+            numstat: "-\t-\timage.png\n".into(),
+            patch: "diff --git a/image.png b/image.png\nnew file mode 100644\nBinary files /dev/null and b/image.png differ\n".into(),
+            complete_context: true,
+        }
+        };
+        for source in [Source::Uncommitted, Source::Unstaged, Source::Staged] {
+            let snapshot = parse_review(source, data(source));
+            assert_eq!(snapshot.discard_range, Some(("base".into(), "tip".into())));
+            assert_eq!(snapshot.files[0].status, FileStatus::Added);
+        }
+        for source in [Source::Branch, Source::Committed] {
+            assert!(parse_review(source, data(source)).discard_range.is_none());
+        }
+        assert!(
+            parse_collected(Source::Uncommitted, "", "", false)
+                .discard_range
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn matches_headers_by_full_path_even_when_a_directory_ends_in_space_b() {
+        let snapshot = parse(
+            Source::Uncommitted,
+            "1\t0\tfoo\n2\t0\t项目 b/foo\n",
+            "diff --git a/项目 b/foo b/项目 b/foo\n+one\n+two\ndiff --git a/foo b/foo\n+three\n",
+            false,
+        );
+        assert_eq!(snapshot.files.len(), 2);
+        assert_eq!(snapshot.files[1].diff_line, Some(0));
+        assert_eq!(snapshot.files[0].diff_line, Some(3));
+        assert_eq!(snapshot.lines[1].file_index, 1);
+        assert_eq!(snapshot.lines[4].file_index, 0);
+    }
+
+    #[test]
+    fn decodes_quoted_git_paths_consistently_in_numstat_and_headers() {
+        let quoted = r#"dir b/\344\270\255\t\"test\"\\file\n.txt"#;
+        let snapshot = parse(
+            Source::Unstaged,
+            &format!("1\t0\t\"{quoted}\"\n"),
+            &format!("diff --git \"a/{quoted}\" \"b/{quoted}\"\n+content\n"),
+            false,
+        );
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].path, "dir b/中\t\"test\"\\file\n.txt");
+        assert_eq!(snapshot.files[0].diff_line, Some(0));
+        assert_eq!(unescape_git_path(r"\377"), "\u{fffd}");
+    }
+
+    #[test]
+    fn keeps_the_destination_path_for_renames_without_numstat() {
+        assert_eq!(
+            parse_diff_header_path("diff --git a/old b/new file").as_deref(),
+            Some("new file")
+        );
+        assert_eq!(
+            parse_diff_header_path(r#"diff --git a/old "b/new b/file\tname""#).as_deref(),
+            Some("new b/file\tname")
+        );
+    }
 
     #[test]
     fn parses_file_headers_gaps_line_numbers_and_syntax() {

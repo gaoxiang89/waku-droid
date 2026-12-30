@@ -12,8 +12,10 @@ use crate::ui::ActivationExt as _;
 
 mod download;
 mod drag_out;
+mod review_discard;
 
 pub(in crate::app) use drag_out::DragOutCandidate;
+pub(super) use review_discard::ReviewDiscard;
 
 actions!(
     waku_right_panel,
@@ -8862,6 +8864,7 @@ impl Waku {
                     .text_color(theme.danger)
                     .child(format!("-{}", file.deletions)),
             )
+            .children(self.review_discard_button(id_prefix, index, file, &theme, cx))
             .into_any_element()
     }
 
@@ -9523,6 +9526,13 @@ impl Waku {
                                     .text_color(status_color)
                                     .child(status),
                             )
+                            .children(self.review_discard_button(
+                                "review-diff-tree",
+                                file_index,
+                                file,
+                                &theme,
+                                cx,
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let focus =
                                     this.transcript_control_focus("right-panel-diff-tree", cx);
@@ -9768,12 +9778,7 @@ impl Waku {
                             },
                         )? {
                             waku_client::WorkspaceResult::ReviewDiff { data } => {
-                                Ok(crate::review_diff::parse_collected(
-                                    source,
-                                    &data.numstat,
-                                    &data.patch,
-                                    data.complete_context,
-                                ))
+                                Ok(crate::review_diff::parse_review(source, data))
                             }
                             _ => anyhow::bail!("the daemon returned an invalid diff response"),
                         }

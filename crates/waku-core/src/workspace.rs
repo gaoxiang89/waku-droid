@@ -298,6 +298,17 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         WorkspaceOperation::CollectReviewDiff { cwd, source } => WorkspaceResult::ReviewDiff {
             data: collect_review_diff(&cwd, source)?,
         },
+        WorkspaceOperation::DiscardReviewFile {
+            cwd,
+            source,
+            path,
+            from,
+            to,
+            remove_file,
+        } => {
+            discard_review_file(&cwd, source, &path, &from, &to, remove_file)?;
+            WorkspaceResult::Ack
+        }
         WorkspaceOperation::InspectGitGraph { cwd, limit } => WorkspaceResult::GitGraph {
             snapshot: crate::git_graph::inspect(&cwd, limit)?,
         },
@@ -988,10 +999,149 @@ fn collect_review_diff(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<R
     };
     Ok(ReviewDiffData {
         source,
+        from: range.from,
+        to: range.to,
         numstat,
         patch,
         complete_context,
     })
+}
+
+/// Validate the single, literal file the user saw, even if other files have
+/// changed since Review loaded. The snapshot includes untracked files, so
+/// checking the real index alone cannot establish what is on disk.
+fn discard_review_file(
+    cwd: &Path,
+    source: ReviewDiffSource,
+    path: &str,
+    from: &str,
+    to: &str,
+    remove_file: bool,
+) -> anyhow::Result<()> {
+    use crate::git_graph::is_commit_hash;
+
+    if matches!(
+        source,
+        ReviewDiffSource::Committed | ReviewDiffSource::Branch
+    ) {
+        bail!("cannot discard a historical comparison");
+    }
+    // A Git-quoted name or a lossy decoding might name a different file.
+    if !is_commit_hash(from)
+        || !is_commit_hash(to)
+        || path.contains(['"', '\\', '\u{fffd}'])
+        || path.chars().any(char::is_control)
+    {
+        bail!("invalid review file or snapshot");
+    }
+    let target = resolve_non_symlink_parents(cwd, Path::new(path))?;
+    if source != ReviewDiffSource::Unstaged
+        && resolve(cwd, "HEAD").as_deref().unwrap_or(EMPTY_TREE) != from
+    {
+        bail!("HEAD changed. Refresh Review and try again.");
+    }
+
+    // Raw diffs include both modes and full object ids. Using the same base
+    // to inspect the index lets us detect any staged version hidden by the
+    // combined worktree diff, including staged additions and deletions.
+    let raw_diff = |tip: &str| {
+        git(
+            cwd,
+            [
+                "--literal-pathspecs",
+                "diff",
+                "--raw",
+                "-z",
+                "--relative",
+                "--no-abbrev",
+                "--no-renames",
+                "--no-ext-diff",
+                from,
+                tip,
+                "--",
+                path,
+            ],
+        )
+    };
+    let expected = raw_diff(to)?;
+    let Some((header, name)) = expected.split_once('\0') else {
+        bail!("file is not in this review");
+    };
+    let fields = header.split(' ').collect::<Vec<_>>();
+    let [old_mode, new_mode, _, oid, _] = fields[..] else {
+        bail!("invalid review diff");
+    };
+    if name.strip_suffix('\0') != Some(path)
+        || !matches!(old_mode, ":000000" | ":100644" | ":100755")
+        || !matches!(new_mode, "000000" | "100644" | "100755")
+        || remove_file != (old_mode == ":000000")
+    {
+        bail!("can only discard one confirmed regular file");
+    }
+    let staged = raw_diff("--cached")?;
+    let index_matches = match source {
+        ReviewDiffSource::Unstaged => staged.is_empty(),
+        ReviewDiffSource::Staged => staged == expected,
+        ReviewDiffSource::Uncommitted => staged.is_empty() || staged == expected,
+        _ => unreachable!(),
+    };
+    if !index_matches {
+        bail!("the staged version differs. Review staged and unstaged changes separately.");
+    }
+    let untracked = remove_file && staged.is_empty();
+    if untracked {
+        let others = git(
+            cwd,
+            [
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                path,
+            ],
+        )?;
+        if others.strip_suffix('\0') != Some(path) {
+            bail!("file is no longer untracked. Refresh Review and try again.");
+        }
+    }
+
+    let unchanged = match fs::symlink_metadata(&target) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => new_mode == "000000",
+        Err(err) => return Err(err.into()),
+        Ok(meta) if meta.is_file() && new_mode != "000000" => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o100 != 0) != (new_mode == "100755")
+                    && git(cwd, ["config", "--bool", "--default=true", "core.filemode"])?.trim()
+                        == "true"
+                {
+                    bail!("file mode changed. Refresh Review and try again.");
+                }
+            }
+            git(cwd, ["hash-object", "--", path])?.trim() == oid
+        }
+        _ => false,
+    };
+    if !unchanged {
+        bail!("file differs from the reviewed version. Review unstaged changes first.");
+    }
+
+    if untracked {
+        // Never use a recursive git clean for a single file.
+        fs::remove_file(target)?;
+    } else {
+        let src = format!("--source={from}");
+        let mut args = vec!["--literal-pathspecs", "restore", &src, "--worktree"];
+        if source != ReviewDiffSource::Unstaged {
+            args.push("--staged");
+        }
+        args.extend(["--", path]);
+        git(cwd, args)?;
+    }
+    Ok(())
 }
 
 fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<DiffRange> {
@@ -1080,6 +1230,9 @@ fn diff_output(cwd: &Path, range: &DiffRange, modes: &[&str]) -> anyhow::Result<
             "-c",
             "core.quotePath=false",
             "diff",
+            "--relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-ext-diff",
             "--no-color",
         ])
@@ -1767,6 +1920,134 @@ mod tests {
         assert_eq!(numstat_summary(&uncommitted.numstat), (2, 3, 0));
         assert_eq!(numstat_summary(&branch.numstat), (2, 4, 1));
         fs::remove_dir_all(root).ok();
+    }
+
+    fn discard(
+        root: &Path,
+        review: &ReviewDiffData,
+        path: &str,
+        remove_file: bool,
+    ) -> anyhow::Result<()> {
+        let result = execute(WorkspaceOperation::DiscardReviewFile {
+            cwd: root.to_owned(),
+            source: review.source,
+            path: path.to_owned(),
+            from: review.from.clone(),
+            to: review.to.clone(),
+            remove_file,
+        })?;
+        assert!(matches!(result, WorkspaceResult::Ack));
+        Ok(())
+    }
+
+    #[test]
+    fn review_discard_protects_partially_staged_files() {
+        let root = repository();
+        let path = "src/lib.rs";
+        let file = root.join(path);
+        fs::write(&file, "staged").unwrap();
+        git_ok(&root, &["add", path]);
+        let staged = collect(&root, ReviewDiffSource::Staged);
+        fs::write(&file, "newer").unwrap();
+        let combined = collect(&root, ReviewDiffSource::Uncommitted);
+        assert!(discard(&root, &combined, path, false).is_err());
+        assert!(discard(&root, &staged, path, false).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "newer");
+
+        let unstaged = collect(&root, ReviewDiffSource::Unstaged);
+        discard(&root, &unstaged, path, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "staged");
+        assert_eq!(git(&root, ["show", ":src/lib.rs"]).unwrap(), "staged");
+        discard(&root, &staged, path, false).unwrap();
+        assert!(git(&root, ["status", "--porcelain"]).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_discard_is_literal_and_relative_to_the_workspace() {
+        let root = repository();
+        let cwd = root.join("src");
+        let name = "-new [1].bin";
+        fs::write(cwd.join(name), b"\0binary").unwrap();
+        fs::write(cwd.join("-new 1.bin"), "keep").unwrap();
+        fs::write(root.join(name), "outside").unwrap();
+        git_ok(&root, &["config", "diff.noprefix", "true"]);
+        let review = collect(&cwd, ReviewDiffSource::Uncommitted);
+        assert!(
+            review
+                .patch
+                .contains("diff --git a/-new [1].bin b/-new [1].bin")
+        );
+        assert!(discard(&cwd, &review, "../-new [1].bin", true).is_err());
+        assert!(discard(&cwd, &review, ".", true).is_err());
+        assert!(discard(&cwd, &review, name, false).is_err());
+        discard(&cwd, &review, name, true).unwrap();
+        assert!(!cwd.join(name).exists());
+        assert!(cwd.join("-new 1.bin").exists());
+        assert!(root.join(name).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_discard_refuses_stale_or_historical_changes() {
+        let root = repository();
+        let path = "src/lib.rs";
+        let file = root.join(path);
+        fs::write(&file, "first").unwrap();
+        let mut review = collect(&root, ReviewDiffSource::Uncommitted);
+        fs::write(&file, "later").unwrap();
+        assert!(discard(&root, &review, path, false).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "later");
+        fs::write(&file, "first").unwrap();
+        for source in [ReviewDiffSource::Branch, ReviewDiffSource::Committed] {
+            review.source = source;
+            assert!(discard(&root, &review, path, false).is_err());
+        }
+        review.source = ReviewDiffSource::Uncommitted;
+        fs::write(root.join("unrelated"), "keep").unwrap();
+        discard(&root, &review, path, false).unwrap();
+        assert!(root.join("unrelated").exists());
+        git_ok(&root, &["diff", "--exit-code", "HEAD", "--", path]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_discard_protects_recreated_files_and_restores_deletions() {
+        let root = repository();
+        let path = "src/lib.rs";
+        git_ok(&root, &["rm", path]);
+        let review = collect(&root, ReviewDiffSource::Staged);
+        fs::create_dir_all(root.join(path)).unwrap();
+        fs::write(root.join(path).join("child"), "keep").unwrap();
+        assert!(discard(&root, &review, path, false).is_err());
+        assert!(root.join(path).join("child").exists());
+        fs::remove_dir_all(root.join(path)).unwrap();
+        fs::write(root.join(path), "recreated").unwrap();
+        assert!(discard(&root, &review, path, false).is_err());
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "recreated");
+        fs::remove_file(root.join(path)).unwrap();
+        discard(&root, &review, path, false).unwrap();
+        assert!(root.join(path).is_file());
+        assert!(git(&root, ["status", "--porcelain"]).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_discard_removes_only_confirmed_staged_additions_without_head() {
+        let root = std::env::temp_dir().join(format!("waku-workspace-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("new"), "staged").unwrap();
+        git_ok(&root, &["add", "new"]);
+        let review = collect(&root, ReviewDiffSource::Staged);
+        assert!(discard(&root, &review, "new", false).is_err());
+        fs::write(root.join("new"), "newer").unwrap();
+        assert!(discard(&root, &review, "new", true).is_err());
+        fs::write(root.join("new"), "staged").unwrap();
+        discard(&root, &review, "new", true).unwrap();
+        assert!(!root.join("new").exists());
+        assert!(git(&root, ["status", "--porcelain"]).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

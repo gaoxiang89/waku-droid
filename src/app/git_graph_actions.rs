@@ -73,7 +73,7 @@ pub(super) struct GitGraphUi {
     name_input: Entity<TextInput>,
     message_input: Entity<TextInput>,
     pub(super) selection: TranscriptSelection,
-    pending: bool,
+    pub(super) pending: bool,
 }
 
 impl GitGraphUi {
@@ -145,6 +145,7 @@ pub(super) struct GitGraphDialog {
 }
 
 pub(super) enum GitGraphDialogKind {
+    DiscardReviewFile(right_panel::ReviewDiscard),
     Confirm {
         title: String,
         message: String,
@@ -176,7 +177,10 @@ impl GitGraphDialogKind {
     }
 
     fn danger(&self) -> bool {
-        matches!(self, Self::Confirm { .. } | Self::DeleteBranch { .. })
+        matches!(
+            self,
+            Self::Confirm { .. } | Self::DeleteBranch { .. } | Self::DiscardReviewFile(_)
+        )
     }
 }
 
@@ -1038,7 +1042,7 @@ impl Waku {
     /// enter/space keys run the same closure, and neither reaches the row
     /// that hosts the button.
     #[allow(clippy::too_many_arguments)]
-    fn git_graph_action_button(
+    pub(super) fn git_graph_action_button(
         &self,
         id: String,
         icon_path: Option<&'static str>,
@@ -1284,8 +1288,13 @@ impl Waku {
     }
 
     fn dismiss_git_graph_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.git_graph_ui.dialog.take().is_some() {
-            window.focus(&self.git_graph_focus, cx);
+        if let Some(dialog) = self.git_graph_ui.dialog.take() {
+            if matches!(dialog.kind, GitGraphDialogKind::DiscardReviewFile(_)) {
+                self.transcript_control_focus("right-panel-diff-tree", cx)
+                    .focus(window, cx);
+            } else {
+                window.focus(&self.git_graph_focus, cx);
+            }
             cx.notify();
         }
     }
@@ -1302,6 +1311,11 @@ impl Waku {
             .trim()
             .to_owned();
         let action = match &dialog.kind {
+            GitGraphDialogKind::DiscardReviewFile(discard) => {
+                self.discard_review_file(discard, cx);
+                cx.notify();
+                return;
+            }
             GitGraphDialogKind::Confirm { action, .. } => Some(action.clone()),
             GitGraphDialogKind::DeleteBranch { name } => Some(GitGraphAction::DeleteBranch {
                 name: name.clone(),
@@ -1350,6 +1364,12 @@ impl Waku {
             String,
             Option<String>,
         ) = match &dialog.kind {
+            GitGraphDialogKind::DiscardReviewFile(discard) => (
+                tr!("diff.undo_changes"),
+                Some(discard.message()),
+                tr!("diff.undo_changes"),
+                None,
+            ),
             GitGraphDialogKind::Confirm {
                 title,
                 message,

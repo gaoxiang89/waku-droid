@@ -939,6 +939,20 @@ diff.source_committed:
   en: Committed
 diff.source_branch:
   en: Branch
+diff.undo_changes:
+  en: Undo Changes
+diff.changes_undone:
+  en: "Undid changes to “%{name}”"
+diff.discard_unstaged:
+  en: "Undo unstaged changes to “%{name}”? Staged changes will be kept. Unstaged changes will be permanently lost."
+diff.discard_staged:
+  en: "Undo staged changes to “%{name}”? The working file and index will return to the last commit. Current changes will be permanently lost."
+diff.discard_uncommitted:
+  en: "Undo all uncommitted changes to “%{name}”? All changes, including staged changes, will be permanently lost."
+diff.discard_added:
+  en: "Undoing the addition of “%{name}” will permanently delete the file and remove it from the index if staged."
+diff.discard_dirty:
+  en: "Save your edits to “%{name}” and review the changes before undoing them."
 diff.loading:
   en: Loading changes…
 diff.preparing_review:
