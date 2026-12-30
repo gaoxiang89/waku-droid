@@ -430,6 +430,8 @@ files.zoom_in: 放大
 files.fit_image: 适应窗口
 files.image_unavailable: 无法显示此图片
 files.preview_markdown: 预览 Markdown
+files.preview_html: 预览 HTML
+files.refresh_html_preview: 刷新 HTML 预览
 files.edit_markdown_source: 编辑源码
 files.resize_tree: 调整文件树宽度
 files.refresh: 刷新文件

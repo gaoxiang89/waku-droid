@@ -409,8 +409,8 @@ mod host {
     use std::rc::Rc;
 
     use gpui::{
-        Bounds, CursorStyle, Modifiers, MouseButton, Pixels, PlatformNativeSurface, Point,
-        ScrollDelta,
+        BackgroundExecutor, Bounds, CursorStyle, ForegroundExecutor, Modifiers, MouseButton,
+        Pixels, PlatformNativeSurface, Point, ScrollDelta,
     };
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
@@ -418,12 +418,25 @@ mod host {
         CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
         DocumentTitleChangedEventHandler, FocusChangedEventHandler, MoveFocusRequestedEventHandler,
         NavigationCompletedEventHandler, NavigationStartingEventHandler,
-        NewWindowRequestedEventHandler, SourceChangedEventHandler, take_pwstr,
+        NewWindowRequestedEventHandler, SourceChangedEventHandler,
+        WebResourceRequestedEventHandler, take_pwstr,
     };
     use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, HWND, POINT, RECT};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
-    use super::PageLoad;
+    use super::{PREVIEW_ORIGIN, PageLoad, WebResourceProvider};
+
+    fn reason_phrase(status: i32) -> &'static str {
+        match status {
+            200 => "OK",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "OK",
+        }
+    }
 
     /// Entity updates the page pushes back into [`super::BrowserView`]. Each
     /// is called on the UI thread from a WebView2 event and hops through
@@ -435,6 +448,9 @@ mod host {
         pub open_url: Box<dyn Fn(String)>,
         pub cursor_changed: Box<dyn Fn()>,
         pub focus_changed: Box<dyn Fn()>,
+        pub web_resource: Option<WebResourceProvider>,
+        pub foreground: ForegroundExecutor,
+        pub background: BackgroundExecutor,
     }
 
     /// Delivers the finished host — or the reason there isn't one — exactly
@@ -880,6 +896,7 @@ mod host {
         callbacks: Callbacks,
         ready: Ready,
     ) {
+        let base_environment = environment.clone();
         let Ok(environment) = environment.cast::<ICoreWebView2Environment3>() else {
             deliver(
                 &ready,
@@ -893,7 +910,9 @@ mod host {
             move |result, composition| {
                 let outcome = result
                     .and_then(|()| composition.ok_or_else(|| E_FAIL.into()))
-                    .and_then(|composition| attach(parent, surface, composition, callbacks));
+                    .and_then(|composition| {
+                        attach(parent, surface, &base_environment, composition, callbacks)
+                    });
                 deliver(&ready, outcome.map_err(|error| error.to_string()));
                 Ok(())
             }
@@ -912,6 +931,7 @@ mod host {
     fn attach(
         parent: isize,
         surface: Rc<dyn PlatformNativeSurface>,
+        environment: &ICoreWebView2Environment,
         composition: ICoreWebView2CompositionController,
         callbacks: Callbacks,
     ) -> windows::core::Result<Rc<WebviewHost>> {
@@ -948,6 +968,9 @@ mod host {
             open_url,
             cursor_changed,
             focus_changed,
+            web_resource,
+            foreground,
+            background,
         } = callbacks;
         // The surface reconciles the two focus systems from `render`, so a
         // focus move that renders nothing on its own still has to ask for a
@@ -1018,6 +1041,71 @@ mod host {
             Ok(())
         }));
         unsafe { webview.add_NewWindowRequested(&new_window, &mut token) }?;
+
+        // Embedded HTML previews serve their page and relative assets from a
+        // virtual origin (backed by the workspace's daemon), so local and
+        // remote workspaces resolve relative URLs identically without opening
+        // local `file://` access or binding a loopback TCP port. WebView2
+        // callbacks run on the UI thread: only cheap COM calls happen here,
+        // and the potentially blocking daemon read runs on `background`.
+        if let Some(provider) = web_resource {
+            let filter = HSTRING::from(format!("{PREVIEW_ORIGIN}/*"));
+            unsafe {
+                webview
+                    .AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+            }?;
+            let environment = environment.clone();
+            let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let url = unsafe { args.Request() }.ok().and_then(|request| {
+                    let mut uri = PWSTR::null();
+                    unsafe { request.Uri(&mut uri) }
+                        .ok()
+                        .map(|()| take_pwstr(uri))
+                });
+                let Some(url) = url else {
+                    return Ok(());
+                };
+                let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+                    return Ok(());
+                };
+                let provider = provider.clone();
+                let environment = environment.clone();
+                let background = background.clone();
+                foreground
+                    .spawn(async move {
+                        let resource = background.spawn(async move { provider(&url) }).await;
+                        // Resumed on the foreground executor, i.e. the UI thread.
+                        let response =
+                            unsafe { SHCreateMemStream(Some(&resource.body)) }.and_then(|stream| {
+                                let headers = HSTRING::from(format!(
+                                    "Content-Type: {}\r\nCache-Control: no-store",
+                                    resource.content_type
+                                ));
+                                let reason = HSTRING::from(reason_phrase(resource.status));
+                                unsafe {
+                                    environment.CreateWebResourceResponse(
+                                        &stream,
+                                        resource.status,
+                                        &reason,
+                                        &headers,
+                                    )
+                                }
+                                .ok()
+                            });
+                        if let Some(response) = response {
+                            let _ = unsafe { args.SetResponse(&response) };
+                        }
+                        let _ = unsafe { deferral.Complete() };
+                    })
+                    .detach();
+                Ok(())
+            }));
+            let mut resource_token = 0i64;
+            unsafe { webview.add_WebResourceRequested(&handler, &mut resource_token) }?;
+        }
 
         let got_focus = FocusChangedEventHandler::create(Box::new({
             let focused = focused.clone();
@@ -1150,9 +1238,26 @@ impl Deferred {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) const PREVIEW_ORIGIN: &str = "https://waku-preview.local";
+
+#[cfg(target_os = "windows")]
+pub struct WebResource {
+    pub status: i32,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+#[cfg(target_os = "windows")]
+pub type WebResourceProvider = std::sync::Arc<dyn Fn(&str) -> WebResource + Send + Sync>;
+
 pub struct BrowserView {
     focus_handle: FocusHandle,
     address: Entity<TextInput>,
+    /// Preview mode: render only the page area, with no address bar toolbar.
+    chromeless: bool,
+    #[cfg(target_os = "windows")]
+    web_resource_provider: Option<WebResourceProvider>,
     host: Option<Rc<WebviewHost>>,
     /// Why the webview could not be created, shown in place of the page.
     host_error: Option<String>,
@@ -1191,6 +1296,30 @@ pub struct BrowserView {
 
 impl BrowserView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new_blank(window, cx);
+        this.build_webview(window, cx);
+        this
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn new_html_preview(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        provider: WebResourceProvider,
+    ) -> Self {
+        let mut this = Self::new_blank(window, cx);
+        this.chromeless = true;
+        this.web_resource_provider = Some(provider);
+        this.build_webview(window, cx);
+        this
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn reload_page(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+    }
+
+    fn new_blank(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| {
             TextInput::new(window, cx)
                 .select_all_on_focus_click()
@@ -1264,7 +1393,7 @@ impl BrowserView {
             }
         });
 
-        let mut this = Self {
+        let this = Self {
             focus_handle,
             address,
             host: None,
@@ -1284,9 +1413,11 @@ impl BrowserView {
             snapshot: None,
             snapshot_pending: false,
             snapshot_epoch: 0,
+            chromeless: false,
+            #[cfg(target_os = "windows")]
+            web_resource_provider: None,
             _subscriptions: vec![submit_subscription, focus_in_address, focus_out_surface],
         };
-        this.build_webview(window, cx);
         this
     }
 
@@ -1482,6 +1613,9 @@ impl BrowserView {
                 focus_changed: Box::new(move || {
                     on_focus.update(|_, cx| cx.notify());
                 }),
+                web_resource: self.web_resource_provider.clone(),
+                foreground: cx.foreground_executor().clone(),
+                background: cx.background_executor().clone(),
             },
             Box::new(move |outcome| {
                 on_ready.update(move |this, cx| this.webview_ready(outcome, cx));
@@ -2480,7 +2614,7 @@ impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
         self.reconcile_focus(window, cx);
-        if self.loading {
+        if self.loading && !self.chromeless {
             // `estimatedProgress` moves without any observable notification;
             // while a load is in flight the toolbar redraws with the frames.
             window.request_animation_frame();
@@ -2489,14 +2623,18 @@ impl Render for BrowserView {
         let body = if let Some(error) = self.host_error.clone() {
             self.render_host_error(error.into(), theme)
                 .into_any_element()
-        } else if self.navigation_requested {
+        } else if self.navigation_requested || self.chromeless {
             self.render_page_area(theme).into_any_element()
         } else {
             self.render_start_page(theme).into_any_element()
         };
 
         div()
-            .id("browser-surface")
+            .id(if self.chromeless {
+                "html-preview-surface"
+            } else {
+                "browser-surface"
+            })
             .track_focus(&self.focus_handle)
             .key_context("Browser")
             .on_action(cx.listener(|this, _: &BrowserBack, _, cx| this.go_back(cx)))
@@ -2516,7 +2654,9 @@ impl Render for BrowserView {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.render_toolbar(cx))
+            .when(!self.chromeless, |element| {
+                element.child(self.render_toolbar(cx))
+            })
             .child(body)
     }
 }

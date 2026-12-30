@@ -454,6 +454,8 @@ files.zoom_in: 拡大
 files.fit_image: ウィンドウに合わせる
 files.image_unavailable: この画像を表示できません
 files.preview_markdown: Markdown をプレビュー
+files.preview_html: HTML をプレビュー
+files.refresh_html_preview: HTML プレビューを更新
 files.edit_markdown_source: ソースを編集
 files.resize_tree: ファイルツリーの幅を変更
 files.refresh: ファイルを更新

@@ -427,6 +427,10 @@ pub(super) struct RightPanelFileEditor {
     pub(super) state: Entity<TextInput>,
     pub(super) image: Option<Arc<gpui::Image>>,
     pub(super) show_svg_source: bool,
+    #[cfg(target_os = "windows")]
+    pub(super) show_html_preview: bool,
+    #[cfg(target_os = "windows")]
+    pub(super) html_preview: Option<html_preview::HtmlFilePreview>,
     pub(super) disk_content: String,
     /// Encoding the file was loaded with; saves write the same encoding back.
     pub(super) encoding: waku_client::workspace::TextFileEncoding,
@@ -779,6 +783,8 @@ mod git_graph;
 mod git_graph_actions;
 mod header;
 mod hosts;
+#[cfg(target_os = "windows")]
+mod html_preview;
 mod image_viewer;
 mod markdown_images;
 mod notifications;

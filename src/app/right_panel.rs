@@ -4551,7 +4551,20 @@ impl Waku {
     /// settings page and overlay menus all funnel through here, so a webview
     /// can never linger over unrelated UI.
     pub(super) fn sync_browser_webviews(&mut self, cx: &mut Context<Self>) {
-        if self.right_panel_browsers.is_empty() {
+        #[cfg(target_os = "windows")]
+        let has_html_previews = self
+            .right_panel_file_editors
+            .values()
+            .any(|editor| editor.html_preview.is_some())
+            || self.right_panel_workspace_states.values().any(|state| {
+                state
+                    .file_editors
+                    .values()
+                    .any(|editor| editor.html_preview.is_some())
+            });
+        #[cfg(not(target_os = "windows"))]
+        let has_html_previews = false;
+        if self.right_panel_browsers.is_empty() && !has_html_previews {
             return;
         }
         // With the scene overlay compositing GPUI's deferred draws above
@@ -4561,11 +4574,11 @@ impl Waku {
         // A webview composites above the GPUI scene, so the panel's clip does
         // not apply to it: shown mid-slide it would hang over the transcript
         // at full width. Keep it down until the panel has finished moving.
-        let active_browser = if self.settings_page.is_none()
+        let panel_usable = self.settings_page.is_none()
             && !self.is_bottom_panel_maximized()
             && self.right_panel_visible
-            && self.right_panel_slide.is_none()
-        {
+            && self.right_panel_slide.is_none();
+        let active_browser = if panel_usable {
             self.active_right_panel_surface()
                 .and_then(RightPanelSurface::browser_id)
         } else {
@@ -4576,6 +4589,39 @@ impl Waku {
             browser.update(cx, |view, cx| {
                 view.sync_native_state(surface_visible, overlay_open, cx);
             });
+        }
+        // Embedded HTML previews live inside File surfaces and stashed
+        // workspace states; every one not currently on screen is hidden so
+        // its DirectComposition visual can never linger over other UI.
+        #[cfg(target_os = "windows")]
+        {
+            let active_file = if panel_usable {
+                self.active_right_panel_surface()
+                    .and_then(|surface| match surface {
+                        RightPanelSurface::File(path) => Some(path.as_str()),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            for (path, editor) in &self.right_panel_file_editors {
+                if let Some(preview) = &editor.html_preview {
+                    let surface_visible =
+                        active_file == Some(path.as_str()) && editor.show_html_preview;
+                    preview.view.update(cx, |view, cx| {
+                        view.sync_native_state(surface_visible, overlay_open, cx);
+                    });
+                }
+            }
+            for state in self.right_panel_workspace_states.values() {
+                for editor in state.file_editors.values() {
+                    if let Some(preview) = &editor.html_preview {
+                        preview.view.update(cx, |view, cx| {
+                            view.sync_native_state(false, overlay_open, cx);
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -6521,9 +6567,31 @@ impl Waku {
             && markdown_images::image_format_for_name(&relative_path)
                 == Some(gpui::ImageFormat::Svg);
         let is_markdown = file_highlighter_language(&relative_path) == "markdown";
-        let preview =
-            (is_markdown && self.state.markdown_preview) || (is_svg && !editor.show_svg_source);
-        let body = if let Some(image) = editor.image.clone().filter(|_| !editor.show_svg_source) {
+        #[cfg(target_os = "windows")]
+        let is_html = writable && html_preview::is_html_file(&relative_path);
+        #[cfg(not(target_os = "windows"))]
+        let is_html = false;
+        #[cfg(target_os = "windows")]
+        let html_preview_active = is_html && editor.show_html_preview;
+        #[cfg(not(target_os = "windows"))]
+        let html_preview_active = false;
+        let preview = html_preview_active
+            || (is_markdown && self.state.markdown_preview)
+            || (is_svg && !editor.show_svg_source);
+        let body = if html_preview_active {
+            #[cfg(target_os = "windows")]
+            let html = self.render_file_html_preview_body(&relative_path, window, cx);
+            #[cfg(not(target_os = "windows"))]
+            let html = self.render_file_editor_body(
+                &relative_path,
+                &editor_state,
+                panel_width,
+                writable,
+                window,
+                cx,
+            );
+            html
+        } else if let Some(image) = editor.image.clone().filter(|_| !editor.show_svg_source) {
             use gpui::StyledImage as _;
             div()
                 .flex_1()
@@ -6562,9 +6630,14 @@ impl Waku {
                 cx,
             )
         };
-        let preview_toggle = (is_markdown || is_svg).then(|| {
+        let preview_toggle = (is_markdown || is_svg || is_html).then(|| {
             let path = relative_path.clone();
             let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+                #[cfg(target_os = "windows")]
+                if is_html {
+                    this.toggle_html_preview(&path, cx);
+                    return;
+                }
                 if is_svg {
                     if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
                         editor.show_svg_source = !editor.show_svg_source;
@@ -6583,6 +6656,8 @@ impl Waku {
                 ("icons/pencil.svg", tr!("files.edit_markdown_source"))
             } else if is_svg {
                 ("icons/eye.svg", tr!("files.preview_image"))
+            } else if is_html {
+                ("icons/eye.svg", tr!("files.preview_html"))
             } else {
                 ("icons/eye.svg", tr!("files.preview_markdown"))
             };
@@ -6610,6 +6685,42 @@ impl Waku {
                 }))
         });
 
+        #[cfg(target_os = "windows")]
+        let html_refresh = (is_html && html_preview_active).then(|| {
+            let path = relative_path.clone();
+            let refresh = move |this: &mut Self, cx: &mut Context<Self>| {
+                this.refresh_html_preview(&path, cx);
+            };
+            let click = refresh.clone();
+            let focus = self.transcript_control_focus("file-html-preview-refresh", cx);
+            div()
+                .id("file-html-preview-refresh")
+                .track_focus(&focus)
+                .tab_index(0)
+                .size(px(26.0))
+                .rounded(px(7.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_default()
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .hover(|style| style.bg(theme.overlay))
+                .child(icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary))
+                .tooltip(|window, cx| {
+                    Tooltip::new(tr!("files.refresh_html_preview")).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        refresh(this, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+        });
+        #[cfg(not(target_os = "windows"))]
+        let html_refresh: Option<Div> = None;
+
         let editor = div()
             .flex_1()
             .min_h_0()
@@ -6636,7 +6747,8 @@ impl Waku {
                             .text_color(theme.text_secondary)
                             .child(relative_path.clone()),
                     )
-                    .children(preview_toggle),
+                    .children(preview_toggle)
+                    .children(html_refresh),
             )
             .child(body);
 
@@ -6679,6 +6791,10 @@ impl Waku {
                 show_svg_source: pending_goto.is_some()
                     && markdown_images::image_format_for_name(relative_path)
                         == Some(gpui::ImageFormat::Svg),
+                #[cfg(target_os = "windows")]
+                show_html_preview: false,
+                #[cfg(target_os = "windows")]
+                html_preview: None,
                 state: state.clone(),
                 disk_content: String::new(),
                 encoding: waku_client::workspace::TextFileEncoding::Utf8,

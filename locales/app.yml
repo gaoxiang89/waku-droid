@@ -884,6 +884,10 @@ files.image_unavailable:
   en: Unable to display this image
 files.preview_markdown:
   en: Preview markdown
+files.preview_html:
+  en: Preview HTML
+files.refresh_html_preview:
+  en: Refresh HTML preview
 files.edit_markdown_source:
   en: Edit source
 files.resize_tree:
