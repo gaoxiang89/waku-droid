@@ -1501,6 +1501,72 @@ fn encoding_label(encoding: waku_client::workspace::TextFileEncoding) -> &'stati
     }
 }
 
+/// Maximum bytes read into the editor for a read-only head or tail slice of a
+/// file exceeding the 8 MiB editable text limit.
+const LARGE_FILE_PREVIEW_BYTES: u64 = 256 * 1024;
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Decodes a bounded byte slice from the head or tail of an oversized file for
+/// read-only preview. Rejects binary slices (NUL in the first 8 KiB) and trims
+/// incomplete UTF-8 sequences at the sliced boundary.
+fn decode_large_file_slice(
+    bytes: &[u8],
+    slice: LargeFileSlice,
+    offset: u64,
+) -> Result<String, String> {
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Err(tr!("files.large_file_binary"));
+    }
+    let trimmed = match slice {
+        LargeFileSlice::Head => {
+            // Trim up to 3 trailing bytes if they form an incomplete UTF-8 char.
+            let mut end = bytes.len();
+            if end > 0 {
+                let scan_start = end.saturating_sub(4);
+                if let Err(err) = std::str::from_utf8(&bytes[scan_start..end])
+                    && err.error_len().is_none()
+                {
+                    end = scan_start + err.valid_up_to();
+                }
+            }
+            &bytes[..end]
+        }
+        LargeFileSlice::Tail => {
+            let mut start = 0;
+            // Skip up to 3 leading UTF-8 continuation bytes (`10xxxxxx`).
+            while start < bytes.len() && start < 3 && (bytes[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            let slice_bytes = &bytes[start..];
+            // When slicing mid-file, skip the partial first line if a newline
+            // appears near the start so the tail begins on a clean line.
+            if offset > 0
+                && let Some(pos) = slice_bytes.iter().take(4096).position(|&b| b == b'\n')
+            {
+                &slice_bytes[pos + 1..]
+            } else {
+                slice_bytes
+            }
+        }
+    };
+    Ok(String::from_utf8_lossy(trimmed).into_owned())
+}
+
 enum PanelFile {
     Text(
         String,
@@ -1510,7 +1576,10 @@ enum PanelFile {
     Image(Arc<gpui::Image>),
     #[cfg(target_os = "windows")]
     Pdf,
-    Error(String),
+    Error {
+        message: String,
+        too_large: bool,
+    },
 }
 
 /// SVG stays editable. All other image formats bypass the text reader.
@@ -1535,7 +1604,10 @@ fn read_right_panel_file(
             markdown_images::MAX_IMAGE_BYTES,
         ) {
             Ok(bytes) => PanelFile::Image(Arc::new(gpui::Image::from_bytes(format, bytes))),
-            Err(error) => PanelFile::Error(format!("{}\n{error}", tr!("files.image_unavailable"))),
+            Err(error) => PanelFile::Error {
+                message: format!("{}\n{error}", tr!("files.image_unavailable")),
+                too_large: false,
+            },
         };
     }
     match workspace.request(waku_client::WorkspaceOperation::ReadTextFile {
@@ -1548,11 +1620,21 @@ fn read_right_panel_file(
             .then(|| svg_preview(&content));
             PanelFile::Text(content, image, encoding)
         }
-        Ok(_) => PanelFile::Error(tr!(
-            "files.unable_to_edit",
-            error = "the daemon returned an invalid file response"
-        )),
-        Err(error) => PanelFile::Error(tr!("files.unable_to_edit", error = error.to_string())),
+        Ok(_) => PanelFile::Error {
+            message: tr!(
+                "files.unable_to_edit",
+                error = "the daemon returned an invalid file response"
+            ),
+            too_large: false,
+        },
+        Err(error) => {
+            let raw = error.to_string();
+            let too_large = raw.contains("is too large to open in the editor");
+            PanelFile::Error {
+                message: tr!("files.unable_to_edit", error = raw),
+                too_large,
+            }
+        }
     }
 }
 
@@ -3366,6 +3448,35 @@ mod tests {
     }
 
     #[test]
+    fn large_file_slice_handles_utf8_boundaries_tail_lines_and_binary() {
+        // Head trims an incomplete trailing multi-byte UTF-8 character (`中` = E4 B8 AD).
+        let head = b"hello \xe4\xb8";
+        assert_eq!(
+            decode_large_file_slice(head, LargeFileSlice::Head, 0).unwrap(),
+            "hello "
+        );
+
+        // Tail skips leading UTF-8 continuation bytes and the partial first line when offset > 0.
+        let tail = b"\xb8\xadpartial\nline2\nline3";
+        assert_eq!(
+            decode_large_file_slice(tail, LargeFileSlice::Tail, 1024).unwrap(),
+            "line2\nline3"
+        );
+        // When offset == 0 (whole file fits in slice), keep the first line intact.
+        assert_eq!(
+            decode_large_file_slice(b"line1\nline2", LargeFileSlice::Tail, 0).unwrap(),
+            "line1\nline2"
+        );
+
+        // Binary slice with NUL byte is rejected cleanly.
+        assert!(decode_large_file_slice(b"abc\0def", LargeFileSlice::Head, 0).is_err());
+
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(256 * 1024), "256 KB");
+        assert_eq!(format_byte_size(12 * 1024 * 1024), "12.0 MB");
+    }
+
+    #[test]
     fn tab_scroll_fades_only_show_toward_hidden_content() {
         assert_eq!(
             tab_scroll_fade_visibility(px(0.0), px(120.0)),
@@ -3810,6 +3921,7 @@ impl Waku {
             files_selected_path: self.right_panel_files_selected_path.take(),
             file_tree_width: self.right_panel_file_tree_width,
             file_editors: std::mem::take(&mut self.right_panel_file_editors),
+            office_previews: std::mem::take(&mut self.office_previews),
             diff_source: self.right_panel_diff_source,
             diff_snapshot: self.right_panel_diff_snapshot.take(),
             diff_selected_file: self.right_panel_diff_selected_file.take(),
@@ -3833,6 +3945,7 @@ impl Waku {
         self.right_panel_files_selected_path = state.files_selected_path;
         self.right_panel_file_tree_width = state.file_tree_width;
         self.right_panel_file_editors = state.file_editors;
+        self.office_previews = state.office_previews;
         // A rename or delete/upload confirm belongs to the tree it was opened
         // on; switching sessions abandons it rather than retargeting the wrong
         // row or workspace.
@@ -4065,7 +4178,7 @@ impl Waku {
                     self.right_panel_surfaces[active] = requested;
                     self.reveal_right_panel_tab(active);
                 }
-                self.prune_unused_right_panel_file_editors();
+                self.prune_unused_right_panel_file_editors(cx);
                 self.set_right_panel_visible(true, cx);
                 cx.notify();
             }
@@ -4073,10 +4186,10 @@ impl Waku {
         }
     }
 
-    /// Drops file editors (and any embedded WebView2 previews or large image
-    /// buffers they hold) once no open tab in the active workspace refers to
-    /// their path.
-    pub(super) fn prune_unused_right_panel_file_editors(&mut self) {
+    /// Drops file editors and cached Office previews (and any embedded WebView2
+    /// previews or large image/spreadsheet buffers they hold) once no open tab
+    /// in the active workspace refers to their path.
+    pub(super) fn prune_unused_right_panel_file_editors(&mut self, cx: &mut Context<Self>) {
         let mut retained = HashSet::new();
         for surface in &self.right_panel_surfaces {
             match surface {
@@ -4094,6 +4207,15 @@ impl Waku {
         let retained: HashSet<String> = retained.into_iter().map(str::to_owned).collect();
         self.right_panel_file_editors
             .retain(|path, _| retained.contains(path));
+        let stale_office: Vec<String> = self
+            .office_previews
+            .keys()
+            .filter(|path| !retained.contains(*path))
+            .cloned()
+            .collect();
+        for path in stale_office {
+            self.remove_office_preview(&path, cx);
+        }
     }
 
     fn close_right_panel_surface(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4113,7 +4235,7 @@ impl Waku {
             self.right_panel_browsers.remove(&browser_id);
         }
         self.right_panel_surfaces.remove(index);
-        self.prune_unused_right_panel_file_editors();
+        self.prune_unused_right_panel_file_editors(cx);
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
             None
         } else {
@@ -4670,8 +4792,8 @@ impl Waku {
             };
             for (path, editor) in &self.right_panel_file_editors {
                 if let Some(preview) = &editor.html_preview {
-                    let surface_visible =
-                        active_file.as_deref() == Some(path.as_str()) && editor.show_html_preview;
+                    let surface_visible = active_file.as_deref() == Some(path.as_str())
+                        && (editor.show_html_preview || editor.split_preview);
                     preview.view.update(cx, |view, cx| {
                         view.sync_native_state(surface_visible, overlay_open, cx);
                     });
@@ -6616,6 +6738,7 @@ impl Waku {
         &self,
         relative_path: &str,
         message: &str,
+        too_large: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
@@ -6628,6 +6751,58 @@ impl Waku {
             self.selected_workspace_path()
                 .map(|root| root.join(relative_path))
         }).flatten();
+        let preview_head_button = too_large.then(|| {
+            let path = relative_path.to_owned();
+            let focus = self.transcript_control_focus("file-error-preview-head", cx);
+            div()
+                .id("file-error-preview-head")
+                .track_focus(&focus)
+                .tab_index(0)
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .bg(theme.inverse)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_default()
+                .text_size(sp(12.0))
+                .text_color(theme.on_inverse)
+                .hover(|s| s.opacity(0.9))
+                .focus_visible(|s| s.border_1().border_color(theme.accent))
+                .child(icon("icons/eye.svg", 12.0, theme.on_inverse))
+                .child(tr!("files.large_file_preview_head"))
+                .on_activation(cx, move |this, _, cx| {
+                    this.load_large_file_preview(path.clone(), LargeFileSlice::Head, cx);
+                })
+        });
+        let preview_tail_button = too_large.then(|| {
+            let path = relative_path.to_owned();
+            let focus = self.transcript_control_focus("file-error-preview-tail", cx);
+            div()
+                .id("file-error-preview-tail")
+                .track_focus(&focus)
+                .tab_index(0)
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .bg(theme.overlay)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_default()
+                .text_size(sp(12.0))
+                .text_color(theme.text)
+                .hover(|s| s.bg(theme.overlay_strong))
+                .focus_visible(|s| s.border_color(theme.accent))
+                .child(icon("icons/eye.svg", 12.0, theme.text_secondary))
+                .child(tr!("files.large_file_preview_tail"))
+                .on_activation(cx, move |this, _, cx| {
+                    this.load_large_file_preview(path.clone(), LargeFileSlice::Tail, cx);
+                })
+        });
         let open_button = local_path.map(|abs_path| {
             let focus = self.transcript_control_focus("file-error-open-external", cx);
             div()
@@ -6713,6 +6888,8 @@ impl Waku {
                 } else {
                     if let Some(editor) = this.right_panel_file_editors.get_mut(&retry_path) {
                         editor.error = None;
+                        editor.error_too_large = false;
+                        editor.large_file_preview = None;
                     }
                     this.read_right_panel_file_into_editor(retry_path.clone(), cx);
                     cx.notify();
@@ -6730,7 +6907,7 @@ impl Waku {
             .p(px(24.0))
             .child(
                 div()
-                    .max_w(px(440.0))
+                    .max_w(px(460.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -6762,11 +6939,180 @@ impl Waku {
                             .flex_wrap()
                             .justify_center()
                             .gap(px(8.0))
+                            .children(preview_head_button)
+                            .children(preview_tail_button)
                             .children(open_button)
                             .child(download_button)
                             .child(retry_button),
                     ),
             )
+    }
+
+    fn load_large_file_preview(
+        &mut self,
+        relative_path: String,
+        slice: LargeFileSlice,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project_path) = self
+            .selected_workspace_path()
+            .map(std::path::Path::to_path_buf)
+        else {
+            return;
+        };
+        let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) else {
+            return;
+        };
+        if editor.reading {
+            return;
+        }
+        editor.reading = true;
+        editor.read_epoch += 1;
+        let epoch = editor.read_epoch;
+        let editor_id = editor.state.entity_id();
+        let workspace = waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone());
+        cx.notify();
+
+        cx.spawn(async move |waku, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let project_path = project_path.clone();
+                    let relative_path = relative_path.clone();
+                    async move {
+                        let (offset, bytes, total_bytes) = match slice {
+                            LargeFileSlice::Head => {
+                                let resp = workspace.request(
+                                    waku_client::WorkspaceOperation::ReadFileChunk {
+                                        root: project_path,
+                                        relative_path: PathBuf::from(&relative_path),
+                                        offset: 0,
+                                        length: LARGE_FILE_PREVIEW_BYTES,
+                                    },
+                                )?;
+                                let waku_client::WorkspaceResult::FileChunk {
+                                    bytes,
+                                    total_bytes,
+                                } = resp
+                                else {
+                                    anyhow::bail!("the daemon returned an invalid file response");
+                                };
+                                let decoded = base64::engine::general_purpose::STANDARD
+                                    .decode(bytes.trim())?;
+                                (0u64, decoded, total_bytes)
+                            }
+                            LargeFileSlice::Tail => {
+                                let probe = workspace.request(
+                                    waku_client::WorkspaceOperation::ReadFileChunk {
+                                        root: project_path.clone(),
+                                        relative_path: PathBuf::from(&relative_path),
+                                        offset: 0,
+                                        length: 1,
+                                    },
+                                )?;
+                                let waku_client::WorkspaceResult::FileChunk { total_bytes, .. } =
+                                    probe
+                                else {
+                                    anyhow::bail!("the daemon returned an invalid file response");
+                                };
+                                let offset = total_bytes.saturating_sub(LARGE_FILE_PREVIEW_BYTES);
+                                let resp = workspace.request(
+                                    waku_client::WorkspaceOperation::ReadFileChunk {
+                                        root: project_path,
+                                        relative_path: PathBuf::from(&relative_path),
+                                        offset,
+                                        length: LARGE_FILE_PREVIEW_BYTES,
+                                    },
+                                )?;
+                                let waku_client::WorkspaceResult::FileChunk {
+                                    bytes,
+                                    total_bytes,
+                                } = resp
+                                else {
+                                    anyhow::bail!("the daemon returned an invalid file response");
+                                };
+                                let decoded = base64::engine::general_purpose::STANDARD
+                                    .decode(bytes.trim())?;
+                                (offset, decoded, total_bytes)
+                            }
+                        };
+                        let shown_bytes = bytes.len();
+                        let text = decode_large_file_slice(&bytes, slice, offset)
+                            .map_err(anyhow::Error::msg)?;
+                        Ok::<_, anyhow::Error>((text, shown_bytes, total_bytes))
+                    }
+                })
+                .await;
+            waku.update(cx, |waku, cx| {
+                let same_project = waku
+                    .selected_workspace_path()
+                    .is_some_and(|path| path == project_path);
+                let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path) else {
+                    return;
+                };
+                if editor.state.entity_id() != editor_id || editor.read_epoch != epoch {
+                    return;
+                }
+                editor.reading = false;
+                if !same_project {
+                    return;
+                }
+                match result {
+                    Ok((text, shown_bytes, total_bytes)) => {
+                        editor.error = None;
+                        editor.error_too_large = false;
+                        editor.writable = false;
+                        editor.dirty = false;
+                        editor.disk_content = text.clone();
+                        editor.large_file_preview = Some(LargeFilePreview {
+                            slice,
+                            shown_bytes,
+                            total_bytes,
+                        });
+                        editor.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                        let state = editor.state.clone();
+                        state.update(cx, |state, cx| {
+                            state.set_read_only(true);
+                            state.set_content(text, cx);
+                        });
+                        waku.refresh_file_search_for_edit(&relative_path, cx);
+                    }
+                    Err(error) => {
+                        editor.error = Some(error.to_string());
+                        editor.error_too_large = false;
+                        editor.large_file_preview = None;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ensure_inline_image_viewer(
+        &mut self,
+        relative_path: &str,
+        image: Arc<gpui::Image>,
+        default_checkerboard: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<image_viewer::ImageViewer> {
+        if let Some(viewer) = self
+            .right_panel_file_editors
+            .get(relative_path)
+            .and_then(|editor| editor.image_view.clone())
+        {
+            return viewer;
+        }
+        let owner = cx.entity().downgrade();
+        let source = gpui::ImageSource::from(image);
+        let viewer = cx.new(|cx| {
+            image_viewer::ImageViewer::new_inline(owner, source, default_checkerboard, cx)
+        });
+        if let Some(editor) = self.right_panel_file_editors.get_mut(relative_path) {
+            editor.image_view = Some(viewer.clone());
+        }
+        viewer
     }
 
     fn render_right_panel_file(
@@ -6778,7 +7124,7 @@ impl Waku {
     ) -> Div {
         let theme = Theme::current(cx);
         if office::supports(&relative_path) {
-            return self.render_office_preview(relative_path, panel_width, cx);
+            return self.render_office_preview(relative_path, panel_width, window, cx);
         }
         let (editor_state, writable, _) =
             self.ensure_right_panel_file_editor(&relative_path, window, cx);
@@ -6796,20 +7142,25 @@ impl Waku {
         let is_pdf = html_preview::is_pdf_file(&relative_path);
         #[cfg(not(target_os = "windows"))]
         let is_pdf = false;
+        let supports_split = writable && (is_markdown || is_svg || is_html || is_table);
 
         let (
+            split_preview,
             html_preview_active,
             table_preview_active,
             show_svg_source,
             image,
             error,
+            error_too_large,
             encoding,
             html_can_go_back,
             html_away_from_entry,
         ) = {
             let editor = &self.right_panel_file_editors[&relative_path];
+            let split_preview = supports_split && editor.split_preview;
             #[cfg(target_os = "windows")]
-            let html_preview_active = is_pdf || (is_html && editor.show_html_preview);
+            let html_preview_active =
+                is_pdf || (is_html && (editor.show_html_preview || split_preview));
             #[cfg(not(target_os = "windows"))]
             let html_preview_active = false;
             #[cfg(target_os = "windows")]
@@ -6827,23 +7178,94 @@ impl Waku {
             #[cfg(not(target_os = "windows"))]
             let (html_can_go_back, html_away_from_entry) = (false, false);
             (
+                split_preview,
                 html_preview_active,
                 is_table && editor.show_table_preview,
                 editor.show_svg_source,
                 editor.image.clone(),
                 editor.error.clone(),
+                editor.error_too_large,
                 editor.encoding,
                 html_can_go_back,
                 html_away_from_entry,
             )
         };
-        let preview = html_preview_active
-            || table_preview_active
-            || (is_markdown && self.state.markdown_preview)
-            || (is_svg && !show_svg_source);
-        let body = if html_preview_active {
+        let preview = !split_preview
+            && (html_preview_active
+                || table_preview_active
+                || (is_markdown && self.state.markdown_preview)
+                || (is_svg && !show_svg_source));
+        let body = if split_preview {
+            let half_width = (panel_width * 0.5).max(200.0);
+            let left_editor = self.render_file_editor_body(
+                &relative_path,
+                &editor_state,
+                half_width,
+                writable,
+                window,
+                cx,
+            );
+            let right_preview = if is_html {
+                #[cfg(target_os = "windows")]
+                let html = self.render_file_html_preview_body(
+                    &relative_path,
+                    half_width,
+                    false,
+                    window,
+                    cx,
+                );
+                #[cfg(not(target_os = "windows"))]
+                let html = div();
+                html
+            } else if is_svg {
+                let img = image
+                    .unwrap_or_else(|| svg_preview(editor_state.read(cx).content()));
+                let viewer = self.ensure_inline_image_viewer(&relative_path, img, true, cx);
+                div().flex_1().min_h_0().min_w_0().child(viewer)
+            } else if is_table {
+                self.render_delimited_table_preview(
+                    &relative_path,
+                    &editor_state,
+                    half_width,
+                    false,
+                    window,
+                    cx,
+                )
+            } else {
+                self.render_file_markdown_preview(
+                    &relative_path,
+                    &editor_state,
+                    half_width,
+                    false,
+                    window,
+                    cx,
+                )
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .child(left_editor),
+                )
+                .child(div().flex_1().min_h_0().min_w_0().flex().child(right_preview))
+        } else if html_preview_active {
             #[cfg(target_os = "windows")]
-            let html = self.render_file_html_preview_body(&relative_path, window, cx);
+            let html = self.render_file_html_preview_body(
+                &relative_path,
+                panel_width,
+                is_html,
+                window,
+                cx,
+            );
             #[cfg(not(target_os = "windows"))]
             let html = self.render_file_editor_body(
                 &relative_path,
@@ -6855,33 +7277,25 @@ impl Waku {
             );
             html
         } else if let Some(error) = error {
-            self.render_file_error_placeholder(&relative_path, &error, cx)
+            self.render_file_error_placeholder(&relative_path, &error, error_too_large, cx)
         } else if let Some(image) = image.filter(|_| !show_svg_source) {
-            let existing_viewer = self
-                .right_panel_file_editors
-                .get(&relative_path)
-                .and_then(|editor| editor.image_view.clone());
-            let viewer = if let Some(viewer) = existing_viewer {
-                viewer
-            } else {
-                let owner = cx.entity().downgrade();
-                let source = gpui::ImageSource::from(image);
-                let viewer = cx.new(|cx| {
-                    image_viewer::ImageViewer::new_inline(owner, source, is_svg, cx)
-                });
-                if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
-                    editor.image_view = Some(viewer.clone());
-                }
-                viewer
-            };
+            let viewer = self.ensure_inline_image_viewer(&relative_path, image, is_svg, cx);
             div().flex_1().min_h_0().min_w_0().child(viewer)
         } else if table_preview_active {
-            self.render_delimited_table_preview(&relative_path, &editor_state, panel_width, cx)
+            self.render_delimited_table_preview(
+                &relative_path,
+                &editor_state,
+                panel_width,
+                true,
+                window,
+                cx,
+            )
         } else if is_markdown && preview {
             self.render_file_markdown_preview(
                 &relative_path,
                 &editor_state,
                 panel_width,
+                true,
                 window,
                 cx,
             )
@@ -6898,14 +7312,19 @@ impl Waku {
         let preview_toggle = (is_markdown || is_svg || is_html || is_table).then(|| {
             let path = relative_path.clone();
             let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+                if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
+                    editor.split_preview = false;
+                }
                 #[cfg(target_os = "windows")]
                 if is_html {
                     this.toggle_html_preview(&path, cx);
+                    this.refresh_file_search_for_preview_toggle(cx);
                     return;
                 }
                 if is_table {
                     if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
                         editor.show_table_preview = !editor.show_table_preview;
+                        this.refresh_file_search_for_preview_toggle(cx);
                         cx.notify();
                     }
                     return;
@@ -6921,6 +7340,7 @@ impl Waku {
                                 viewer.update(cx, |v, cx| v.set_source(source, cx));
                             }
                         }
+                        this.refresh_file_search_for_preview_toggle(cx);
                         cx.notify();
                     }
                 } else {
@@ -6962,6 +7382,61 @@ impl Waku {
                         cx.stop_propagation();
                     }
                 }))
+        });
+
+        let split_toggle = supports_split.then(|| {
+            let path = relative_path.clone();
+            let focus = self.transcript_control_focus("file-split-preview-toggle", cx);
+            div()
+                .id("file-split-preview-toggle")
+                .track_focus(&focus)
+                .tab_index(0)
+                .size(px(26.0))
+                .rounded(px(7.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_default()
+                .when(split_preview, |s| s.bg(theme.overlay_strong))
+                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .hover(|style| style.bg(theme.overlay))
+                .child(icon(
+                    "icons/split.svg",
+                    12.0,
+                    if split_preview {
+                        theme.text
+                    } else {
+                        theme.text_tertiary
+                    },
+                ))
+                .tooltip(|window, cx| Tooltip::new(tr!("files.split_preview")).build(window, cx))
+                .on_activation(cx, move |this, _, cx| {
+                    let mut entering_split = false;
+                    if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
+                        editor.split_preview = !editor.split_preview;
+                        entering_split = editor.split_preview;
+                        if entering_split && is_svg {
+                            let img = svg_preview(editor.state.read(cx).content());
+                            editor.image = Some(img.clone());
+                            if let Some(viewer) = &editor.image_view {
+                                let source = gpui::ImageSource::from(img);
+                                viewer.update(cx, |v, cx| v.set_source(source, cx));
+                            }
+                        }
+                    }
+                    if entering_split {
+                        if this.right_panel_width < 760.0 {
+                            this.right_panel_width = 760.0;
+                        }
+                        #[cfg(target_os = "windows")]
+                        if is_html {
+                            this.sync_html_preview_document(&path, cx);
+                        }
+                    }
+                    this.refresh_file_search_for_preview_toggle(cx);
+                    cx.notify();
+                })
         });
 
         #[cfg(target_os = "windows")]
@@ -7117,6 +7592,7 @@ impl Waku {
                     .children(encoding_badge)
                     .children(html_back)
                     .children(html_home)
+                    .children(split_toggle)
                     .children(preview_toggle)
                     .children(html_refresh)
                     .children(html_devtools),
@@ -7158,17 +7634,25 @@ impl Waku {
         self.right_panel_file_editors.insert(
             relative_path.to_owned(),
             RightPanelFileEditor {
+                scroll_handle: ScrollHandle::new(),
+                scrollbar: ScrollbarState::new(),
+                markdown_preview: None,
+                csv_preview: None,
                 image: None,
                 image_view: None,
                 show_svg_source: pending_goto.is_some()
                     && markdown_images::image_format_for_name(relative_path)
                         == Some(gpui::ImageFormat::Svg),
                 show_table_preview: false,
+                split_preview: false,
+                live_preview_epoch: 0,
                 #[cfg(target_os = "windows")]
                 show_html_preview: html_preview::is_pdf_file(relative_path),
                 #[cfg(target_os = "windows")]
                 html_preview: None,
                 error: None,
+                error_too_large: false,
+                large_file_preview: None,
                 state: state.clone(),
                 disk_content: String::new(),
                 encoding: waku_client::workspace::TextFileEncoding::Utf8,
@@ -7192,6 +7676,7 @@ impl Waku {
                     return;
                 }
                 let value = state.read(cx).content().to_owned();
+                let mut debounce_live: Option<u64> = None;
                 if let Some(editor) = this
                     .right_panel_file_editors
                     .get_mut(subscribed_path.as_str())
@@ -7201,6 +7686,61 @@ impl Waku {
                         editor.dirty = dirty;
                         cx.notify();
                     }
+                    if editor.split_preview {
+                        let is_svg = markdown_images::image_format_for_name(&subscribed_path)
+                            == Some(gpui::ImageFormat::Svg);
+                        #[cfg(target_os = "windows")]
+                        let is_html = html_preview::is_html_file(&subscribed_path);
+                        #[cfg(not(target_os = "windows"))]
+                        let is_html = false;
+                        if is_svg || is_html {
+                            editor.live_preview_epoch = editor.live_preview_epoch.wrapping_add(1);
+                            debounce_live = Some(editor.live_preview_epoch);
+                        } else {
+                            // Markdown and CSV split previews read content_shared on render.
+                            cx.notify();
+                        }
+                    }
+                }
+                if let Some(epoch) = debounce_live {
+                    let path = subscribed_path.clone();
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(180))
+                            .await;
+                        weak.update(cx, |this, cx| {
+                            let is_svg = markdown_images::image_format_for_name(&path)
+                                == Some(gpui::ImageFormat::Svg);
+                            #[cfg(target_os = "windows")]
+                            let mut sync_html = false;
+                            if let Some(editor) = this.right_panel_file_editors.get_mut(&path)
+                                && editor.split_preview
+                                && editor.live_preview_epoch == epoch
+                            {
+                                if is_svg {
+                                    let img = svg_preview(editor.state.read(cx).content());
+                                    editor.image = Some(img.clone());
+                                    if let Some(viewer) = &editor.image_view {
+                                        let source = gpui::ImageSource::from(img);
+                                        viewer.update(cx, |v, cx| v.set_source(source, cx));
+                                    }
+                                    cx.notify();
+                                }
+                                #[cfg(target_os = "windows")]
+                                if html_preview::is_html_file(&path)
+                                    && editor.html_preview.is_some()
+                                {
+                                    sync_html = true;
+                                }
+                            }
+                            #[cfg(target_os = "windows")]
+                            if sync_html {
+                                this.sync_html_preview_document(&path, cx);
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
                 }
                 // Any content change — typing, a replace, a reload from disk —
                 // moves the text out from under an open find's match list.
@@ -7287,14 +7827,17 @@ impl Waku {
                     }
                     return;
                 }
-                let (content, writable, image, encoding, error) = match read {
-                    PanelFile::Text(text, image, encoding) => (text, true, image, encoding, None),
+                let (content, writable, image, encoding, error, error_too_large) = match read {
+                    PanelFile::Text(text, image, encoding) => {
+                        (text, true, image, encoding, None, false)
+                    }
                     PanelFile::Image(image) => (
                         String::new(),
                         false,
                         Some(image),
                         waku_client::workspace::TextFileEncoding::Utf8,
                         None,
+                        false,
                     ),
                     #[cfg(target_os = "windows")]
                     PanelFile::Pdf => (
@@ -7303,13 +7846,15 @@ impl Waku {
                         None,
                         waku_client::workspace::TextFileEncoding::Utf8,
                         None,
+                        false,
                     ),
-                    PanelFile::Error(message) => (
+                    PanelFile::Error { message, too_large } => (
                         String::new(),
                         false,
                         None,
                         waku_client::workspace::TextFileEncoding::Utf8,
                         Some(message),
+                        too_large,
                     ),
                 };
                 let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path) else {
@@ -7326,10 +7871,16 @@ impl Waku {
                 if editor.dirty {
                     return;
                 }
+                // Preserve an explicit large-file head/tail slice preview when
+                // a background clean-reload re-encounters the 8 MiB limit.
+                if error_too_large && editor.large_file_preview.is_some() {
+                    return;
+                }
                 if editor.disk_content == content
                     && editor.encoding == encoding
                     && editor.writable == writable
                     && editor.error == error
+                    && editor.error_too_large == error_too_large
                     && editor.image.as_ref().map(|i| i.id()) == image.as_ref().map(|i| i.id())
                 {
                     return;
@@ -7343,6 +7894,8 @@ impl Waku {
                 }
                 editor.image = image;
                 editor.error = error;
+                editor.error_too_large = error_too_large;
+                editor.large_file_preview = None;
                 editor.disk_content = content.clone();
                 editor.encoding = encoding;
                 editor.writable = writable;
@@ -7351,7 +7904,8 @@ impl Waku {
                 let pending_goto = editor.pending_goto;
                 let state = editor.state.clone();
                 #[cfg(target_os = "windows")]
-                let should_sync_html = editor.show_html_preview && editor.html_preview.is_some();
+                let should_sync_html = (editor.show_html_preview || editor.split_preview)
+                    && editor.html_preview.is_some();
                 state.update(cx, |state, cx| {
                     state.set_read_only(!writable);
                     state.set_content(content, cx);
@@ -7441,7 +7995,101 @@ impl Waku {
             heights.iter().fold(Pixels::ZERO, |total, h| total + *h)
         };
 
-        let viewport = self.right_panel_editor_scroll_handle.clone();
+        let (scroll_handle, scrollbar, large_file_preview) = {
+            let editor = &self.right_panel_file_editors[relative_path];
+            (
+                editor.scroll_handle.clone(),
+                editor.scrollbar.clone(),
+                editor.large_file_preview,
+            )
+        };
+        let large_file_banner = large_file_preview.map(|info| {
+            let shown_kb = (info.shown_bytes / 1024).max(1);
+            let total_label = format_byte_size(info.total_bytes);
+            let text = match info.slice {
+                LargeFileSlice::Head => tr!(
+                    "files.large_file_banner_head",
+                    shown = shown_kb,
+                    total = total_label
+                ),
+                LargeFileSlice::Tail => tr!(
+                    "files.large_file_banner_tail",
+                    shown = shown_kb,
+                    total = total_label
+                ),
+            };
+            let next_slice = match info.slice {
+                LargeFileSlice::Head => LargeFileSlice::Tail,
+                LargeFileSlice::Tail => LargeFileSlice::Head,
+            };
+            let switch_label = match info.slice {
+                LargeFileSlice::Head => tr!("files.large_file_switch_tail"),
+                LargeFileSlice::Tail => tr!("files.large_file_switch_head"),
+            };
+            let switch_path = relative_path.to_owned();
+            let switch_focus = self.transcript_control_focus("large-file-switch", cx);
+            let reload_path = relative_path.to_owned();
+            let reload_slice = info.slice;
+            let reload_focus = self.transcript_control_focus("large-file-reload", cx);
+            div()
+                .flex_none()
+                .px(px(12.0))
+                .py(px(5.0))
+                .bg(theme.overlay)
+                .border_b_1()
+                .border_color(theme.border)
+                .font_family(".SystemUIFont")
+                .text_size(sp(11.5))
+                .text_color(theme.text_secondary)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                .child(
+                    div()
+                        .id("large-file-switch")
+                        .track_focus(&switch_focus)
+                        .tab_index(0)
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_color(theme.text)
+                        .cursor_default()
+                        .hover(|s| s.bg(theme.overlay_strong))
+                        .focus_visible(|s| s.border_color(theme.accent))
+                        .child(switch_label)
+                        .on_activation(cx, move |this, _, cx| {
+                            this.load_large_file_preview(switch_path.clone(), next_slice, cx);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("large-file-reload")
+                        .track_focus(&reload_focus)
+                        .tab_index(0)
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_color(theme.text)
+                        .cursor_default()
+                        .hover(|s| s.bg(theme.overlay_strong))
+                        .focus_visible(|s| s.border_color(theme.accent))
+                        .child(tr!("common.refresh"))
+                        .on_activation(cx, move |this, _, cx| {
+                            this.load_large_file_preview(reload_path.clone(), reload_slice, cx);
+                        }),
+                )
+        });
+
+        let viewport = scroll_handle.clone();
         let number_color = theme.text_ghost;
         let gutter = canvas(
             |_, _, _| (),
@@ -7500,6 +8148,7 @@ impl Waku {
             .font_family(md::render::MONO_FAMILY)
             .text_size(px(text_size))
             .line_height(px(line_height))
+            .children(large_file_banner)
             .children(find_bar)
             .child(
                 div()
@@ -7511,7 +8160,7 @@ impl Waku {
                             .id(SharedString::from(format!("file-editor-{relative_path}")))
                             .size_full()
                             .overflow_y_scroll()
-                            .track_scroll(&self.right_panel_editor_scroll_handle)
+                            .track_scroll(&scroll_handle)
                             .child(
                                 div()
                                     .w_full()
@@ -7530,10 +8179,7 @@ impl Waku {
                                     ),
                             ),
                     )
-                    .child(scrollbar::vertical(
-                        &self.right_panel_editor_scroll_handle,
-                        &self.right_panel_editor_scrollbar,
-                    )),
+                    .child(scrollbar::vertical(&scroll_handle, &scrollbar)),
             )
     }
 
@@ -7547,49 +8193,65 @@ impl Waku {
     }
 
     /// The rendered-markdown alternative to the editor body, shown while the
-    /// global preview toggle is on. It renders the editor's current text —
-    /// unsaved edits included — with the markdown engine in a virtualized
-    /// `list()` so long documents lay out only visible blocks. Reads only
-    /// in-memory editor state: the render path may not touch the filesystem.
+    /// global preview toggle or split preview is on. Each file owns its own
+    /// cached `MarkdownView` and `ListState`, so switching between Markdown
+    /// tabs preserves both parsed layout and scroll position.
     fn render_file_markdown_preview(
         &mut self,
         relative_path: &str,
         editor_state: &Entity<TextInput>,
         pane_width: f32,
+        show_find_bar: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.sync_file_search_target(relative_path, cx);
-        let find_bar = self.render_file_search_bar(pane_width, false, window, cx);
+        if show_find_bar {
+            self.sync_file_search_target(relative_path, cx);
+        }
+        let find_bar = if show_find_bar {
+            self.render_file_search_bar(pane_width, false, window, cx)
+        } else {
+            None
+        };
 
         let theme = Theme::current(cx);
         let palette = MarkdownPalette::from_theme(&theme);
         let content_shared = editor_state.read(cx).content_shared();
-        let (path_changed, text_changed, block_count) = {
-            let mut cache = self.file_preview_markdown.borrow_mut();
-            let path_changed =
-                !matches!(cache.as_ref(), Some((cached, _)) if cached == relative_path);
-            if path_changed {
-                *cache = Some((relative_path.to_owned(), MarkdownView::new()));
+        let (text_changed, block_count, view_rc, list_state, scrollbar) = {
+            let editor = self
+                .right_panel_file_editors
+                .get_mut(relative_path)
+                .expect("editor ensured before rendering preview");
+            let newly_created = editor.markdown_preview.is_none();
+            let preview = editor
+                .markdown_preview
+                .get_or_insert_with(MarkdownPreviewState::new);
+            let (text_changed, block_count) = {
+                let mut view = preview.view.borrow_mut();
+                let text_changed = view.set_shared_text(&content_shared, false);
+                (text_changed, view.block_count())
+            };
+            if newly_created {
+                preview.list_state.reset(block_count);
+            } else if text_changed || preview.list_state.item_count() != block_count {
+                let keep = preview.list_state.logical_scroll_top();
+                preview.list_state.reset(block_count);
+                if block_count > 0 {
+                    preview.list_state.scroll_to(gpui::ListOffset {
+                        item_ix: keep.item_ix.min(block_count - 1),
+                        offset_in_item: keep.offset_in_item,
+                    });
+                }
             }
-            let (_, view) = cache.as_mut().expect("entry ensured above");
-            let text_changed = view.set_shared_text(&content_shared, false);
-            (path_changed, text_changed, view.block_count())
+            (
+                text_changed,
+                block_count,
+                preview.view.clone(),
+                preview.list_state.clone(),
+                preview.scrollbar.clone(),
+            )
         };
-        if path_changed {
-            self.file_preview_selection.clear();
-            self.file_preview_list_state.reset(block_count);
-        } else if text_changed || self.file_preview_list_state.item_count() != block_count {
-            let keep = self.file_preview_list_state.logical_scroll_top();
-            self.file_preview_list_state.reset(block_count);
-            if block_count > 0 {
-                self.file_preview_list_state.scroll_to(gpui::ListOffset {
-                    item_ix: keep.item_ix.min(block_count - 1),
-                    offset_in_item: keep.offset_in_item,
-                });
-            }
-        }
-        if text_changed {
+        if text_changed && show_find_bar {
             self.refresh_file_search_for_edit(relative_path, cx);
         }
 
@@ -7602,19 +8264,17 @@ impl Waku {
         });
         let link_handler: md::render::LinkHandler = {
             let owner = cx.entity().downgrade();
-            let cache = self.file_preview_markdown.clone();
+            let view_rc = view_rc.clone();
+            let list_for_anchor = list_state.clone();
             let base = base.clone();
             let fallback = self.markdown_link_handler.clone();
             Rc::new(move |target, window, cx| {
                 let trimmed = target.trim();
                 if trimmed.starts_with('#') {
-                    let anchor_block = cache
-                        .borrow()
-                        .as_ref()
-                        .and_then(|(_, view)| view.anchor_block_index(trimmed));
+                    let anchor_block = view_rc.borrow().anchor_block_index(trimmed);
                     if let Some(item_ix) = anchor_block {
-                        let _ = owner.update(cx, |this, cx| {
-                            this.file_preview_list_state.scroll_to(gpui::ListOffset {
+                        let _ = owner.update(cx, |_, cx| {
+                            list_for_anchor.scroll_to(gpui::ListOffset {
                                 item_ix,
                                 offset_in_item: px(0.0),
                             });
@@ -7641,22 +8301,20 @@ impl Waku {
         let metrics = MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size);
         let content_width = (pane_width - 32.0).max(200.0);
         let selection = self.file_preview_selection.clone();
-        let search = self.markdown_search_highlights(relative_path);
+        let search = show_find_bar
+            .then(|| self.markdown_search_highlights(relative_path))
+            .flatten();
         let math_enabled = self.state.render_math;
         let math_menu = self.menu_handle("file-preview-math", cx);
         let image_handler = Self::image_preview_handler(cx);
         let loader = self
             .selected_workspace_path()
             .and_then(|_| self.markdown_image_loader(&self.selected_host_key()));
-        let cache = self.file_preview_markdown.clone();
         let text_color = theme.text;
         let menu_for_row = math_menu.clone();
 
-        let blocks_list = gpui::list(self.file_preview_list_state.clone(), move |ix, _, _| {
-            let cache_ref = cache.borrow();
-            let Some((_, view)) = cache_ref.as_ref() else {
-                return div().into_any_element();
-            };
+        let blocks_list = gpui::list(list_state.clone(), move |ix, _, _| {
+            let view = view_rc.borrow();
             let mut ctx = MarkdownCtx::new(row_id.clone(), &palette, metrics, selection.clone())
                 .with_content_width(content_width)
                 .with_math_enabled(math_enabled)
@@ -7708,6 +8366,7 @@ impl Waku {
 
         let focus = self.transcript_control_focus("markdown-preview-body", cx);
         let focus_click = focus.clone();
+        let key_list = list_state.clone();
         div()
             .key_context("FileEditorPane")
             .flex_1()
@@ -7728,22 +8387,21 @@ impl Waku {
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&focus_click, cx);
                     })
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        let list = &this.file_preview_list_state;
-                        let page = f32::from(list.viewport_bounds().size.height).max(240.0);
+                    .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                        let page = f32::from(key_list.viewport_bounds().size.height).max(240.0);
                         match event.keystroke.key.as_str() {
-                            "up" => list.scroll_by(px(-48.0)),
-                            "down" => list.scroll_by(px(48.0)),
-                            "pageup" => list.scroll_by(px(-page * 0.85)),
+                            "up" => key_list.scroll_by(px(-48.0)),
+                            "down" => key_list.scroll_by(px(48.0)),
+                            "pageup" => key_list.scroll_by(px(-page * 0.85)),
                             "space" if event.keystroke.modifiers.shift => {
-                                list.scroll_by(px(-page * 0.85))
+                                key_list.scroll_by(px(-page * 0.85))
                             }
-                            "pagedown" | "space" => list.scroll_by(px(page * 0.85)),
-                            "home" => list.scroll_to(gpui::ListOffset {
+                            "pagedown" | "space" => key_list.scroll_by(px(page * 0.85)),
+                            "home" => key_list.scroll_to(gpui::ListOffset {
                                 item_ix: 0,
                                 offset_in_item: px(0.0),
                             }),
-                            "end" => list.scroll_to_end(),
+                            "end" => key_list.scroll_to_end(),
                             _ => return,
                         }
                         cx.stop_propagation();
@@ -7754,59 +8412,8 @@ impl Waku {
                     .child(md::render::frame_reset(self.file_preview_selection.clone()))
                     .child(list_body)
                     .child(selection_input)
-                    .child(scrollbar::vertical(
-                        &self.file_preview_list_state,
-                        &self.file_preview_list_scrollbar,
-                    )),
+                    .child(scrollbar::vertical(&list_state, &scrollbar)),
             )
-    }
-
-    pub(super) fn render_document_body(
-        &self,
-        relative_path: &str,
-        document: Option<AnyElement>,
-        cx: &App,
-    ) -> Div {
-        let theme = Theme::current(cx);
-        let selection_input = {
-            let selection = self.file_preview_selection.clone();
-            canvas(
-                |_, _, _| (),
-                move |_, _, window, _| md::render::install_selection_input(window, &selection),
-            )
-            .absolute()
-            .w(px(0.0))
-            .h(px(0.0))
-        };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .bg(theme.surface)
-            .child(
-                div()
-                    .id(SharedString::from(format!("file-preview-{relative_path}")))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.file_preview_scroll_handle)
-                    // Painted before the document, so the frame's selection
-                    // registry holds exactly this frame's text elements.
-                    .child(md::render::frame_reset(self.file_preview_selection.clone()))
-                    .child(
-                        div()
-                            .px(px(16.0))
-                            .pt(px(14.0))
-                            .pb(px(24.0))
-                            .text_color(theme.text)
-                            .children(document),
-                    ),
-            )
-            .child(selection_input)
-            .child(scrollbar::vertical(
-                &self.file_preview_scroll_handle,
-                &self.file_preview_scrollbar,
-            ))
     }
 
     /// Picks up an external edit to a file the user has not modified here.
@@ -7926,8 +8533,8 @@ impl Waku {
                             editor.overwrite_on_next_save = false;
                             #[cfg(target_os = "windows")]
                             {
-                                sync_html =
-                                    editor.show_html_preview && editor.html_preview.is_some();
+                                sync_html = (editor.show_html_preview || editor.split_preview)
+                                    && editor.html_preview.is_some();
                             }
                         }
                         #[cfg(target_os = "windows")]
@@ -8265,6 +8872,8 @@ impl Waku {
                 }
             }
         }
+        self.office_previews
+            .retain(|key, _| retarget(key, from_relative, to_relative).is_none());
         for surface in &mut self.right_panel_surfaces {
             if let RightPanelSurface::File(path) = surface
                 && let Some(retargeted) = retarget(path, from_relative, to_relative)
@@ -8925,6 +9534,15 @@ impl Waku {
         }
         self.right_panel_file_editors
             .retain(|key, _| !path_matches(key, relative_path, is_dir));
+        let dropped_office: Vec<String> = self
+            .office_previews
+            .keys()
+            .filter(|key| path_matches(key, relative_path, is_dir))
+            .cloned()
+            .collect();
+        for key in dropped_office {
+            self.remove_office_preview(&key, cx);
+        }
         if self
             .right_panel_files_selected_path
             .as_deref()

@@ -4,7 +4,9 @@ mod parse;
 mod tests;
 use super::*;
 use crate::ui::ActivationExt as _;
-use gpui::{ListAlignment, ListState, ScrollDelta, ScrollStrategy, UniformListScrollHandle, uniform_list};
+use gpui::{
+    ListAlignment, ListState, ScrollDelta, ScrollStrategy, UniformListScrollHandle, uniform_list,
+};
 use parse::{Content, Sheet};
 
 pub(super) fn supports(path: &str) -> bool {
@@ -38,7 +40,7 @@ struct Key {
     path: String,
 }
 
-pub(super) struct CachedPreview {
+pub(crate) struct CachedPreview {
     key: Rc<Key>,
     state: State,
     index: usize,
@@ -48,12 +50,18 @@ pub(super) struct CachedPreview {
     preferred_index: usize,
 }
 
-pub(super) struct CsvPreview {
-    path: String,
+pub(crate) struct CsvPreview {
     source: SharedString,
     sheet: Arc<Sheet>,
     truncated: bool,
     grid: Grid,
+}
+
+/// Active search highlights for a spreadsheet or CSV table view.
+#[derive(Clone)]
+pub(super) struct TableSearchHighlights {
+    pub(super) matches: Rc<std::collections::HashSet<(usize, usize)>>,
+    pub(super) active: Option<(usize, usize)>,
 }
 
 enum State {
@@ -77,6 +85,7 @@ struct Grid {
     row: usize,
     col: usize,
     left: usize,
+    visible_cols: usize,
     scroll: UniformListScrollHandle,
     bar: Rc<ScrollbarState>,
 }
@@ -86,6 +95,7 @@ impl Grid {
             row: 0,
             col: 0,
             left: 0,
+            visible_cols: 4,
             scroll: UniformListScrollHandle::new(),
             bar: ScrollbarState::new(),
         }
@@ -109,6 +119,25 @@ fn display(value: &str) -> String {
     } else {
         format!("{}…", &value[..value.floor_char_boundary(512)])
     }
+}
+
+/// Collects cell coordinates matching `regex` in row-major order `(row, col)`.
+pub(super) fn search_sheet_cells(
+    sheet: &Sheet,
+    regex: &regex::Regex,
+    cap: usize,
+) -> (Vec<(usize, usize)>, bool) {
+    let mut coords: Vec<(usize, usize)> = sheet
+        .cells
+        .iter()
+        .filter_map(|(&coord, value)| regex.is_match(value).then_some(coord))
+        .collect();
+    coords.sort_unstable();
+    let limited = coords.len() > cap;
+    if limited {
+        coords.truncate(cap);
+    }
+    (coords, limited)
 }
 
 impl CachedPreview {
@@ -162,40 +191,127 @@ enum GridTarget {
     Csv,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Action {
-    Refresh,
-    Previous,
-    Next,
-    SelectSheet(usize),
-    Left(GridTarget),
-    Right(GridTarget),
-    Copy(GridTarget),
+    Refresh(String),
+    Previous(String),
+    Next(String),
+    SelectSheet(String, usize),
+    Left(GridTarget, String),
+    Right(GridTarget, String),
+    Copy(GridTarget, String),
 }
 
 impl Waku {
-    fn discard_office_preview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn discard_office_preview_entry(entry: CachedPreview, cx: &mut Context<Self>) {
         // Releasing a large sparse grid can free hundreds of thousands of strings.
-        if let Some(CachedPreview {
-            state: State::Excel { sheets, .. },
-            ..
-        }) = self.office_preview.take()
-        {
+        if let State::Excel { sheets, .. } = entry.state {
             cx.background_executor()
                 .spawn(async move { drop(sheets) })
                 .detach();
         }
     }
 
+    pub(super) fn remove_office_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.office_previews.remove(path) {
+            Self::discard_office_preview_entry(entry, cx);
+        }
+    }
+
+    pub(super) fn office_preview_is_word(&self, path: &str) -> bool {
+        self.office_previews
+            .get(path)
+            .is_some_and(|p| matches!(p.state, State::Word { .. }))
+    }
+
+    pub(super) fn office_preview_is_excel(&self, path: &str) -> bool {
+        self.office_previews
+            .get(path)
+            .is_some_and(|p| matches!(p.state, State::Excel { .. }))
+    }
+
+    pub(super) fn office_word_search(
+        &self,
+        path: &str,
+        regex: &regex::Regex,
+        cap: usize,
+    ) -> Option<(Vec<md::render::TextSearchMatch>, bool)> {
+        let preview = self.office_previews.get(path)?;
+        let State::Word { view, .. } = &preview.state else {
+            return None;
+        };
+        Some(view.borrow().search_matches(regex, cap))
+    }
+
+    pub(super) fn reveal_office_word_match(&self, path: &str, block_ix: usize) {
+        if let Some(CachedPreview {
+            state: State::Word { list, .. },
+            ..
+        }) = self.office_previews.get(path)
+        {
+            list.scroll_to_reveal_item(block_ix);
+        }
+    }
+
+    pub(super) fn active_table_search(
+        &self,
+        path: &str,
+        regex: &regex::Regex,
+        cap: usize,
+    ) -> Option<(Vec<(usize, usize)>, bool)> {
+        if let Some(preview) = self.office_previews.get(path)
+            && let State::Excel { sheets, .. } = &preview.state
+            && let Some(sheet) = sheets.get(preview.index)
+        {
+            return Some(search_sheet_cells(sheet, regex, cap));
+        }
+        let csv = self
+            .right_panel_file_editors
+            .get(path)
+            .and_then(|editor| editor.csv_preview.as_ref())?;
+        Some(search_sheet_cells(&csv.sheet, regex, cap))
+    }
+
+    pub(super) fn reveal_table_match(&mut self, path: &str, row: usize, col: usize) {
+        let grid_and_cols = if let Some(preview) = self.office_previews.get_mut(path)
+            && let State::Excel { sheets, grid, .. } = &mut preview.state
+            && let Some(sheet) = sheets.get(preview.index)
+        {
+            Some((grid, sheet.rows, sheet.cols))
+        } else if let Some(csv) = self
+            .right_panel_file_editors
+            .get_mut(path)
+            .and_then(|editor| editor.csv_preview.as_mut())
+        {
+            let rows = csv.sheet.rows;
+            let cols = csv.sheet.cols;
+            Some((&mut csv.grid, rows, cols))
+        } else {
+            None
+        };
+        let Some((grid, rows, cols)) = grid_and_cols else {
+            return;
+        };
+        grid.row = row.min(rows.saturating_sub(1));
+        grid.col = col.min(cols.saturating_sub(1));
+        let visible = grid.visible_cols.max(1).min(cols);
+        if grid.col < grid.left {
+            grid.left = grid.col;
+        } else if grid.col >= grid.left + visible {
+            grid.left = (grid.col + 1).saturating_sub(visible);
+        }
+        grid.scroll.scroll_to_item(grid.row, ScrollStrategy::Center);
+    }
+
     pub(super) fn reload_office_preview(&mut self, relative_path: &str, cx: &mut Context<Self>) {
         let matches = self
-            .office_preview
-            .as_ref()
-            .is_some_and(|p| p.key.path == relative_path && !matches!(p.state, State::Loading(_)));
+            .office_previews
+            .get(relative_path)
+            .is_some_and(|p| !matches!(p.state, State::Loading(_)));
         if !matches {
             return;
         }
-        let preferred_index = self.office_preview.as_ref().map_or(0, |p| p.index);
+        let preferred_index = self.office_previews.get(relative_path).map_or(0, |p| p.index);
         self.start_office_preview_load(relative_path.to_owned(), preferred_index, cx);
         cx.notify();
     }
@@ -218,8 +334,9 @@ impl Waku {
             path: path.clone(),
         });
         let token = key.clone();
-        self.discard_office_preview(cx);
+        self.remove_office_preview(&path, cx);
         let workspace = self.workspace_client();
+        let task_path = path.clone();
         let task = cx.spawn(async move |weak, cx| {
             let root = token.root.clone();
             let path = token.path.clone();
@@ -233,8 +350,8 @@ impl Waku {
                 .await;
             weak.update(cx, move |this, cx| {
                 let Some(p) = this
-                    .office_preview
-                    .as_mut()
+                    .office_previews
+                    .get_mut(&task_path)
                     .filter(|p| Rc::ptr_eq(&p.key, &token))
                 else {
                     return;
@@ -247,23 +364,27 @@ impl Waku {
                     }
                     Err(e) => p.state = State::Failed(format!("{e:#}")),
                 }
+                this.refresh_file_search_for_edit(&task_path, cx);
                 cx.notify();
             })
             .ok();
         });
-        self.office_preview = Some(CachedPreview {
-            key,
-            index: 0,
-            preferred_index,
-            state: State::Loading(task),
-        });
+        self.office_previews.insert(
+            path,
+            CachedPreview {
+                key,
+                index: 0,
+                preferred_index,
+                state: State::Loading(task),
+            },
+        );
         self.file_preview_selection = TranscriptSelection::default();
     }
 
-    fn grid_for_target_mut(&mut self, target: GridTarget) -> Option<(&Sheet, &mut Grid)> {
+    fn grid_for_target_mut(&mut self, target: GridTarget, path: &str) -> Option<(&Sheet, &mut Grid)> {
         match target {
             GridTarget::Office => {
-                let preview = self.office_preview.as_mut()?;
+                let preview = self.office_previews.get_mut(path)?;
                 let index = preview.index;
                 let State::Excel { sheets, grid, .. } = &mut preview.state else {
                     return None;
@@ -271,55 +392,60 @@ impl Waku {
                 Some((sheets.get(index)?.as_ref(), grid))
             }
             GridTarget::Csv => {
-                let csv = self.csv_preview.as_mut()?;
+                let csv = self.right_panel_file_editors.get_mut(path)?.csv_preview.as_mut()?;
                 Some((csv.sheet.as_ref(), &mut csv.grid))
             }
         }
     }
 
+    fn select_excel_sheet(
+        &mut self,
+        path: &str,
+        next_index: impl FnOnce(usize, usize) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(preview) = self.office_previews.get_mut(path) {
+            let index = &mut preview.index;
+            if let State::Excel { sheets, grid, .. } = &mut preview.state
+                && !sheets.is_empty()
+            {
+                let next = next_index(*index, sheets.len());
+                if next != *index {
+                    *index = next;
+                    *grid = Grid::new();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.refresh_file_search_for_preview_toggle(cx);
+        }
+    }
+
     fn office_action(&mut self, action: Action, cx: &mut Context<Self>) {
         match action {
-            Action::Refresh => {
-                let path_and_index = self
-                    .office_preview
-                    .as_ref()
-                    .map(|p| (p.key.path.clone(), p.index));
-                if let Some((path, preferred_index)) = path_and_index {
-                    self.start_office_preview_load(path, preferred_index, cx);
-                } else {
-                    self.discard_office_preview(cx);
-                }
+            Action::Refresh(path) => {
+                let preferred_index = self.office_previews.get(&path).map_or(0, |p| p.index);
+                self.start_office_preview_load(path, preferred_index, cx);
             }
-            Action::Previous | Action::Next | Action::SelectSheet(_) => {
-                let Some(preview) = self.office_preview.as_mut() else {
-                    return;
-                };
-                let index = &mut preview.index;
-                if let State::Excel { sheets, grid, .. } = &mut preview.state {
-                    let next = match action {
-                        Action::Previous => index.saturating_sub(1),
-                        Action::Next => (*index + 1).min(sheets.len() - 1),
-                        Action::SelectSheet(i) => i.min(sheets.len() - 1),
-                        _ => return,
-                    };
-                    if next != *index {
-                        *index = next;
-                        *grid = Grid::new();
-                    }
-                }
+            Action::Previous(path) => self.select_excel_sheet(&path, |i, _| i.saturating_sub(1), cx),
+            Action::Next(path) => self.select_excel_sheet(&path, |i, len| (i + 1).min(len - 1), cx),
+            Action::SelectSheet(path, target_index) => {
+                self.select_excel_sheet(&path, |_, len| target_index.min(len - 1), cx)
             }
-            Action::Left(target) => {
-                if let Some((_, grid)) = self.grid_for_target_mut(target) {
+            Action::Left(target, path) => {
+                if let Some((_, grid)) = self.grid_for_target_mut(target, &path) {
                     grid.left = grid.left.saturating_sub(1);
                 }
             }
-            Action::Right(target) => {
-                if let Some((sheet, grid)) = self.grid_for_target_mut(target) {
+            Action::Right(target, path) => {
+                if let Some((sheet, grid)) = self.grid_for_target_mut(target, &path) {
                     grid.left = (grid.left + 1).min(sheet.cols - 1);
                 }
             }
-            Action::Copy(target) => {
-                if let Some((sheet, grid)) = self.grid_for_target_mut(target) {
+            Action::Copy(target, path) => {
+                if let Some((sheet, grid)) = self.grid_for_target_mut(target, &path) {
                     let value = sheet
                         .cells
                         .get(&(grid.row, grid.col))
@@ -356,7 +482,9 @@ impl Waku {
             .hover(|s| s.bg(theme.overlay))
             .focus_visible(|s| s.border_1().border_color(theme.accent))
             .child(label)
-            .on_activation(cx, move |this, _, cx| this.office_action(action, cx))
+            .on_activation(cx, move |this, _, cx| {
+                this.office_action(action.clone(), cx)
+            })
     }
 
     pub(super) fn render_delimited_table_preview(
@@ -364,13 +492,16 @@ impl Waku {
         relative_path: &str,
         editor_state: &Entity<TextInput>,
         width: f32,
+        show_find_bar: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let content_shared = editor_state.read(cx).content_shared();
         let needs_parse = !self
-            .csv_preview
-            .as_ref()
-            .is_some_and(|cache| cache.path == relative_path && cache.source == content_shared);
+            .right_panel_file_editors
+            .get(relative_path)
+            .and_then(|e| e.csv_preview.as_ref())
+            .is_some_and(|cache| cache.source == content_shared);
         if needs_parse {
             let delimiter = delimiter_for_path(relative_path);
             let name = relative_path
@@ -379,28 +510,58 @@ impl Waku {
                 .unwrap_or(relative_path)
                 .to_owned();
             let (sheet, truncated) = parse::parse_delimited(&content_shared, delimiter, name);
-            let grid = self
-                .csv_preview
-                .take()
-                .filter(|cache| cache.path == relative_path)
-                .map(|mut cache| {
-                    cache.grid.row = cache.grid.row.min(sheet.rows.saturating_sub(1));
-                    cache.grid.col = cache.grid.col.min(sheet.cols.saturating_sub(1));
-                    cache.grid.left = cache.grid.left.min(sheet.cols.saturating_sub(1));
-                    cache.grid
-                })
-                .unwrap_or_else(Grid::new);
-            self.csv_preview = Some(CsvPreview {
-                path: relative_path.to_owned(),
-                source: content_shared,
-                sheet: Arc::new(sheet),
-                truncated,
-                grid,
-            });
+            if let Some(editor) = self.right_panel_file_editors.get_mut(relative_path) {
+                let grid = editor
+                    .csv_preview
+                    .take()
+                    .map(|mut cache| {
+                        cache.grid.row = cache.grid.row.min(sheet.rows.saturating_sub(1));
+                        cache.grid.col = cache.grid.col.min(sheet.cols.saturating_sub(1));
+                        cache.grid.left = cache.grid.left.min(sheet.cols.saturating_sub(1));
+                        cache.grid
+                    })
+                    .unwrap_or_else(Grid::new);
+                editor.csv_preview = Some(CsvPreview {
+                    source: content_shared,
+                    sheet: Arc::new(sheet),
+                    truncated,
+                    grid,
+                });
+            }
         }
-        let csv = self.csv_preview.as_ref().unwrap();
+        if show_find_bar {
+            self.sync_file_search_target(relative_path, cx);
+        }
+        let find_bar = if show_find_bar {
+            self.render_file_search_bar(width, false, window, cx)
+        } else {
+            None
+        };
+        let (sheet, truncated) = {
+            let Some(csv) = self
+                .right_panel_file_editors
+                .get_mut(relative_path)
+                .and_then(|e| e.csv_preview.as_mut())
+            else {
+                return div();
+            };
+            let visible = (((width - 62.) / 112.).floor() as usize)
+                .max(1)
+                .min(csv.sheet.cols);
+            csv.grid.visible_cols = visible;
+            (csv.sheet.clone(), csv.truncated)
+        };
+        let highlights = show_find_bar
+            .then(|| self.table_search_highlights(relative_path))
+            .flatten();
+        let grid_ref = &self.right_panel_file_editors[relative_path]
+            .csv_preview
+            .as_ref()
+            .unwrap()
+            .grid;
         let theme = Theme::current(cx);
         div()
+            .key_context("FileEditorPane")
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -410,7 +571,8 @@ impl Waku {
             .bg(theme.surface)
             .text_size(sp(12.5))
             .text_color(theme.text)
-            .when(csv.truncated, |d| {
+            .children(find_bar)
+            .when(truncated, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -424,13 +586,22 @@ impl Waku {
                         .child(tr!("files.preview_truncated")),
                 )
             })
-            .child(self.render_sheet(csv.sheet.clone(), &csv.grid, GridTarget::Csv, width, cx))
+            .child(self.render_sheet(
+                relative_path,
+                sheet,
+                grid_ref,
+                GridTarget::Csv,
+                width,
+                highlights,
+                cx,
+            ))
     }
 
     pub(super) fn render_office_preview(
         &mut self,
         path: String,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
@@ -439,7 +610,7 @@ impl Waku {
         };
         let host = self.selected_host_key();
         let generation = self.hosts.get(&host).map_or(0, |h| h.generation);
-        if !self.office_preview.as_ref().is_some_and(|p| {
+        if !self.office_previews.get(&path).is_some_and(|p| {
             p.key.host == host
                 && p.key.generation == generation
                 && p.key.path == path
@@ -447,9 +618,20 @@ impl Waku {
         }) {
             self.start_office_preview_load(path.clone(), 0, cx);
         }
-        let preview = self.office_preview.as_ref().unwrap();
+        self.sync_file_search_target(&path, cx);
+        let find_bar = self.render_file_search_bar(width, false, window, cx);
+        if let Some(preview) = self.office_previews.get_mut(&path)
+            && let State::Excel { sheets, grid, .. } = &mut preview.state
+            && let Some(sheet) = sheets.get(preview.index)
+        {
+            grid.visible_cols = (((width - 62.) / 112.).floor() as usize)
+                .max(1)
+                .min(sheet.cols);
+        }
+        let preview = &self.office_previews[&path];
         let index = preview.index;
         let mut pane = div()
+            .key_context("FileEditorPane")
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -481,10 +663,11 @@ impl Waku {
                     .child(self.office_button(
                         "office-refresh",
                         tr!("common.refresh"),
-                        Action::Refresh,
+                        Action::Refresh(path.clone()),
                         cx,
                     )),
-            );
+            )
+            .children(find_bar);
         match &preview.state {
             State::Loading(_task) => {
                 return pane.child(
@@ -496,7 +679,7 @@ impl Waku {
             }
             State::Failed(error) => {
                 let message = format!("{}\n{error}", tr!("files.office_failed"));
-                return pane.child(self.render_file_error_placeholder(&path, &message, cx));
+                return pane.child(self.render_file_error_placeholder(&path, &message, false, cx));
             }
             State::Word {
                 view,
@@ -525,6 +708,7 @@ impl Waku {
                 let content_width = (width - 32.0).max(200.0);
                 let row_id: Rc<str> = Rc::from(format!("word-{path}"));
                 let selection = self.file_preview_selection.clone();
+                let search = self.markdown_search_highlights(&path);
                 let image_handler = Self::image_preview_handler(cx);
                 let link_handler = self.markdown_link_handler.clone();
                 let images = images.clone();
@@ -533,13 +717,16 @@ impl Waku {
                 let text_color = theme.text;
                 let blocks_list = gpui::list(list.clone(), move |ix, _, _| {
                     let view_borrow = view_ref.borrow();
-                    let ctx =
+                    let mut ctx =
                         MarkdownCtx::new(row_id.clone(), &palette, metrics, selection.clone())
                             .with_content_width(content_width)
                             .with_math_enabled(false)
                             .with_image_handler(image_handler.clone())
                             .with_link_handler(link_handler.clone())
                             .with_images(md::image_path::ImageBase::directory("/"), images.clone());
+                    if let Some(highlights) = &search {
+                        ctx = ctx.with_search_highlights(highlights.clone());
+                    }
                     let Some(block) = view_borrow.render_top_block(ix, &ctx) else {
                         return div().into_any_element();
                     };
@@ -568,6 +755,7 @@ impl Waku {
                 };
                 let focus = self.transcript_control_focus("word-body", cx);
                 let focus_click = focus.clone();
+                let key_path = path.clone();
                 pane.child(
                     div()
                         .id("word-body")
@@ -580,11 +768,11 @@ impl Waku {
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             window.focus(&focus_click, cx);
                         })
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                             let Some(CachedPreview {
                                 state: State::Word { list, .. },
                                 ..
-                            }) = this.office_preview.as_ref()
+                            }) = this.office_previews.get(&key_path)
                             else {
                                 return;
                             };
@@ -619,6 +807,7 @@ impl Waku {
                 grid,
             } => {
                 let count = sheets.len();
+                let tab_path = path.clone();
                 let sheet_tabs = div()
                     .id("excel-sheet-tabs")
                     .flex_1()
@@ -629,6 +818,7 @@ impl Waku {
                     .overflow_x_scroll()
                     .children(sheets.iter().enumerate().map(|(i, sheet)| {
                         let active = i == index;
+                        let tab_path = tab_path.clone();
                         div()
                             .id(("excel-sheet-tab", i))
                             .flex_none()
@@ -652,7 +842,7 @@ impl Waku {
                             })
                             .child(sheet.name.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.office_action(Action::SelectSheet(i), cx);
+                                this.office_action(Action::SelectSheet(tab_path.clone(), i), cx);
                             }))
                     }));
                 pane = pane.child(
@@ -670,7 +860,7 @@ impl Waku {
                             d.child(self.office_button(
                                 "office-prev",
                                 "‹".into(),
-                                Action::Previous,
+                                Action::Previous(path.clone()),
                                 cx,
                             ))
                         })
@@ -679,7 +869,7 @@ impl Waku {
                             d.child(self.office_button(
                                 "office-next",
                                 "›".into(),
-                                Action::Next,
+                                Action::Next(path.clone()),
                                 cx,
                             ))
                         })
@@ -693,23 +883,29 @@ impl Waku {
                             )
                         }),
                 );
+                let highlights = self.table_search_highlights(&path);
                 pane.child(self.render_sheet(
+                    &path,
                     sheets[index].clone(),
                     grid,
                     GridTarget::Office,
                     width,
+                    highlights,
                     cx,
                 ))
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_sheet(
         &self,
+        path: &str,
         sheet: Arc<Sheet>,
         grid: &Grid,
         target: GridTarget,
         width: f32,
+        highlights: Option<TableSearchHighlights>,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
@@ -726,6 +922,7 @@ impl Waku {
         let left = grid.left.min(sheet.cols - visible);
         let selected = (grid.row, grid.col);
         let value = sheet.cells.get(&selected).map_or("", AsRef::as_ref);
+        let path_owned = path.to_owned();
         let controls = div()
             .flex()
             .flex_none()
@@ -742,12 +939,17 @@ impl Waku {
                     .child(format!("{}{}", column(grid.col), grid.row + 1)),
             )
             .child(div().min_w_0().flex_1().truncate().child(display(value)))
-            .child(self.office_button("excel-copy", tr!("common.copy"), Action::Copy(target), cx))
+            .child(self.office_button(
+                "excel-copy",
+                tr!("common.copy"),
+                Action::Copy(target, path_owned.clone()),
+                cx,
+            ))
             .when(left > 0, |d| {
                 d.child(self.office_button(
                     "excel-left",
                     "←".into(),
-                    Action::Left(target),
+                    Action::Left(target, path_owned.clone()),
                     cx,
                 ))
             })
@@ -755,7 +957,7 @@ impl Waku {
                 d.child(self.office_button(
                     "excel-right",
                     "→".into(),
-                    Action::Right(target),
+                    Action::Right(target, path_owned.clone()),
                     cx,
                 ))
             });
@@ -792,6 +994,7 @@ impl Waku {
             .children((left..left + visible).map(|col| cell().child(column(col))));
         let weak = cx.weak_entity();
         let row_focus = focus.clone();
+        let row_path = path_owned.clone();
         let rows = uniform_list("excel-rows", sheet.rows, move |range, _, _| {
             range
                 .map(|r| {
@@ -803,21 +1006,38 @@ impl Waku {
                     for col in left..left + visible {
                         let weak = weak.clone();
                         let focus = row_focus.clone();
+                        let click_path = row_path.clone();
                         let value = sheet.cells.get(&(r, col)).map_or("", AsRef::as_ref);
+                        let is_active_match = highlights
+                            .as_ref()
+                            .is_some_and(|h| h.active == Some((r, col)));
+                        let is_search_match = highlights
+                            .as_ref()
+                            .is_some_and(|h| h.matches.contains(&(r, col)));
                         row = row.child(
                             cell()
                                 .id(("excel-cell", r * 16384 + col))
+                                .when(is_search_match && !is_active_match, |d| {
+                                    d.bg(theme.accent.opacity(0.18))
+                                })
+                                .when(is_active_match, |d| {
+                                    d.bg(theme.accent.opacity(0.36))
+                                })
                                 .when(selected == (r, col), |d| {
-                                    d.bg(theme.overlay_strong)
-                                        .border_1()
-                                        .border_color(theme.accent)
-                                        .font_weight(FontWeight::BOLD)
+                                    d.when(!is_active_match && !is_search_match, |d| {
+                                        d.bg(theme.overlay_strong)
+                                    })
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .font_weight(FontWeight::BOLD)
                                 })
                                 .child(display(value))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     window.focus(&focus, cx);
                                     weak.update(cx, |this, cx| {
-                                        if let Some((_, grid)) = this.grid_for_target_mut(target) {
+                                        if let Some((_, grid)) =
+                                            this.grid_for_target_mut(target, &click_path)
+                                        {
                                             grid.row = r;
                                             grid.col = col;
                                             cx.notify();
@@ -834,6 +1054,8 @@ impl Waku {
         .size_full()
         .track_scroll(&grid.scroll);
         let scroll = grid.scroll.0.borrow().base_handle.clone();
+        let key_path = path_owned.clone();
+        let wheel_path = path_owned;
         div()
             .flex_1()
             .flex()
@@ -853,11 +1075,11 @@ impl Waku {
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                         let mods = &event.keystroke.modifiers;
                         if event.keystroke.key.as_str() == "c" && (mods.control || mods.platform) {
-                            this.office_action(Action::Copy(target), cx);
+                            this.office_action(Action::Copy(target, key_path.clone()), cx);
                             cx.stop_propagation();
                             return;
                         }
-                        let Some((sheet, grid)) = this.grid_for_target_mut(target) else {
+                        let Some((sheet, grid)) = this.grid_for_target_mut(target, &key_path) else {
                             return;
                         };
                         let rows = sheet.rows;
@@ -904,9 +1126,9 @@ impl Waku {
                             if delta != 0. && (event.modifiers.shift || x.abs() > y.abs()) {
                                 this.office_action(
                                     if delta > 0. {
-                                        Action::Left(target)
+                                        Action::Left(target, wheel_path.clone())
                                     } else {
-                                        Action::Right(target)
+                                        Action::Right(target, wheel_path.clone())
                                     },
                                     cx,
                                 );

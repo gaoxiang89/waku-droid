@@ -423,12 +423,51 @@ impl Render for WakuPane {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LargeFileSlice {
+    Head,
+    Tail,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LargeFilePreview {
+    pub(super) slice: LargeFileSlice,
+    pub(super) shown_bytes: usize,
+    pub(super) total_bytes: u64,
+}
+
+pub(crate) struct MarkdownPreviewState {
+    pub(super) view: Rc<RefCell<md::render::MarkdownView>>,
+    pub(super) list_state: ListState,
+    pub(super) scrollbar: Rc<ScrollbarState>,
+}
+
+impl MarkdownPreviewState {
+    pub(super) fn new() -> Self {
+        Self {
+            view: Rc::new(RefCell::new(md::render::MarkdownView::new())),
+            list_state: ListState::new(0, ListAlignment::Top, px(360.0)),
+            scrollbar: ScrollbarState::new(),
+        }
+    }
+}
+
 pub(super) struct RightPanelFileEditor {
     pub(super) state: Entity<TextInput>,
+    pub(super) scroll_handle: ScrollHandle,
+    pub(super) scrollbar: Rc<ScrollbarState>,
+    pub(super) markdown_preview: Option<MarkdownPreviewState>,
+    pub(super) csv_preview: Option<office::CsvPreview>,
     pub(super) image: Option<Arc<gpui::Image>>,
     pub(super) image_view: Option<Entity<image_viewer::ImageViewer>>,
     pub(super) show_svg_source: bool,
     pub(super) show_table_preview: bool,
+    /// Side-by-side live preview (editor on the left, rendered preview on the
+    /// right) for Markdown, HTML, SVG, and CSV/TSV files.
+    pub(super) split_preview: bool,
+    /// Debounce counter for live SVG/HTML preview updates while editing in
+    /// split mode.
+    pub(super) live_preview_epoch: u64,
     #[cfg(target_os = "windows")]
     pub(super) show_html_preview: bool,
     #[cfg(target_os = "windows")]
@@ -436,6 +475,11 @@ pub(super) struct RightPanelFileEditor {
     /// Read/format error shown in a dedicated placeholder instead of inside the
     /// code editor buffer.
     pub(super) error: Option<String>,
+    /// Whether `error` came from the 8 MiB editable text limit, allowing the
+    /// user to opt into a read-only head/tail slice preview.
+    pub(super) error_too_large: bool,
+    /// Active read-only slice preview for a file exceeding the 8 MiB edit cap.
+    pub(super) large_file_preview: Option<LargeFilePreview>,
     pub(super) disk_content: String,
     /// Encoding the file was loaded with; saves write the same encoding back.
     pub(super) encoding: waku_client::workspace::TextFileEncoding,
@@ -471,6 +515,7 @@ pub(super) struct RightPanelWorkspaceState {
     pub(super) files_selected_path: Option<String>,
     pub(super) file_tree_width: f32,
     pub(super) file_editors: HashMap<String, RightPanelFileEditor>,
+    pub(super) office_previews: HashMap<String, office::CachedPreview>,
     pub(super) diff_source: ReviewDiffSource,
     pub(super) diff_snapshot: Option<Arc<ReviewDiffSnapshot>>,
     pub(super) diff_selected_file: Option<usize>,
@@ -490,6 +535,7 @@ impl RightPanelWorkspaceState {
             files_selected_path: None,
             file_tree_width: DEFAULT_FILE_TREE_WIDTH,
             file_editors: HashMap::new(),
+            office_previews: HashMap::new(),
             diff_source: ReviewDiffSource::default(),
             diff_snapshot: None,
             diff_selected_file: None,
@@ -661,17 +707,9 @@ pub struct Waku {
     pub(super) right_panel_diff_selection: TranscriptSelection,
     pub(super) right_panel_diff_tree_list_state: ListState,
     pub(super) right_panel_diff_tree_scrollbar: Rc<ScrollbarState>,
-    pub(super) right_panel_editor_scroll_handle: ScrollHandle,
-    pub(super) right_panel_editor_scrollbar: Rc<ScrollbarState>,
-    pub(super) file_preview_markdown: Rc<RefCell<Option<(String, md::render::MarkdownView)>>>,
     pub(super) file_preview_selection: TranscriptSelection,
     image_viewer: Option<Entity<image_viewer::ImageViewer>>,
-    office_preview: Option<office::CachedPreview>,
-    csv_preview: Option<office::CsvPreview>,
-    pub(super) file_preview_scroll_handle: ScrollHandle,
-    pub(super) file_preview_scrollbar: Rc<ScrollbarState>,
-    pub(super) file_preview_list_state: ListState,
-    pub(super) file_preview_list_scrollbar: Rc<ScrollbarState>,
+    pub(super) office_previews: HashMap<String, office::CachedPreview>,
     pub(super) right_panel_pending_tab_reveal: Option<usize>,
     pub(super) right_panel_pending_terminal_focus: Option<Uuid>,
     pub(super) right_panel_expanded_paths: HashSet<PathBuf>,
@@ -1805,17 +1843,9 @@ impl Waku {
                 right_panel_diff_tree_list_state: ListState::new(0, ListAlignment::Top, px(180.0))
                     .with_uniform_item_height(px(30.0)),
                 right_panel_diff_tree_scrollbar: ScrollbarState::new(),
-                right_panel_editor_scroll_handle: ScrollHandle::new(),
-                right_panel_editor_scrollbar: ScrollbarState::new(),
-                file_preview_markdown: Rc::new(RefCell::new(None)),
                 file_preview_selection: TranscriptSelection::default(),
                 image_viewer: None,
-                office_preview: None,
-                csv_preview: None,
-                file_preview_scroll_handle: ScrollHandle::new(),
-                file_preview_scrollbar: ScrollbarState::new(),
-                file_preview_list_state: ListState::new(0, ListAlignment::Top, px(360.0)),
-                file_preview_list_scrollbar: ScrollbarState::new(),
+                office_previews: HashMap::new(),
                 right_panel_pending_tab_reveal: None,
                 right_panel_pending_terminal_focus: None,
                 right_panel_expanded_paths: HashSet::new(),

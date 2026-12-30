@@ -154,9 +154,19 @@ impl Waku {
     pub(super) fn render_file_html_preview_body(
         &mut self,
         relative_path: &str,
+        pane_width: f32,
+        show_find_bar: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if show_find_bar {
+            self.sync_file_search_target(relative_path, cx);
+        }
+        let find_bar = if show_find_bar {
+            self.render_file_search_bar(pane_width, false, window, cx)
+        } else {
+            None
+        };
         let existing = self
             .right_panel_file_editors
             .get(relative_path)
@@ -211,7 +221,15 @@ impl Waku {
             view
         };
 
-        div().flex_1().min_h_0().min_w_0().child(view)
+        div()
+            .key_context("FileEditorPane")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(find_bar)
+            .child(div().flex_1().min_h_0().min_w_0().child(view))
     }
 }
 

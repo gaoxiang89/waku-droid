@@ -441,6 +441,14 @@ files.html_preview_home: 回到当前文件
 files.html_preview_devtools: 打开开发者工具
 files.open_externally: 使用系统默认程序打开
 files.download_file: 下载文件
+files.split_preview: 左右分屏实时预览
+files.large_file_preview_head: 只读预览开头 (256 KB)
+files.large_file_preview_tail: 只读预览末尾 (256 KB)
+files.large_file_banner_head: "只读预览 · 前 %{shown} KB / 共 %{total}"
+files.large_file_banner_tail: "只读预览 · 末尾 %{shown} KB / 共 %{total}"
+files.large_file_switch_head: 查看开头
+files.large_file_switch_tail: 查看末尾
+files.large_file_binary: 二进制文件无法以文本方式预览。
 files.edit_markdown_source: 编辑源码
 files.resize_tree: 调整文件树宽度
 files.refresh: 刷新文件

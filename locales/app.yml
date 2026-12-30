@@ -906,6 +906,22 @@ files.open_externally:
   en: Open in default app
 files.download_file:
   en: Download
+files.split_preview:
+  en: Split live preview
+files.large_file_preview_head:
+  en: Preview start (256 KB)
+files.large_file_preview_tail:
+  en: Preview end (256 KB)
+files.large_file_banner_head:
+  en: "Read-only preview · first %{shown} KB of %{total}"
+files.large_file_banner_tail:
+  en: "Read-only preview · last %{shown} KB of %{total}"
+files.large_file_switch_head:
+  en: View start
+files.large_file_switch_tail:
+  en: View end
+files.large_file_binary:
+  en: Binary file cannot be previewed as text.
 files.edit_markdown_source:
   en: Edit source
 files.resize_tree:

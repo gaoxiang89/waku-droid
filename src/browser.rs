@@ -1344,6 +1344,30 @@ impl BrowserView {
         self.current_url.as_deref()
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn find_in_page(&self, query: &str, case_sensitive: bool, backwards: bool) {
+        if let Some(host) = &self.host {
+            let Ok(encoded) = serde_json::to_string(query) else {
+                return;
+            };
+            let script = format!(
+                "window.find({encoded}, {}, {}, true, false, false, false);",
+                if case_sensitive { "true" } else { "false" },
+                if backwards { "true" } else { "false" },
+            );
+            let _ = host.webview.evaluate_script(&script);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn clear_find_in_page(&self) {
+        if let Some(host) = &self.host {
+            let _ = host
+                .webview
+                .evaluate_script("window.getSelection && window.getSelection().removeAllRanges();");
+        }
+    }
+
     fn new_blank(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| {
             TextInput::new(window, cx)

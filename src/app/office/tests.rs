@@ -168,6 +168,23 @@ fn parses_csv_and_tsv_with_quotes_escapes_and_bom() {
 }
 
 #[test]
+fn search_sheet_cells_returns_sorted_coordinates_and_respects_cap() {
+    let csv = "Name,Status\nalpha,ok\nbeta,ALPHA\ngamma,alpha-2\n";
+    let (sheet, _) = parse::parse_delimited(csv, b',', "t.csv".into());
+    let regex = regex::RegexBuilder::new("alpha")
+        .case_insensitive(true)
+        .build()
+        .unwrap();
+    let (matches, limited) = search_sheet_cells(&sheet, &regex, 10);
+    assert!(!limited);
+    assert_eq!(matches, vec![(1, 0), (2, 1), (3, 1)]);
+
+    let (capped, limited) = search_sheet_cells(&sheet, &regex, 2);
+    assert!(limited);
+    assert_eq!(capped, vec![(1, 0), (2, 1)]);
+}
+
+#[test]
 fn workbook_preserves_sparse_addresses_sheet_order_and_formula_results() {
     let bytes = workbook(
         r#"<row r="2"><c r="C2" t="s"><v>0</v></c><c r="AA2"><f>1+2</f><v>3</v></c><c r="AB2"><f>A1</f></c></row><row r="1048576"><c r="XFD1048576" t="b"><v>1</v></c></row>"#,

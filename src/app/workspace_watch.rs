@@ -222,7 +222,10 @@ impl Waku {
                 if self
                     .right_panel_file_editors
                     .get(&path)
-                    .is_some_and(|editor| editor.show_html_preview && editor.html_preview.is_some())
+                    .is_some_and(|editor| {
+                        (editor.show_html_preview || editor.split_preview)
+                            && editor.html_preview.is_some()
+                    })
                 {
                     self.refresh_html_preview(&path, cx);
                 }
