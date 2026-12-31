@@ -56,8 +56,10 @@ test("Windows packaging drops legacy Computer Use artifacts", () => {
 
 test("Windows packaging ships the out-of-band ConPTY sidecar", () => {
   const bundler = read("scripts/bundle-windows.ts");
+  const conpty = read("scripts/conpty.ts");
   const installer = read("resources/windows/narel.iss");
   expect(bundler).toContain("ensureWindowsConpty({");
+  expect(conpty).toContain("conptyNupkgSha256");
   expect(installer).toContain('Source: "{#StageDir}\\conpty.dll"');
   expect(installer).toContain('Source: "{#StageDir}\\OpenConsole.exe"');
 });

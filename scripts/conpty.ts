@@ -12,12 +12,25 @@ import { join } from "node:path";
 const conptyVersion = "1.24.10621.0";
 const conptyUrl =
   "https://github.com/microsoft/terminal/releases/download/v1.24.10621.0/Microsoft.Windows.Console.ConPTY.1.24.260303001.nupkg";
+const conptyNupkgSha256 =
+  "2c57cb7da7e19fa06c86487c8d9b5c307d65695429fa15a854bf5f3cddca9e1d";
 const conptyFiles = ["conpty.dll", "OpenConsole.exe"] as const;
 
-function hostArchitecture(): "x64" | "arm64" | undefined {
-  if (process.arch === "x64") return "x64";
-  if (process.arch === "arm64") return "arm64";
-  return undefined;
+type ConptyArchitecture = "x64" | "arm64";
+
+function resolveArchitecture(
+  architecture?: string,
+): ConptyArchitecture | undefined {
+  switch (architecture ?? process.arch) {
+    case "x64":
+    case "x86_64":
+      return "x64";
+    case "arm64":
+    case "aarch64":
+      return "arm64";
+    default:
+      return undefined;
+  }
 }
 
 async function filesMatch(left: string, right: string): Promise<boolean> {
@@ -34,14 +47,12 @@ async function filesMatch(left: string, right: string): Promise<boolean> {
   }
 }
 
-async function stageCachedFiles(cacheDirectory: string): Promise<string[]> {
+async function stageCachedFiles(
+  cacheDirectory: string,
+  architecture: ConptyArchitecture,
+): Promise<string[]> {
   const cached = conptyFiles.map((name) => join(cacheDirectory, name));
   if (cached.every((file) => existsSync(file))) return cached;
-
-  const architecture = hostArchitecture();
-  if (!architecture) {
-    throw new Error(`unsupported Windows architecture: ${process.arch}`);
-  }
 
   await mkdir(cacheDirectory, { recursive: true });
   const archive = join(cacheDirectory, "conpty.nupkg.zip");
@@ -53,7 +64,16 @@ async function stageCachedFiles(cacheDirectory: string): Promise<string[]> {
   if (!response.ok) {
     throw new Error(`download failed with HTTP ${response.status}`);
   }
-  await writeFile(archive, Buffer.from(await response.arrayBuffer()));
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const actualSha256 = new Bun.CryptoHasher("sha256")
+    .update(bytes)
+    .digest("hex");
+  if (actualSha256 !== conptyNupkgSha256) {
+    throw new Error(
+      `SHA-256 mismatch for ConPTY ${conptyVersion}: expected ${conptyNupkgSha256}, got ${actualSha256}`,
+    );
+  }
+  await writeFile(archive, bytes);
   await rm(extracted, { recursive: true, force: true });
   await mkdir(extracted, { recursive: true });
   const expandArchive = `Expand-Archive -LiteralPath '${archive.replaceAll("'", "''")}' -DestinationPath '${extracted.replaceAll("'", "''")}' -Force`;
@@ -88,12 +108,13 @@ async function stageCachedFiles(cacheDirectory: string): Promise<string[]> {
 export async function ensureWindowsConpty(options: {
   targetDirectory: string;
   destinations: string[];
+  architecture?: string;
   required?: boolean;
 }): Promise<boolean> {
   if (process.platform !== "win32") return true;
-  const architecture = hostArchitecture();
+  const architecture = resolveArchitecture(options.architecture);
   if (!architecture) {
-    const message = `unsupported Windows architecture: ${process.arch}`;
+    const message = `unsupported Windows architecture: ${options.architecture ?? process.arch}`;
     if (options.required) throw new Error(message);
     console.warn(`[narel] ${message}; skipping ConPTY sidecar.`);
     return false;
@@ -107,12 +128,12 @@ export async function ensureWindowsConpty(options: {
   );
   let cached: string[];
   try {
-    cached = await stageCachedFiles(cacheDirectory);
+    cached = await stageCachedFiles(cacheDirectory, architecture);
   } catch (error) {
     const message = `Could not prepare Windows Console ConPTY ${conptyVersion}: ${error}`;
     if (options.required) throw new Error(message);
     console.warn(
-      `[narel] ${message}; terminal mouse reporting keeps using the built-in fallback.`,
+      `[narel] ${message}; terminal sessions will fall back to the inbox Windows ConPTY.`,
     );
     return false;
   }

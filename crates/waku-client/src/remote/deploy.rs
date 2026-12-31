@@ -693,14 +693,28 @@ struct WindowsSidecars {
 }
 
 impl WindowsSidecars {
-    /// The daemon's own directory holds the sidecar Microsoft ConPTY files in
-    /// the Windows package and debug target. Cross-desktop builds can stage
-    /// them beside a manually supplied Windows daemon artifact.
-    fn beside(artifact: &Path) -> Option<Self> {
-        let directory = artifact.parent()?;
+    /// Look for the Microsoft ConPTY sidecar in `directory`.
+    fn in_directory(directory: &Path) -> Option<Self> {
         let dll = directory.join(WINDOWS_CONPTY_DLL);
         let open_console = directory.join(WINDOWS_OPEN_CONSOLE);
         (dll.is_file() && open_console.is_file()).then_some(Self { dll, open_console })
+    }
+
+    /// The daemon's own directory holds the sidecar Microsoft ConPTY files in
+    /// the Windows package and debug target. Cross-desktop builds can stage
+    /// them beside a manually supplied Windows daemon artifact; a matching
+    /// Windows host can also reuse the sidecar next to its own executable.
+    fn for_artifact(artifact: &Path, target: RemoteTarget) -> Option<Self> {
+        if let Some(sidecars) = artifact.parent().and_then(Self::in_directory) {
+            return Some(sidecars);
+        }
+        if RemoteTarget::host().is_some_and(|host| host.matches_platform(target))
+            && let Ok(executable) = std::env::current_exe()
+            && let Some(directory) = executable.parent()
+        {
+            return Self::in_directory(directory);
+        }
+        None
     }
 
     fn sizes(&self) -> anyhow::Result<WindowsSidecarSizes> {
@@ -855,7 +869,7 @@ fn deploy_ssh(
     force: bool,
 ) -> anyhow::Result<DeployOutcome> {
     let windows_sidecars = (target.os == RemoteOs::Windows)
-        .then(|| WindowsSidecars::beside(&artifact.path))
+        .then(|| WindowsSidecars::for_artifact(&artifact.path, target))
         .flatten();
     let sidecar_sizes = windows_sidecars
         .as_ref()
@@ -1389,12 +1403,26 @@ mod tests {
         });
         assert!(sidecars.contains(WINDOWS_CONPTY_DLL));
         assert!(sidecars.contains(WINDOWS_OPEN_CONSOLE));
-        let sidecars_wrapped = ssh::wrap_powershell_script(&sidecars);
-        assert!(
-            sidecars_wrapped.len() < 7500,
-            "wrapped sidecar command length {} exceeded 7500",
-            sidecars_wrapped.len()
-        );
+        for (label, wrapped, limit) in [
+            ("powershell", ssh::wrap_powershell_script(&sidecars), 7500),
+            (
+                "cmd_sysroot",
+                ssh::wrap_cmd_systemroot_powershell_script(&sidecars),
+                8000,
+            ),
+            ("posix", ssh::wrap_posix_powershell_script(&sidecars), 8000),
+            (
+                "in_process",
+                ssh::wrap_powershell_in_process(&sidecars),
+                8000,
+            ),
+        ] {
+            assert!(
+                wrapped.len() < limit,
+                "wrapped sidecar {label} command length {} exceeded {limit}",
+                wrapped.len()
+            );
+        }
         let wrapped = ssh::wrap_powershell_script(&script);
         assert!(
             wrapped.len() < 7500,
@@ -1560,10 +1588,14 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let daemon = root.join("narel-daemon.exe");
         std::fs::write(&daemon, b"daemon").unwrap();
-        assert!(WindowsSidecars::beside(&daemon).is_none());
+        assert!(WindowsSidecars::in_directory(&root).is_none());
         std::fs::write(root.join(WINDOWS_CONPTY_DLL), b"dll").unwrap();
         std::fs::write(root.join(WINDOWS_OPEN_CONSOLE), b"console").unwrap();
-        let sidecars = WindowsSidecars::beside(&daemon).unwrap();
+        let sidecars = WindowsSidecars::for_artifact(
+            &daemon,
+            RemoteTarget::new(RemoteOs::Windows, RemoteArch::X86_64),
+        )
+        .unwrap();
         let sizes = sidecars.sizes().unwrap();
         assert_eq!(sizes.dll, 3);
         assert_eq!(sizes.open_console, 7);

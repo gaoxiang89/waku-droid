@@ -218,6 +218,7 @@ try {
   await ensureWindowsConpty({
     targetDirectory,
     destinations: [packageDirectory],
+    architecture,
     required: true,
   });
   for (const file of ["narel.exe", "narel-daemon.exe"]) {
