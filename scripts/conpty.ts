@@ -76,8 +76,11 @@ async function stageCachedFiles(
   await writeFile(archive, bytes);
   await rm(extracted, { recursive: true, force: true });
   await mkdir(extracted, { recursive: true });
-  const expandArchive = `Expand-Archive -LiteralPath '${archive.replaceAll("'", "''")}' -DestinationPath '${extracted.replaceAll("'", "''")}' -Force`;
-  await $`powershell -NoProfile -NonInteractive -Command ${expandArchive}`.quiet();
+  // bsdtar ships with Windows 10 1803+ and extracts zip archives directly.
+  // It avoids PowerShell's Expand-Archive, which can exit 0 after a
+  // non-terminating extraction error and leave the cache empty.
+  const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+  await $`${tar} -xf ${archive} -C ${extracted}`.quiet();
 
   const sources =
     architecture === "x64"
