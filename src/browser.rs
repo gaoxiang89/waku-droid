@@ -24,11 +24,13 @@
 //!
 //! [`Waku`]: crate::app::Waku
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, HitboxBehavior, IntoElement, ObjectFit,
-    Render, SharedString, Stateful, Subscription, Window, canvas, div, img, prelude::*, px,
+    App, Bounds, Context, Div, Entity, FocusHandle, Focusable, HitboxBehavior, IntoElement,
+    ObjectFit, Pixels, Render, SharedString, Stateful, Subscription, Window, canvas, div, img,
+    prelude::*, px,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use gpui::{AsyncApp, ForegroundExecutor, WeakEntity};
@@ -311,6 +313,10 @@ mod host {
             let _ = self.webview.set_visible(visible);
         }
 
+        pub fn set_visibility(&self, controller_visible: bool, portal_visible: bool) {
+            self.set_visible(controller_visible && portal_visible);
+        }
+
         /// Whether the native first responder is the webview (or one of its
         /// internal views) — i.e. plain keystrokes currently go to the page,
         /// not to GPUI.
@@ -407,25 +413,328 @@ mod host {
 
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     use gpui::{
-        BackgroundExecutor, Bounds, CursorStyle, ForegroundExecutor, Modifiers, MouseButton,
-        Pixels, PlatformNativeSurface, Point, ScrollDelta,
+        BackgroundExecutor, Bounds, CursorStyle, DevicePixels, ForegroundExecutor, Modifiers,
+        MouseButton, Pixels, PlatformNativeSurface, Point, ScrollDelta,
     };
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{
-        CreateCoreWebView2CompositionControllerCompletedHandler,
+        BrowserProcessExitedEventHandler, CreateCoreWebView2CompositionControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-        DocumentTitleChangedEventHandler, FocusChangedEventHandler, MoveFocusRequestedEventHandler,
-        NavigationCompletedEventHandler, NavigationStartingEventHandler,
-        NewWindowRequestedEventHandler, SourceChangedEventHandler,
-        WebResourceRequestedEventHandler, take_pwstr,
+        DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, FocusChangedEventHandler,
+        MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
+        NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+        WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
     };
     use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, HWND, POINT, RECT};
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
     use super::{PREVIEW_ORIGIN, PageLoad, WebResourceProvider};
+
+    /// Keep the shared WebView2 browser process warm for 5 minutes after the
+    /// last preview/browser tab closes so reopening or switching files avoids
+    /// cold-starting `msedgewebview2.exe`.
+    const KEEPALIVE_IDLE_TTL: Duration = Duration::from_secs(300);
+    /// Delay creating the standby/keepalive controller until after the active
+    /// page finishes its critical first paint so it never contends for UI-thread
+    /// COM calls or GPU work during initial load.
+    const KEEPALIVE_CREATE_DELAY: Duration = Duration::from_millis(1500);
+    /// Coalesce continuous drag-resize `SetBounds` COM calls to ~30 Hz while
+    /// keeping DirectComposition portal position/clip live every frame.
+    const CONTROLLER_RESIZE_INTERVAL: Duration = Duration::from_millis(33);
+    const FIRST_PAINT_MESSAGE: &str = "__waku_first_paint__";
+    const FIRST_PAINT_PROBE_SCRIPT: &str = "requestAnimationFrame(() => requestAnimationFrame(() => { try { window.chrome.webview.postMessage('__waku_first_paint__'); } catch (_) {} }));";
+
+    type EnvAcquireWaiter = Box<dyn FnOnce(Result<(ICoreWebView2Environment, bool), String>)>;
+
+    struct StandbyController {
+        parent: isize,
+        composition: ICoreWebView2CompositionController,
+        controller: ICoreWebView2Controller,
+    }
+
+    struct RuntimeState {
+        environment: Option<ICoreWebView2Environment>,
+        creating: bool,
+        waiters: Vec<EnvAcquireWaiter>,
+        active_hosts: usize,
+        keepalive: Option<StandbyController>,
+        keepalive_creating: bool,
+        keepalive_scheduled: bool,
+        runtime_epoch: u64,
+        idle_epoch: u64,
+    }
+
+    impl RuntimeState {
+        const fn new() -> Self {
+            Self {
+                environment: None,
+                creating: false,
+                waiters: Vec::new(),
+                active_hosts: 0,
+                keepalive: None,
+                keepalive_creating: false,
+                keepalive_scheduled: false,
+                runtime_epoch: 0,
+                idle_epoch: 0,
+            }
+        }
+    }
+
+    thread_local! {
+        static WEBVIEW_RUNTIME: RefCell<RuntimeState> = const { RefCell::new(RuntimeState::new()) };
+    }
+
+    pub(super) fn prewarm_environment() {
+        acquire_environment(Box::new(|_| {}));
+    }
+
+    pub(super) fn color_from_rgba(rgba: gpui::Rgba) -> COREWEBVIEW2_COLOR {
+        let to_u8 = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
+        COREWEBVIEW2_COLOR {
+            A: to_u8(rgba.a),
+            R: to_u8(rgba.r),
+            G: to_u8(rgba.g),
+            B: to_u8(rgba.b),
+        }
+    }
+
+    fn invalidate_runtime() {
+        let keepalive = WEBVIEW_RUNTIME.with(|runtime| {
+            let mut state = runtime.borrow_mut();
+            state.environment = None;
+            state.keepalive_creating = false;
+            state.keepalive_scheduled = false;
+            state.runtime_epoch = state.runtime_epoch.wrapping_add(1);
+            state.keepalive.take()
+        });
+        if let Some(standby) = keepalive {
+            let _ = unsafe { standby.controller.Close() };
+        }
+    }
+
+    fn take_standby_controller(parent: isize) -> Option<StandbyController> {
+        WEBVIEW_RUNTIME.with(|runtime| {
+            let mut state = runtime.borrow_mut();
+            if state
+                .keepalive
+                .as_ref()
+                .is_some_and(|standby| standby.parent == parent)
+            {
+                state.keepalive.take()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn schedule_keepalive(
+        parent: isize,
+        foreground: &ForegroundExecutor,
+        background: &BackgroundExecutor,
+    ) {
+        let epoch = WEBVIEW_RUNTIME.with(|runtime| {
+            let mut state = runtime.borrow_mut();
+            if state.environment.is_none()
+                || state.keepalive.is_some()
+                || state.keepalive_creating
+                || state.keepalive_scheduled
+            {
+                return None;
+            }
+            state.keepalive_scheduled = true;
+            Some(state.runtime_epoch)
+        });
+        let Some(epoch) = epoch else {
+            return;
+        };
+        let background = background.clone();
+        foreground
+            .spawn(async move {
+                background.timer(KEEPALIVE_CREATE_DELAY).await;
+                let environment = WEBVIEW_RUNTIME.with(|runtime| {
+                    let mut state = runtime.borrow_mut();
+                    state.keepalive_scheduled = false;
+                    if state.runtime_epoch == epoch
+                        && state.active_hosts > 0
+                        && state.keepalive.is_none()
+                        && !state.keepalive_creating
+                    {
+                        state.environment.clone()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(environment) = environment {
+                    ensure_keepalive(parent, &environment);
+                }
+            })
+            .detach();
+    }
+
+    fn acquire_environment(callback: EnvAcquireWaiter) {
+        enum Action {
+            Immediate(ICoreWebView2Environment, EnvAcquireWaiter),
+            StartCreation,
+            Queued,
+        }
+
+        let action = WEBVIEW_RUNTIME.with(|runtime| {
+            let mut state = runtime.borrow_mut();
+            if let Some(environment) = state.environment.clone() {
+                return Action::Immediate(environment, callback);
+            }
+            state.waiters.push(callback);
+            if state.creating {
+                return Action::Queued;
+            }
+            state.creating = true;
+            Action::StartCreation
+        });
+
+        match action {
+            Action::Immediate(environment, callback) => callback(Ok((environment, true))),
+            Action::Queued => {}
+            Action::StartCreation => {
+                let Some(user_data) = user_data_folder() else {
+                    let waiters = WEBVIEW_RUNTIME.with(|runtime| {
+                        let mut state = runtime.borrow_mut();
+                        state.creating = false;
+                        std::mem::take(&mut state.waiters)
+                    });
+                    for waiter in waiters {
+                        waiter(Err("no local application data folder".to_owned()));
+                    }
+                    return;
+                };
+
+                let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                    move |result, environment| {
+                        let outcome = result
+                            .and_then(|()| environment.ok_or_else(|| E_FAIL.into()))
+                            .map_err(|error| error.to_string());
+                        if let Ok(env) = &outcome
+                            && let Ok(env5) = env.cast::<ICoreWebView2Environment5>()
+                        {
+                            let exited =
+                                BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+                                    invalidate_runtime();
+                                    Ok(())
+                                }));
+                            let mut token = 0i64;
+                            let _ = unsafe { env5.add_BrowserProcessExited(&exited, &mut token) };
+                        }
+                        let waiters = WEBVIEW_RUNTIME.with(|runtime| {
+                            let mut state = runtime.borrow_mut();
+                            state.creating = false;
+                            if let Ok(env) = &outcome {
+                                state.environment = Some(env.clone());
+                            }
+                            std::mem::take(&mut state.waiters)
+                        });
+                        match outcome {
+                            Ok(env) => {
+                                for waiter in waiters {
+                                    waiter(Ok((env.clone(), false)));
+                                }
+                            }
+                            Err(err) => {
+                                for waiter in waiters {
+                                    waiter(Err(err.clone()));
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+
+                let created = unsafe {
+                    CreateCoreWebView2EnvironmentWithOptions(
+                        PCWSTR::null(),
+                        &user_data,
+                        None::<&ICoreWebView2EnvironmentOptions>,
+                        &handler,
+                    )
+                };
+                if let Err(error) = created {
+                    let err = error.to_string();
+                    let waiters = WEBVIEW_RUNTIME.with(|runtime| {
+                        let mut state = runtime.borrow_mut();
+                        state.creating = false;
+                        std::mem::take(&mut state.waiters)
+                    });
+                    for waiter in waiters {
+                        waiter(Err(err.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Creates a hidden `0x0` standby composition controller tied to the shared
+    /// environment. It serves two roles: keeping `msedgewebview2.exe` warm after
+    /// the last tab closes, and acting as a 1-slot instant-attach pool for the
+    /// next preview or browser tab on the same window.
+    fn ensure_keepalive(parent: isize, environment: &ICoreWebView2Environment) {
+        let should_create = WEBVIEW_RUNTIME.with(|runtime| {
+            let mut state = runtime.borrow_mut();
+            if state.environment.is_none() || state.keepalive.is_some() || state.keepalive_creating
+            {
+                return false;
+            }
+            state.keepalive_creating = true;
+            true
+        });
+        if !should_create {
+            return;
+        }
+        let Ok(env3) = environment.cast::<ICoreWebView2Environment3>() else {
+            WEBVIEW_RUNTIME.with(|runtime| {
+                runtime.borrow_mut().keepalive_creating = false;
+            });
+            return;
+        };
+        let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
+            move |result, composition| {
+                let standby = result
+                    .and_then(|()| composition.ok_or_else(|| E_FAIL.into()))
+                    .and_then(|composition| {
+                        let controller = composition.cast::<ICoreWebView2Controller>()?;
+                        let _ = unsafe { controller.SetIsVisible(false) };
+                        Ok(StandbyController {
+                            parent,
+                            composition,
+                            controller,
+                        })
+                    })
+                    .ok();
+                let stale = WEBVIEW_RUNTIME.with(|runtime| {
+                    let mut state = runtime.borrow_mut();
+                    state.keepalive_creating = false;
+                    if state.environment.is_some() && state.keepalive.is_none() {
+                        state.keepalive = standby;
+                        None
+                    } else {
+                        standby
+                    }
+                });
+                if let Some(stale) = stale {
+                    let _ = unsafe { stale.controller.Close() };
+                }
+                Ok(())
+            },
+        ));
+        if unsafe { env3.CreateCoreWebView2CompositionController(HWND(parent as *mut _), &handler) }
+            .is_err()
+        {
+            WEBVIEW_RUNTIME.with(|runtime| {
+                runtime.borrow_mut().keepalive_creating = false;
+            });
+        }
+    }
 
     fn reason_phrase(status: i32) -> &'static str {
         match status {
@@ -448,7 +757,9 @@ mod host {
         pub open_url: Box<dyn Fn(String)>,
         pub cursor_changed: Box<dyn Fn()>,
         pub focus_changed: Box<dyn Fn()>,
+        pub first_paint: Box<dyn Fn()>,
         pub web_resource: Option<WebResourceProvider>,
+        pub default_background: Option<COREWEBVIEW2_COLOR>,
         pub foreground: ForegroundExecutor,
         pub background: BackgroundExecutor,
     }
@@ -606,6 +917,15 @@ mod host {
         }
     }
 
+    struct ResizeThrottle {
+        controller: ICoreWebView2Controller,
+        last_size: Option<(i32, i32)>,
+        last_applied: Option<Instant>,
+        pending_size: Option<(i32, i32)>,
+        timer_armed: bool,
+        closed: bool,
+    }
+
     pub(super) struct WebviewHost {
         pub(super) webview: Webview,
         controller: ICoreWebView2Controller,
@@ -615,13 +935,16 @@ mod host {
         surface: Rc<dyn PlatformNativeSurface>,
         /// GPUI's window, for handing the keyboard back.
         parent: isize,
-        last_bounds: Cell<Option<Bounds<Pixels>>>,
+        last_surface_bounds: Cell<Option<Bounds<DevicePixels>>>,
+        resize: Rc<RefCell<ResizeThrottle>>,
         /// Window-space origin of the page area and the window's scale, kept
         /// so a forwarded mouse position can be put into the page's own
         /// device-pixel space without a round trip through GPUI.
         origin: Cell<Point<Pixels>>,
         scale: Cell<f32>,
-        visible: Cell<bool>,
+        controller_visible: Cell<bool>,
+        desired_portal_visible: Cell<bool>,
+        actual_portal_visible: Cell<bool>,
         focused: Rc<Cell<bool>>,
         cursor: Rc<Cell<CursorStyle>>,
         /// Buttons currently held, so a move or wheel during a drag reports
@@ -629,6 +952,8 @@ mod host {
         buttons: Cell<i32>,
         hovered: Cell<bool>,
         wheel_scroll: (f32, f32),
+        foreground: ForegroundExecutor,
+        background: BackgroundExecutor,
     }
 
     impl WebviewHost {
@@ -648,52 +973,67 @@ mod host {
             callbacks: Callbacks,
             ready: Box<dyn FnOnce(Result<Rc<WebviewHost>, String>)>,
         ) {
+            // `DirectCompositionPortal` starts attached (`visible = true`).
+            // Detach it immediately so nothing blank composites before the
+            // host is ready and initial content has painted.
+            let _ = surface.set_visible(false);
             let ready: Ready = Rc::new(RefCell::new(Some(ready)));
-            let Some(user_data) = user_data_folder() else {
-                deliver(&ready, Err("no local application data folder".to_owned()));
-                return;
-            };
-
-            let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new({
+            let callbacks = Rc::new(RefCell::new(Some(callbacks)));
+            acquire_environment(Box::new({
                 let ready = ready.clone();
-                move |result, environment| {
-                    match result.and_then(|()| environment.ok_or_else(|| E_FAIL.into())) {
-                        Ok(environment) => {
-                            create_controller(parent, surface, environment, callbacks, ready)
+                let surface = surface.clone();
+                let callbacks = callbacks.clone();
+                move |outcome| match outcome {
+                    Ok((environment, from_cache)) => {
+                        if let Some(standby) = take_standby_controller(parent) {
+                            match attach_standby(
+                                parent,
+                                surface.clone(),
+                                &environment,
+                                standby,
+                                &callbacks,
+                            ) {
+                                Ok(host) => {
+                                    deliver(&ready, Ok(host));
+                                    return;
+                                }
+                                Err(_) if from_cache => {
+                                    invalidate_runtime();
+                                    acquire_environment(Box::new(move |fresh| match fresh {
+                                        Ok((fresh_env, _)) => create_controller(
+                                            parent, surface, fresh_env, false, callbacks, ready,
+                                        ),
+                                        Err(err) => deliver(&ready, Err(err)),
+                                    }));
+                                    return;
+                                }
+                                Err(_) => {}
+                            }
                         }
-                        Err(error) => deliver(&ready, Err(error.to_string())),
+                        create_controller(
+                            parent,
+                            surface,
+                            environment,
+                            from_cache,
+                            callbacks,
+                            ready,
+                        );
                     }
-                    Ok(())
+                    Err(error) => deliver(&ready, Err(error)),
                 }
             }));
-
-            let created = unsafe {
-                CreateCoreWebView2EnvironmentWithOptions(
-                    PCWSTR::null(),
-                    &user_data,
-                    None::<&ICoreWebView2EnvironmentOptions>,
-                    &handler,
-                )
-            };
-            if let Err(error) = created {
-                deliver(&ready, Err(error.to_string()));
-            }
         }
 
         /// Called from the element's paint callback every frame, so an
         /// unchanged rect must cost nothing.
         ///
-        /// The portal carries the position and the clip; WebView2's own
-        /// bounds start at the origin and only give the page its raster size.
-        /// Both are device pixels, which is
-        /// `COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS`, the default.
+        /// The portal carries the position and the clip (updated live every
+        /// frame); WebView2's own bounds start at the origin and only give the
+        /// page its raster size (skipped when only origin moved, and throttled
+        /// during continuous drag-resizes so `SetBounds` COM calls never stall
+        /// the UI thread).
         pub fn sync_bounds(&self, bounds: Bounds<Pixels>, scale: f32) {
             self.origin.set(bounds.origin);
-            if self.last_bounds.get() == Some(bounds) && self.scale.get() == scale {
-                return;
-            }
-            self.last_bounds.set(Some(bounds));
-
             if self.scale.replace(scale) != scale
                 && let Ok(controller) = self.controller.cast::<ICoreWebView2Controller3>()
             {
@@ -701,32 +1041,133 @@ mod host {
             }
 
             let device = bounds.to_device_pixels(scale);
-            let _ = self.surface.set_bounds(device);
-            let _ = unsafe {
-                self.controller.SetBounds(RECT {
-                    left: 0,
-                    top: 0,
-                    right: device.size.width.0.max(0),
-                    bottom: device.size.height.0.max(0),
-                })
-            };
+            if self.last_surface_bounds.get() != Some(device) {
+                self.last_surface_bounds.set(Some(device));
+                let _ = self.surface.set_bounds(device);
+            }
+
+            let width = device.size.width.0.max(0);
+            let height = device.size.height.0.max(0);
+            if width > 0 && height > 0 {
+                self.apply_or_schedule_controller_size(width, height);
+                if self.desired_portal_visible.get() && !self.actual_portal_visible.get() {
+                    self.actual_portal_visible.set(true);
+                    let _ = self.surface.set_visible(true);
+                }
+            }
         }
 
-        pub fn set_visible(&self, visible: bool) {
-            if self.visible.get() == visible {
-                return;
-            }
-            self.visible.set(visible);
-            // Hand the keyboard back before hiding, not after: a hidden page
-            // that still owns focus swallows every key GPUI expects.
-            if !visible {
+        fn apply_or_schedule_controller_size(&self, width: i32, height: i32) {
+            let size = (width, height);
+            let now = Instant::now();
+            let wait = {
+                let mut state = self.resize.borrow_mut();
+                if state.closed || state.last_size == Some(size) {
+                    return;
+                }
+                match state.last_applied {
+                    None => {
+                        state.last_size = Some(size);
+                        state.last_applied = Some(now);
+                        state.pending_size = None;
+                        let _ = unsafe {
+                            state.controller.SetBounds(RECT {
+                                left: 0,
+                                top: 0,
+                                right: width,
+                                bottom: height,
+                            })
+                        };
+                        return;
+                    }
+                    Some(last) => {
+                        let elapsed = now.saturating_duration_since(last);
+                        if elapsed >= CONTROLLER_RESIZE_INTERVAL {
+                            state.last_size = Some(size);
+                            state.last_applied = Some(now);
+                            state.pending_size = None;
+                            let _ = unsafe {
+                                state.controller.SetBounds(RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: width,
+                                    bottom: height,
+                                })
+                            };
+                            return;
+                        }
+                        state.pending_size = Some(size);
+                        if state.timer_armed {
+                            return;
+                        }
+                        state.timer_armed = true;
+                        CONTROLLER_RESIZE_INTERVAL - elapsed
+                    }
+                }
+            };
+            let resize = self.resize.clone();
+            let background = self.background.clone();
+            self.foreground
+                .spawn(async move {
+                    background.timer(wait).await;
+                    let mut state = resize.borrow_mut();
+                    state.timer_armed = false;
+                    if state.closed {
+                        return;
+                    }
+                    if let Some((w, h)) = state.pending_size.take()
+                        && state.last_size != Some((w, h))
+                    {
+                        state.last_size = Some((w, h));
+                        state.last_applied = Some(Instant::now());
+                        let _ = unsafe {
+                            state.controller.SetBounds(RECT {
+                                left: 0,
+                                top: 0,
+                                right: w,
+                                bottom: h,
+                            })
+                        };
+                    }
+                })
+                .detach();
+        }
+
+        pub fn set_visibility(&self, controller_visible: bool, portal_visible: bool) {
+            let portal_visible = controller_visible && portal_visible;
+            self.desired_portal_visible.set(portal_visible);
+            // Hand the keyboard back before hiding the portal, not after: a
+            // hidden page that still owns focus swallows every key GPUI expects.
+            if !portal_visible && self.actual_portal_visible.get() {
                 if self.focused.get() {
                     focus_window(self.parent);
                 }
                 self.mouse_leave();
             }
-            let _ = unsafe { self.controller.SetIsVisible(visible) };
-            let _ = self.surface.set_visible(visible);
+            if self.controller_visible.replace(controller_visible) != controller_visible {
+                let _ = unsafe { self.controller.SetIsVisible(controller_visible) };
+            }
+            // Never attach the portal visual before non-empty bounds exist;
+            // `sync_bounds` will flip it on immediately once bounds arrive.
+            let actual_portal = portal_visible && self.has_nonempty_bounds();
+            if self.actual_portal_visible.replace(actual_portal) != actual_portal {
+                let _ = self.surface.set_visible(actual_portal);
+            }
+        }
+
+        pub fn is_portal_visible(&self) -> bool {
+            self.actual_portal_visible.get()
+        }
+
+        pub fn has_nonempty_bounds(&self) -> bool {
+            self.resize
+                .borrow()
+                .last_size
+                .is_some_and(|(width, height)| width > 0 && height > 0)
+        }
+
+        pub fn probe_first_paint(&self) {
+            let _ = self.webview.evaluate_script(FIRST_PAINT_PROBE_SCRIPT);
         }
 
         /// Whether the keyboard currently belongs to the page.
@@ -882,9 +1323,63 @@ mod host {
 
     impl Drop for WebviewHost {
         fn drop(&mut self) {
+            self.resize.borrow_mut().closed = true;
             // Without this the browser process outlives the tab.
             let _ = unsafe { self.controller.Close() };
+            let schedule_cleanup = WEBVIEW_RUNTIME.with(|runtime| {
+                let mut state = runtime.borrow_mut();
+                state.active_hosts = state.active_hosts.saturating_sub(1);
+                state.idle_epoch = state.idle_epoch.wrapping_add(1);
+                (state.active_hosts == 0).then_some(state.idle_epoch)
+            });
+            if let Some(epoch) = schedule_cleanup {
+                let background = self.background.clone();
+                self.foreground
+                    .spawn(async move {
+                        background.timer(KEEPALIVE_IDLE_TTL).await;
+                        let keepalive = WEBVIEW_RUNTIME.with(|runtime| {
+                            let mut state = runtime.borrow_mut();
+                            if state.active_hosts == 0 && state.idle_epoch == epoch {
+                                state.environment = None;
+                                state.keepalive_creating = false;
+                                state.keepalive_scheduled = false;
+                                state.runtime_epoch = state.runtime_epoch.wrapping_add(1);
+                                state.keepalive.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(standby) = keepalive {
+                            let _ = unsafe { standby.controller.Close() };
+                        }
+                    })
+                    .detach();
+            }
         }
+    }
+
+    /// Validate a pooled standby controller before consuming `callbacks`, so a
+    /// stale browser process can cleanly fall back to fresh creation.
+    fn attach_standby(
+        parent: isize,
+        surface: Rc<dyn PlatformNativeSurface>,
+        environment: &ICoreWebView2Environment,
+        standby: StandbyController,
+        callbacks: &Rc<RefCell<Option<Callbacks>>>,
+    ) -> windows::core::Result<Rc<WebviewHost>> {
+        if unsafe { standby.controller.CoreWebView2() }.is_err() {
+            let _ = unsafe { standby.controller.Close() };
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        let callbacks = callbacks
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let result = attach(parent, surface, environment, standby.composition, callbacks);
+        if result.is_err() {
+            let _ = unsafe { standby.controller.Close() };
+        }
+        result
     }
 
     /// Second half of [`WebviewHost::create`]: the environment exists, so ask
@@ -893,11 +1388,12 @@ mod host {
         parent: isize,
         surface: Rc<dyn PlatformNativeSurface>,
         environment: ICoreWebView2Environment,
-        callbacks: Callbacks,
+        from_cache: bool,
+        callbacks: Rc<RefCell<Option<Callbacks>>>,
         ready: Ready,
     ) {
         let base_environment = environment.clone();
-        let Ok(environment) = environment.cast::<ICoreWebView2Environment3>() else {
+        let Ok(env3) = environment.cast::<ICoreWebView2Environment3>() else {
             deliver(
                 &ready,
                 Err("this WebView2 runtime is too old to render into a visual".to_owned()),
@@ -907,22 +1403,56 @@ mod host {
 
         let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new({
             let ready = ready.clone();
+            let surface = surface.clone();
+            let callbacks = callbacks.clone();
             move |result, composition| {
-                let outcome = result
-                    .and_then(|()| composition.ok_or_else(|| E_FAIL.into()))
-                    .and_then(|composition| {
-                        attach(parent, surface, &base_environment, composition, callbacks)
-                    });
-                deliver(&ready, outcome.map_err(|error| error.to_string()));
+                let controller_res = result.and_then(|()| composition.ok_or_else(|| E_FAIL.into()));
+                match controller_res {
+                    Ok(composition) => {
+                        let outcome = callbacks
+                            .borrow_mut()
+                            .take()
+                            .ok_or_else(|| windows::core::Error::from(E_FAIL))
+                            .and_then(|callbacks| {
+                                attach(parent, surface, &base_environment, composition, callbacks)
+                            });
+                        deliver(&ready, outcome.map_err(|error| error.to_string()));
+                    }
+                    Err(_) if from_cache => {
+                        invalidate_runtime();
+                        let ready = ready.clone();
+                        let surface = surface.clone();
+                        let callbacks = callbacks.clone();
+                        acquire_environment(Box::new(move |outcome| match outcome {
+                            Ok((fresh_env, _)) => create_controller(
+                                parent, surface, fresh_env, false, callbacks, ready,
+                            ),
+                            Err(err) => deliver(&ready, Err(err)),
+                        }));
+                    }
+                    Err(error) => {
+                        deliver(&ready, Err(error.to_string()));
+                    }
+                }
                 Ok(())
             }
         }));
 
         let created = unsafe {
-            environment.CreateCoreWebView2CompositionController(HWND(parent as *mut _), &handler)
+            env3.CreateCoreWebView2CompositionController(HWND(parent as *mut _), &handler)
         };
         if let Err(error) = created {
-            deliver(&ready, Err(error.to_string()));
+            if from_cache {
+                invalidate_runtime();
+                acquire_environment(Box::new(move |outcome| match outcome {
+                    Ok((fresh_env, _)) => {
+                        create_controller(parent, surface, fresh_env, false, callbacks, ready)
+                    }
+                    Err(err) => deliver(&ready, Err(err)),
+                }));
+            } else {
+                deliver(&ready, Err(error.to_string()));
+            }
         }
     }
 
@@ -935,6 +1465,7 @@ mod host {
         composition: ICoreWebView2CompositionController,
         callbacks: Callbacks,
     ) -> windows::core::Result<Rc<WebviewHost>> {
+        let _ = surface.set_visible(false);
         let visual = surface
             .platform_handle()
             .downcast::<IUnknown>()
@@ -945,10 +1476,15 @@ mod host {
         // The page starts hidden and empty; the surface shows it once its tab
         // is visible and something has been navigated to.
         unsafe { controller.SetIsVisible(false) }?;
-        if let Ok(controller) = controller.cast::<ICoreWebView2Controller3>() {
+        if let Some(color) = callbacks.default_background
+            && let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>()
+        {
+            let _ = unsafe { controller2.SetDefaultBackgroundColor(color) };
+        }
+        if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
             // GPUI owns DPI: it already re-lays-out and re-renders on a scale
             // change, and `sync_bounds` pushes the new factor down.
-            let _ = unsafe { controller.SetShouldDetectMonitorScaleChanges(false) };
+            let _ = unsafe { controller3.SetShouldDetectMonitorScaleChanges(false) };
         }
 
         let webview = unsafe { controller.CoreWebView2() }?;
@@ -968,7 +1504,9 @@ mod host {
             open_url,
             cursor_changed,
             focus_changed,
+            first_paint,
             web_resource,
+            default_background: _,
             foreground,
             background,
         } = callbacks;
@@ -995,6 +1533,18 @@ mod host {
         }));
         unsafe { webview.add_NavigationStarting(&started, &mut token) }?;
 
+        if let Ok(webview2) = webview.cast::<ICoreWebView2_2>() {
+            let dom_loaded = DOMContentLoadedEventHandler::create(Box::new({
+                let page_load = page_load.clone();
+                move |webview, _| {
+                    let url = webview.as_ref().map(source_of).unwrap_or_default();
+                    page_load(PageLoad::DomContentLoaded, url);
+                    Ok(())
+                }
+            }));
+            let _ = unsafe { webview2.add_DOMContentLoaded(&dom_loaded, &mut token) };
+        }
+
         let completed = NavigationCompletedEventHandler::create(Box::new({
             let page_load = page_load.clone();
             move |webview, _| {
@@ -1004,6 +1554,19 @@ mod host {
             }
         }));
         unsafe { webview.add_NavigationCompleted(&completed, &mut token) }?;
+
+        let web_message = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args.as_ref() {
+                let mut message = PWSTR::null();
+                if unsafe { args.TryGetWebMessageAsString(&mut message) }.is_ok()
+                    && take_pwstr(message) == FIRST_PAINT_MESSAGE
+                {
+                    first_paint();
+                }
+            }
+            Ok(())
+        }));
+        let _ = unsafe { webview.add_WebMessageReceived(&web_message, &mut token) };
 
         // Same-document navigation — a router pushing state — never reaches
         // `NavigationCompleted`, so the address bar and the back button would
@@ -1055,6 +1618,8 @@ mod host {
                     .AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
             }?;
             let environment = environment.clone();
+            let handler_foreground = foreground.clone();
+            let handler_background = background.clone();
             let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
                     return Ok(());
@@ -1073,10 +1638,10 @@ mod host {
                 };
                 let provider = provider.clone();
                 let environment = environment.clone();
-                let background = background.clone();
-                foreground
+                let background_exec = handler_background.clone();
+                handler_foreground
                     .spawn(async move {
-                        let resource = background.spawn(async move { provider(&url) }).await;
+                        let resource = background_exec.spawn(async move { provider(&url) }).await;
                         // Resumed on the foreground executor, i.e. the UI thread.
                         let response =
                             unsafe { SHCreateMemStream(Some(&resource.body)) }.and_then(|stream| {
@@ -1086,8 +1651,9 @@ mod host {
                                     ""
                                 };
                                 let headers = HSTRING::from(format!(
-                                    "Content-Type: {}\r\nCache-Control: no-store{disposition}",
-                                    resource.content_type
+                                    "Content-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store{disposition}",
+                                    resource.content_type,
+                                    resource.body.len()
                                 ));
                                 let reason = HSTRING::from(reason_phrase(resource.status));
                                 unsafe {
@@ -1167,21 +1733,42 @@ mod host {
         }));
         unsafe { composition.add_CursorChanged(&cursor_event, &mut token) }?;
 
+        WEBVIEW_RUNTIME.with(|runtime| {
+            let mut state = runtime.borrow_mut();
+            state.active_hosts = state.active_hosts.saturating_add(1);
+            state.idle_epoch = state.idle_epoch.wrapping_add(1);
+        });
+        schedule_keepalive(parent, &foreground, &background);
+
+        let resize = Rc::new(RefCell::new(ResizeThrottle {
+            controller: controller.clone(),
+            last_size: None,
+            last_applied: None,
+            pending_size: None,
+            timer_armed: false,
+            closed: false,
+        }));
+
         Ok(Rc::new(WebviewHost {
             webview: Webview(webview),
             controller,
             composition,
             surface,
             parent,
-            last_bounds: Cell::new(None),
+            last_surface_bounds: Cell::new(None),
+            resize,
             origin: Cell::new(Point::default()),
             scale: Cell::new(1.0),
-            visible: Cell::new(false),
+            controller_visible: Cell::new(false),
+            desired_portal_visible: Cell::new(false),
+            actual_portal_visible: Cell::new(false),
             focused,
             cursor,
             buttons: Cell::new(0),
             hovered: Cell::new(false),
             wheel_scroll: wheel_scroll_preferences(),
+            foreground,
+            background,
         }))
     }
 }
@@ -1210,7 +1797,7 @@ mod host {
 
     impl WebviewHost {
         pub fn sync_bounds(&self, _bounds: Bounds<Pixels>, _scale: f32) {}
-        pub fn set_visible(&self, _visible: bool) {}
+        pub fn set_visibility(&self, _controller_visible: bool, _portal_visible: bool) {}
         pub fn native_focus_within(&self) -> bool {
             false
         }
@@ -1244,13 +1831,18 @@ impl Deferred {
 }
 
 #[cfg(target_os = "windows")]
+pub fn prewarm_webview_runtime() {
+    host::prewarm_environment();
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) const PREVIEW_ORIGIN: &str = "https://waku-preview.local";
 
 #[cfg(target_os = "windows")]
 pub struct WebResource {
     pub status: i32,
     pub content_type: &'static str,
-    pub body: Vec<u8>,
+    pub body: std::sync::Arc<[u8]>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1263,7 +1855,13 @@ pub struct BrowserView {
     chromeless: bool,
     #[cfg(target_os = "windows")]
     web_resource_provider: Option<WebResourceProvider>,
+    #[cfg(target_os = "windows")]
+    default_background: Option<gpui::Rgba>,
     host: Option<Rc<WebviewHost>>,
+    /// Most recent page-area bounds and scale captured by `render_page_area`,
+    /// including frames before `host` finishes async creation so WebView2 gets
+    /// its real viewport size before its first navigation and paint.
+    latest_layout: Rc<Cell<Option<(Bounds<Pixels>, f32)>>>,
     /// Why the webview could not be created, shown in place of the page.
     host_error: Option<String>,
     /// Somewhere to navigate to as soon as the host lands. WebView2's
@@ -1277,6 +1875,25 @@ pub struct BrowserView {
     current_url: Option<String>,
     page_title: Option<String>,
     loading: bool,
+    controller_active: bool,
+    initial_content_ready: bool,
+    #[cfg(target_os = "windows")]
+    initial_load_settled: bool,
+    #[cfg(target_os = "windows")]
+    reveal_on_dom_content_loaded: bool,
+    #[cfg(target_os = "windows")]
+    post_paint_settle: std::time::Duration,
+    #[cfg(target_os = "windows")]
+    paint_probe_fallback: std::time::Duration,
+    #[cfg(target_os = "windows")]
+    paint_probe_sent: bool,
+    #[cfg(target_os = "windows")]
+    reveal_timer_running: bool,
+    #[cfg(target_os = "windows")]
+    reveal_epoch: u64,
+    #[cfg(target_os = "windows")]
+    initial_loader_scheduled: bool,
+    show_initial_loader: bool,
     can_go_back: bool,
     can_go_forward: bool,
     /// The user has edited the address since it last echoed the page, so page
@@ -1302,20 +1919,45 @@ pub struct BrowserView {
 impl BrowserView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self::new_blank(window, cx);
+        #[cfg(target_os = "windows")]
+        {
+            this.initial_content_ready = false;
+            this.initial_load_settled = false;
+            this.reveal_on_dom_content_loaded = true;
+            this.post_paint_settle = std::time::Duration::from_millis(16);
+            this.paint_probe_fallback = std::time::Duration::from_millis(450);
+        }
         this.build_webview(window, cx);
         this
     }
 
     #[cfg(target_os = "windows")]
-    pub fn new_html_preview(
+    pub fn new_embedded_preview(
         window: &mut Window,
         cx: &mut Context<Self>,
         provider: WebResourceProvider,
+        is_pdf: bool,
+        default_background: Option<gpui::Rgba>,
     ) -> Self {
         let mut this = Self::new_blank(window, cx);
         this.chromeless = true;
         this.web_resource_provider = Some(provider);
+        this.default_background = default_background;
+        this.initial_content_ready = false;
+        this.initial_load_settled = false;
+        this.reveal_on_dom_content_loaded = !is_pdf;
+        this.post_paint_settle = if is_pdf {
+            std::time::Duration::from_millis(120)
+        } else {
+            std::time::Duration::from_millis(16)
+        };
+        this.paint_probe_fallback = if is_pdf {
+            std::time::Duration::from_millis(900)
+        } else {
+            std::time::Duration::from_millis(450)
+        };
         this.build_webview(window, cx);
+        this.schedule_initial_loader(cx);
         this
     }
 
@@ -1446,6 +2088,7 @@ impl BrowserView {
             focus_handle,
             address,
             host: None,
+            latest_layout: Rc::new(Cell::new(None)),
             host_error: None,
             #[cfg(target_os = "windows")]
             pending_url: None,
@@ -1453,6 +2096,25 @@ impl BrowserView {
             current_url: None,
             page_title: None,
             loading: false,
+            controller_active: false,
+            initial_content_ready: true,
+            #[cfg(target_os = "windows")]
+            initial_load_settled: true,
+            #[cfg(target_os = "windows")]
+            reveal_on_dom_content_loaded: false,
+            #[cfg(target_os = "windows")]
+            post_paint_settle: std::time::Duration::ZERO,
+            #[cfg(target_os = "windows")]
+            paint_probe_fallback: std::time::Duration::ZERO,
+            #[cfg(target_os = "windows")]
+            paint_probe_sent: false,
+            #[cfg(target_os = "windows")]
+            reveal_timer_running: false,
+            #[cfg(target_os = "windows")]
+            reveal_epoch: 0,
+            #[cfg(target_os = "windows")]
+            initial_loader_scheduled: false,
+            show_initial_loader: false,
             can_go_back: false,
             can_go_forward: false,
             address_dirty: false,
@@ -1465,6 +2127,8 @@ impl BrowserView {
             chromeless: false,
             #[cfg(target_os = "windows")]
             web_resource_provider: None,
+            #[cfg(target_os = "windows")]
+            default_background: None,
             _subscriptions: vec![submit_subscription, focus_in_address, focus_out_surface],
         };
         this
@@ -1638,6 +2302,7 @@ impl BrowserView {
         let on_new_window = deferred.clone();
         let on_cursor = deferred.clone();
         let on_focus = deferred.clone();
+        let on_first_paint = deferred.clone();
         let on_ready = deferred.clone();
 
         host::WebviewHost::create(
@@ -1662,7 +2327,11 @@ impl BrowserView {
                 focus_changed: Box::new(move || {
                     on_focus.update(|_, cx| cx.notify());
                 }),
+                first_paint: Box::new(move || {
+                    on_first_paint.update(|this, cx| this.first_paint_reported(cx));
+                }),
                 web_resource: self.web_resource_provider.clone(),
+                default_background: self.default_background.map(host::color_from_rgba),
                 foreground: cx.foreground_executor().clone(),
                 background: cx.background_executor().clone(),
             },
@@ -1677,6 +2346,12 @@ impl BrowserView {
     fn webview_ready(&mut self, outcome: Result<Rc<WebviewHost>, String>, cx: &mut Context<Self>) {
         match outcome {
             Ok(host) => {
+                // Push the already-known viewport size and DPI before the
+                // first navigation starts so Chromium lays out and allocates
+                // its swapchain at the final size instead of 0x0 @ 1.0x.
+                if let Some((bounds, scale)) = self.latest_layout.get() {
+                    host.sync_bounds(bounds, scale);
+                }
                 self.host = Some(host);
                 // A URL typed before the page existed waits here rather than
                 // being dropped on the floor.
@@ -1707,6 +2382,108 @@ impl BrowserView {
         self.host_error = Some(tr!("browser.unavailable_on_platform"));
     }
 
+    #[cfg(target_os = "windows")]
+    fn schedule_initial_loader(&mut self, cx: &mut Context<Self>) {
+        if self.initial_content_ready || self.initial_loader_scheduled {
+            return;
+        }
+        self.initial_loader_scheduled = true;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.initial_content_ready {
+                    this.show_initial_loader = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn finish_initial_reveal(&mut self, cx: &mut Context<Self>) {
+        self.reveal_timer_running = false;
+        self.paint_probe_sent = false;
+        if self.initial_content_ready || !self.controller_active {
+            return;
+        }
+        self.initial_content_ready = true;
+        self.show_initial_loader = false;
+        cx.notify();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn first_paint_reported(&mut self, cx: &mut Context<Self>) {
+        if self.initial_content_ready || !self.controller_active || self.reveal_timer_running {
+            return;
+        }
+        self.reveal_timer_running = true;
+        let epoch = self.reveal_epoch;
+        let settle = self.post_paint_settle;
+        cx.spawn(async move |weak, cx| {
+            if !settle.is_zero() {
+                cx.background_executor().timer(settle).await;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                if this.reveal_epoch == epoch {
+                    this.finish_initial_reveal(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn maybe_schedule_initial_reveal(&mut self, cx: &mut Context<Self>) {
+        if self.initial_content_ready || !self.initial_load_settled || !self.controller_active {
+            return;
+        }
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        if !host.has_nonempty_bounds() {
+            if self.reveal_timer_running {
+                return;
+            }
+            self.reveal_timer_running = true;
+            let epoch = self.reveal_epoch;
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.reveal_epoch == epoch {
+                        this.reveal_timer_running = false;
+                        this.maybe_schedule_initial_reveal(cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.paint_probe_sent {
+            return;
+        }
+        self.paint_probe_sent = true;
+        host.probe_first_paint();
+        let epoch = self.reveal_epoch;
+        let fallback = self.paint_probe_fallback;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(fallback).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reveal_epoch == epoch
+                    && !this.initial_content_ready
+                    && this.controller_active
+                {
+                    this.finish_initial_reveal(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn page_load_changed(&mut self, event: PageLoad, url: String, cx: &mut Context<Self>) {
         match event {
@@ -1718,7 +2495,37 @@ impl BrowserView {
                 // Committed navigation supersedes whatever was frozen.
                 self.snapshot = None;
             }
-            PageLoad::Finished => self.loading = false,
+            PageLoad::DomContentLoaded => {
+                #[cfg(target_os = "windows")]
+                if !self.initial_content_ready {
+                    if self.reveal_on_dom_content_loaded {
+                        self.initial_load_settled = true;
+                        self.maybe_schedule_initial_reveal(cx);
+                    } else {
+                        cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1200))
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if !this.initial_content_ready && !this.initial_load_settled {
+                                    this.initial_load_settled = true;
+                                    this.maybe_schedule_initial_reveal(cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                return;
+            }
+            PageLoad::Finished => {
+                self.loading = false;
+                #[cfg(target_os = "windows")]
+                if !self.initial_content_ready {
+                    self.initial_load_settled = true;
+                    self.maybe_schedule_initial_reveal(cx);
+                }
+            }
         }
         if !url.is_empty() {
             self.current_url = Some(url);
@@ -1776,10 +2583,15 @@ impl BrowserView {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn navigate_to_url(&mut self, url: String, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        if !self.initial_content_ready {
+            self.schedule_initial_loader(cx);
+        }
         let Some(host) = &self.host else {
             #[cfg(target_os = "windows")]
             {
                 self.pending_url = Some(url);
+                cx.notify();
             }
             return;
         };
@@ -1791,7 +2603,9 @@ impl BrowserView {
         self.current_url = Some(url);
         self.address_dirty = false;
         self.echo_page_url(cx);
-        self.focus_page(cx);
+        if !self.chromeless {
+            self.focus_page(cx);
+        }
         cx.notify();
     }
 
@@ -1888,13 +2702,27 @@ impl BrowserView {
         // completion clears the pending flag and this hides the view anyway —
         // a blank page area beats a menu nobody can see.
         let covered_by_snapshot = occluded && !self.snapshot_pending;
-        let show = surface_visible && has_page && !covered_by_snapshot;
+        let controller_visible = surface_visible && has_page && !covered_by_snapshot;
+        let was_active = self.controller_active;
+        self.controller_active = controller_visible;
+        #[cfg(target_os = "windows")]
+        if was_active && !controller_visible && !self.initial_content_ready {
+            self.paint_probe_sent = false;
+            self.reveal_timer_running = false;
+            self.reveal_epoch = self.reveal_epoch.wrapping_add(1);
+        }
+        let _ = was_active;
+        let portal_visible = controller_visible && self.initial_content_ready;
         // AppKit leaves a hidden view as first responder, so a page focused at
         // the moment its tab is switched away would keep eating the keyboard.
-        if !show && host.native_focus_within() {
+        if !portal_visible && host.native_focus_within() {
             self.reclaim_native_keyboard(cx);
         }
-        host.set_visible(show);
+        host.set_visibility(controller_visible, portal_visible);
+        #[cfg(target_os = "windows")]
+        if controller_visible && !self.initial_content_ready {
+            self.maybe_schedule_initial_reveal(cx);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2069,6 +2897,10 @@ impl BrowserView {
         if let Some(host) = &self.host {
             let _ = host.webview.stop();
             self.loading = false;
+            if !self.initial_content_ready && self.navigation_requested {
+                self.initial_load_settled = true;
+                self.finish_initial_reveal(_cx);
+            }
             self.refresh_navigation_state();
             _cx.notify();
         }
@@ -2449,6 +3281,17 @@ impl BrowserView {
         });
     }
 
+    fn has_pending_navigation(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.pending_url.is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// The page area: a canvas that mirrors its layout into the native view's
     /// frame, plus the frozen snapshot while a GPUI overlay is above us on a
     /// window without the scene-overlay plane. The native webview paints
@@ -2458,10 +3301,14 @@ impl BrowserView {
     /// the full width.
     fn render_page_area(&self, theme: Theme) -> Div {
         let host = self.host.clone();
+        let latest_layout = self.latest_layout.clone();
         #[cfg(target_os = "windows")]
         let input = self.host.clone();
         #[cfg(target_os = "windows")]
         let focus = self.focus_handle.clone();
+        let show_loader = !self.initial_content_ready
+            && self.show_initial_loader
+            && (self.chromeless || self.navigation_requested || self.has_pending_navigation());
         div()
             .flex_1()
             .min_h_0()
@@ -2470,8 +3317,10 @@ impl BrowserView {
             .child(
                 canvas(
                     move |bounds, window, _| {
+                        let scale = window.scale_factor();
+                        latest_layout.set(Some((bounds, scale)));
                         if let Some(host) = &host {
-                            host.sync_bounds(bounds, window.scale_factor());
+                            host.sync_bounds(bounds, scale);
                         }
                         // A hitbox rather than a bare rectangle: it is what
                         // makes "is the pointer over the page" answer *no*
@@ -2481,7 +3330,9 @@ impl BrowserView {
                     },
                     move |_, _hitbox, _window, _| {
                         #[cfg(target_os = "windows")]
-                        if let Some(host) = input {
+                        if let Some(host) = input
+                            && host.is_portal_visible()
+                        {
                             Self::forward_page_input(host, focus, _hitbox, _window);
                         }
                     },
@@ -2489,6 +3340,25 @@ impl BrowserView {
                 .absolute()
                 .size_full(),
             )
+            .when(show_loader, |element| {
+                element.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .text_size(sp(12.5))
+                        .text_color(theme.text_tertiary)
+                        .child(crate::ui::motion::spin_slow(icon(
+                            "icons/loader-circle.svg",
+                            15.0,
+                            theme.text_tertiary,
+                        )))
+                        .when(self.chromeless, |el| el.child(tr!("files.loading_file"))),
+                )
+            })
             .when_some(
                 self.occluded.then(|| self.snapshot.clone()).flatten(),
                 |element, snapshot| {
@@ -2508,6 +3378,8 @@ impl BrowserView {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 enum PageLoad {
     Started,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    DomContentLoaded,
     Finished,
 }
 
@@ -2663,7 +3535,8 @@ impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
         self.reconcile_focus(window, cx);
-        if self.loading && !self.chromeless {
+        #[cfg(target_os = "macos")]
+        if self.loading && !self.chromeless && !cx.reduce_motion() {
             // `estimatedProgress` moves without any observable notification;
             // while a load is in flight the toolbar redraws with the frames.
             window.request_animation_frame();
@@ -2672,7 +3545,7 @@ impl Render for BrowserView {
         let body = if let Some(error) = self.host_error.clone() {
             self.render_host_error(error.into(), theme)
                 .into_any_element()
-        } else if self.navigation_requested || self.chromeless {
+        } else if self.navigation_requested || self.chromeless || self.has_pending_navigation() {
             self.render_page_area(theme).into_any_element()
         } else {
             self.render_start_page(theme).into_any_element()

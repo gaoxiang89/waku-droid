@@ -269,8 +269,7 @@ impl Waku {
         if editor.show_table_preview && office::is_delimited_table(path) {
             return Some(SearchTargetKind::Table);
         }
-        if self.state.markdown_preview
-            && right_panel::file_highlighter_language(path) == "markdown"
+        if self.state.markdown_preview && right_panel::file_highlighter_language(path) == "markdown"
         {
             return Some(SearchTargetKind::Markdown);
         }
@@ -690,8 +689,11 @@ impl Waku {
             ) => {
                 if let Some(editor_state) = &editor {
                     let content = editor_state.read(cx).content_shared();
-                    let (found, is_limited) =
-                        collect_search_matches(content.as_ref(), regex, Some(MAX_FILE_SEARCH_MATCHES));
+                    let (found, is_limited) = collect_search_matches(
+                        content.as_ref(),
+                        regex,
+                        Some(MAX_FILE_SEARCH_MATCHES),
+                    );
                     matches = found;
                     limited = is_limited;
                     if target_kind == Some(SearchTargetKind::Markdown)
@@ -1253,12 +1255,9 @@ impl Waku {
             ),
             _ => (search.matches.len(), search.current, search.limited),
         };
-        let has_matches = if html_mode {
-            !query_empty
-        } else {
-            total > 0
-        };
-        let replace_shown = search.replace_visible && writable && target == Some(SearchTargetKind::Text);
+        let has_matches = if html_mode { !query_empty } else { total > 0 };
+        let replace_shown =
+            search.replace_visible && writable && target == Some(SearchTargetKind::Text);
 
         let count_label: Option<SharedString> = if query_empty || html_mode {
             None
@@ -1303,32 +1302,35 @@ impl Waku {
                         this.toggle_file_search_flag(SearchFlagKind::CaseSensitive, cx);
                     }),
                 ))
-                .child(find_toggle(
-                    "find-toggle-word",
-                    "icons/whole-word.svg",
-                    tr!(
-                        "find.match_whole_word",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘W", "Ctrl+Alt+W")
-                    ),
-                    search.whole_word,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::WholeWord, cx);
-                    }),
-                ))
-                .child(find_toggle(
-                    "find-toggle-regex",
-                    "icons/regex.svg",
-                    tr!(
-                        "find.use_regex",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘R", "Ctrl+Alt+R")
-                    ),
-                    search.use_regex,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::Regex, cx);
-                    }),
-                )),
+                .when(!html_mode, |box_div| {
+                    box_div
+                        .child(find_toggle(
+                            "find-toggle-word",
+                            "icons/whole-word.svg",
+                            tr!(
+                                "find.match_whole_word",
+                                shortcut = crate::platform::primary_shortcut("⌥⌘W", "Ctrl+Alt+W")
+                            ),
+                            search.whole_word,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_file_search_flag(SearchFlagKind::WholeWord, cx);
+                            }),
+                        ))
+                        .child(find_toggle(
+                            "find-toggle-regex",
+                            "icons/regex.svg",
+                            tr!(
+                                "find.use_regex",
+                                shortcut = crate::platform::primary_shortcut("⌥⌘R", "Ctrl+Alt+R")
+                            ),
+                            search.use_regex,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_file_search_flag(SearchFlagKind::Regex, cx);
+                            }),
+                        ))
+                }),
             )
             .child(
                 div()

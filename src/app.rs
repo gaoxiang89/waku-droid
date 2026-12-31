@@ -1653,6 +1653,17 @@ impl Waku {
             )
             .detach();
 
+            #[cfg(target_os = "windows")]
+            cx.spawn(async move |_, cx| {
+                // Warm up the WebView2 loader and shared environment after
+                // startup settles without spawning any renderer process yet.
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                crate::browser::prewarm_webview_runtime();
+            })
+            .detach();
+
             // Host connections and daemon disconnects feed the sidebar and the
             // workspace; poll at 1 Hz to avoid blocking the UI thread.
             cx.spawn(async move |this, cx| {

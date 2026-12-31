@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{Context, Div, Entity, div};
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use uuid::Uuid;
 
 use super::*;
@@ -24,9 +24,93 @@ const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 /// Ceiling for embedded PDF documents served over the virtual origin.
 const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
+enum PdfLoadState {
+    Empty,
+    Loading,
+    Ready(Result<Arc<[u8]>, String>),
+}
+
+struct PdfCacheInner {
+    generation: u64,
+    state: PdfLoadState,
+}
+
+/// Single-flight in-memory cache for a previewed PDF document.
+///
+/// Prefetching starts in parallel with WebView2 creation and deduplicates
+/// Chromium PDF viewer requests (which ignore `no-store` or re-request the
+/// document) onto one daemon IPC transfer.
+struct PdfDocumentCache {
+    inner: Mutex<PdfCacheInner>,
+    ready: Condvar,
+}
+
+impl PdfDocumentCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PdfCacheInner {
+                generation: 0,
+                state: PdfLoadState::Empty,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut guard = self.inner.lock();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.state = PdfLoadState::Empty;
+        self.ready.notify_all();
+    }
+
+    fn get_or_load(
+        &self,
+        workspace: &waku_client::WorkspaceClient,
+        root: &Path,
+        relative_path: &str,
+    ) -> Result<Arc<[u8]>, String> {
+        self.get_or_load_with(|| {
+            markdown_images::read_workspace_bytes(workspace, root, relative_path, MAX_PDF_BYTES)
+                .map(Arc::<[u8]>::from)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn get_or_load_with(
+        &self,
+        loader: impl Fn() -> Result<Arc<[u8]>, String>,
+    ) -> Result<Arc<[u8]>, String> {
+        let mut guard = self.inner.lock();
+        loop {
+            match &guard.state {
+                PdfLoadState::Ready(result) => return result.clone(),
+                PdfLoadState::Loading => {
+                    self.ready.wait(&mut guard);
+                }
+                PdfLoadState::Empty => {
+                    let generation = guard.generation;
+                    guard.state = PdfLoadState::Loading;
+                    drop(guard);
+
+                    let result = loader();
+
+                    guard = self.inner.lock();
+                    if guard.generation == generation {
+                        guard.state = PdfLoadState::Ready(result.clone());
+                        self.ready.notify_all();
+                        return result;
+                    }
+                    self.ready.notify_all();
+                }
+            }
+        }
+    }
+}
+
 enum PreviewContent {
     Html(RwLock<String>),
-    Pdf,
+    Pdf(PdfDocumentCache),
 }
 
 pub struct HtmlPreviewSource {
@@ -36,6 +120,14 @@ pub struct HtmlPreviewSource {
     /// Workspace-relative path with `/` separators.
     main_relative: String,
     content: PreviewContent,
+}
+
+impl HtmlPreviewSource {
+    fn prefetch_pdf(&self) {
+        if let PreviewContent::Pdf(cache) = &self.content {
+            let _ = cache.get_or_load(&self.workspace, &self.root, &self.main_relative);
+        }
+    }
 }
 
 pub struct HtmlFilePreview {
@@ -96,17 +188,33 @@ impl Waku {
     /// Copy the current editor buffer into the preview source and reload an
     /// already-open webview. First-time creation reads the buffer directly and
     /// loads the URL itself once the native host lands.
-    pub(super) fn sync_html_preview_document(&mut self, relative_path: &str, cx: &mut Context<Self>) {
+    pub(super) fn sync_html_preview_document(
+        &mut self,
+        relative_path: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(editor) = self.right_panel_file_editors.get(relative_path) else {
             return;
         };
-        let content = editor.state.read(cx).content().to_owned();
-        if let Some(preview) = &editor.html_preview {
-            if let PreviewContent::Html(html) = &preview.source.content {
+        let Some(preview) = editor.html_preview.as_ref() else {
+            return;
+        };
+        match &preview.source.content {
+            PreviewContent::Html(html) => {
+                let content = editor.state.read(cx).content().to_owned();
                 *html.write() = content;
             }
-            preview.view.update(cx, |view, cx| view.reload_page(cx));
+            PreviewContent::Pdf(cache) => {
+                cache.invalidate();
+                let source = preview.source.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        source.prefetch_pdf();
+                    })
+                    .detach();
+            }
         }
+        preview.view.update(cx, |view, cx| view.reload_page(cx));
     }
 
     pub(super) fn refresh_html_preview(&mut self, relative_path: &str, cx: &mut Context<Self>) {
@@ -127,19 +235,35 @@ impl Waku {
         let Some(editor) = self.right_panel_file_editors.get(relative_path) else {
             return;
         };
-        let content = editor.state.read(cx).content().to_owned();
-        if let Some(preview) = &editor.html_preview {
-            if let PreviewContent::Html(html) = &preview.source.content {
+        let Some(preview) = editor.html_preview.as_ref() else {
+            return;
+        };
+        match &preview.source.content {
+            PreviewContent::Html(html) => {
+                let content = editor.state.read(cx).content().to_owned();
                 *html.write() = content;
             }
-            let entry_url = preview.entry_url.clone();
-            preview
-                .view
-                .update(cx, |view, cx| view.navigate_to_url(entry_url, cx));
+            PreviewContent::Pdf(cache) => {
+                cache.invalidate();
+                let source = preview.source.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        source.prefetch_pdf();
+                    })
+                    .detach();
+            }
         }
+        let entry_url = preview.entry_url.clone();
+        preview
+            .view
+            .update(cx, |view, cx| view.navigate_to_url(entry_url, cx));
     }
 
-    pub(super) fn open_html_preview_devtools(&mut self, relative_path: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_html_preview_devtools(
+        &mut self,
+        relative_path: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(preview) = self
             .right_panel_file_editors
             .get(relative_path)
@@ -190,8 +314,9 @@ impl Waku {
                 return div();
             };
             let preview_id = Uuid::new_v4();
-            let content = if is_pdf_file(relative_path) {
-                PreviewContent::Pdf
+            let is_pdf = is_pdf_file(relative_path);
+            let content = if is_pdf {
+                PreviewContent::Pdf(PdfDocumentCache::new())
             } else {
                 PreviewContent::Html(RwLock::new(editor.state.read(cx).content().to_owned()))
             };
@@ -202,10 +327,26 @@ impl Waku {
                 main_relative: relative_path.replace('\\', "/"),
                 content,
             });
+            if is_pdf {
+                let prefetch = source.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        prefetch.prefetch_pdf();
+                    })
+                    .detach();
+            }
             let url = preview_url(preview_id, relative_path);
             let provider = make_provider(source.clone());
-            let view =
-                cx.new(|cx| crate::browser::BrowserView::new_html_preview(window, cx, provider));
+            let default_background = is_pdf.then(|| gpui::Rgba::from(Theme::current(cx).surface));
+            let view = cx.new(|cx| {
+                crate::browser::BrowserView::new_embedded_preview(
+                    window,
+                    cx,
+                    provider,
+                    is_pdf,
+                    default_background,
+                )
+            });
             // Native host creation is async: when it lands and navigates, the
             // app must re-render so `sync_browser_webviews` flips the portal
             // visible even if the window is otherwise idle.
@@ -240,15 +381,10 @@ fn serve(source: &HtmlPreviewSource, uri: &str) -> WebResource {
             PreviewContent::Html(html) => WebResource {
                 status: 200,
                 content_type: "text/html; charset=utf-8",
-                body: html.read().as_bytes().to_vec(),
+                body: Arc::from(html.read().as_bytes()),
             },
-            PreviewContent::Pdf => {
-                match markdown_images::read_workspace_bytes(
-                    &source.workspace,
-                    &source.root,
-                    &source.main_relative,
-                    MAX_PDF_BYTES,
-                ) {
+            PreviewContent::Pdf(cache) => {
+                match cache.get_or_load(&source.workspace, &source.root, &source.main_relative) {
                     Ok(bytes) => WebResource {
                         status: 200,
                         content_type: "application/pdf",
@@ -261,7 +397,7 @@ fn serve(source: &HtmlPreviewSource, uri: &str) -> WebResource {
             }
         },
         Ok(Resolved::File(relative_path)) => {
-            if matches!(source.content, PreviewContent::Pdf) {
+            if matches!(source.content, PreviewContent::Pdf(_)) {
                 return plain_text_error(404, b"Asset not found");
             }
             match markdown_images::read_workspace_bytes(
@@ -273,7 +409,7 @@ fn serve(source: &HtmlPreviewSource, uri: &str) -> WebResource {
                 Ok(bytes) => WebResource {
                     status: 200,
                     content_type: mime_for_path(&relative_path),
-                    body: bytes,
+                    body: Arc::from(bytes),
                 },
                 Err(_) => plain_text_error(404, b"Asset not found"),
             }
@@ -286,7 +422,7 @@ fn plain_text_error(status: i32, message: &[u8]) -> WebResource {
     WebResource {
         status,
         content_type: "text/plain; charset=utf-8",
-        body: message.to_vec(),
+        body: Arc::from(message),
     }
 }
 
@@ -518,5 +654,100 @@ mod tests {
             resolve_request(id, relative, &url),
             Ok(Resolved::MainDocument)
         );
+    }
+
+    #[test]
+    fn pdf_document_cache_deduplicates_concurrent_loads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(PdfDocumentCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                cache.get_or_load_with(|| {
+                    let count = calls.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        // Hold the single-flight load open briefly so sibling threads wait.
+                        barrier.wait();
+                    }
+                    Ok(Arc::from(b"%PDF-1.7-payload".as_slice()))
+                })
+            }));
+        }
+        // Release the loader thread once it reaches the barrier.
+        barrier.wait();
+
+        for handle in handles {
+            let bytes = handle.join().unwrap().unwrap();
+            assert_eq!(bytes.as_ref(), b"%PDF-1.7-payload");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent hits serve from memory without invoking the loader again.
+        let cached = cache
+            .get_or_load_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::from(b"stale".as_slice()))
+            })
+            .unwrap();
+        assert_eq!(cached.as_ref(), b"%PDF-1.7-payload");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pdf_document_cache_invalidate_triggers_fresh_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = PdfDocumentCache::new();
+        let calls = AtomicUsize::new(0);
+
+        let first = cache
+            .get_or_load_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::from(b"v1".as_slice()))
+            })
+            .unwrap();
+        assert_eq!(first.as_ref(), b"v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        cache.invalidate();
+
+        let second = cache
+            .get_or_load_with(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::from(b"v2".as_slice()))
+            })
+            .unwrap();
+        assert_eq!(second.as_ref(), b"v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pdf_document_cache_reloads_when_invalidated_mid_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = PdfDocumentCache::new();
+        let calls = AtomicUsize::new(0);
+
+        let bytes = cache
+            .get_or_load_with(|| {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    cache.invalidate();
+                    Ok(Arc::from(b"stale-v1".as_slice()))
+                } else {
+                    Ok(Arc::from(b"fresh-v2".as_slice()))
+                }
+            })
+            .unwrap();
+
+        assert_eq!(bytes.as_ref(), b"fresh-v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

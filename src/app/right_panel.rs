@@ -1484,6 +1484,14 @@ fn svg_preview(source: &str) -> Arc<gpui::Image> {
     ))
 }
 
+/// Lightweight well-formedness check used during live split SVG editing so
+/// half-typed tags keep showing the previous valid render instead of flashing
+/// an error frame.
+fn is_valid_svg_xml(source: &str) -> bool {
+    roxmltree::Document::parse(source)
+        .is_ok_and(|doc| doc.root_element().tag_name().name().eq_ignore_ascii_case("svg"))
+}
+
 fn encoding_label(encoding: waku_client::workspace::TextFileEncoding) -> &'static str {
     use waku_client::workspace::TextFileEncoding;
     match encoding {
@@ -3474,6 +3482,17 @@ mod tests {
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(256 * 1024), "256 KB");
         assert_eq!(format_byte_size(12 * 1024 * 1024), "12.0 MB");
+    }
+
+    #[test]
+    fn valid_svg_xml_rejects_partial_edits() {
+        assert!(is_valid_svg_xml(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>"#
+        ));
+        assert!(!is_valid_svg_xml(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10""#
+        ));
+        assert!(!is_valid_svg_xml("<div>not svg</div>"));
     }
 
     #[test]
@@ -7312,18 +7331,32 @@ impl Waku {
         let preview_toggle = (is_markdown || is_svg || is_html || is_table).then(|| {
             let path = relative_path.clone();
             let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
-                if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
-                    editor.split_preview = false;
-                }
+                let was_split = this
+                    .right_panel_file_editors
+                    .get_mut(&path)
+                    .map(|editor| std::mem::replace(&mut editor.split_preview, false))
+                    .unwrap_or(false);
                 #[cfg(target_os = "windows")]
                 if is_html {
-                    this.toggle_html_preview(&path, cx);
+                    if was_split {
+                        if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
+                            editor.show_html_preview = true;
+                        }
+                        this.sync_html_preview_document(&path, cx);
+                        cx.notify();
+                    } else {
+                        this.toggle_html_preview(&path, cx);
+                    }
                     this.refresh_file_search_for_preview_toggle(cx);
                     return;
                 }
                 if is_table {
                     if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
-                        editor.show_table_preview = !editor.show_table_preview;
+                        editor.show_table_preview = if was_split {
+                            true
+                        } else {
+                            !editor.show_table_preview
+                        };
                         this.refresh_file_search_for_preview_toggle(cx);
                         cx.notify();
                     }
@@ -7331,7 +7364,11 @@ impl Waku {
                 }
                 if is_svg {
                     if let Some(editor) = this.right_panel_file_editors.get_mut(&path) {
-                        editor.show_svg_source = !editor.show_svg_source;
+                        editor.show_svg_source = if was_split {
+                            false
+                        } else {
+                            !editor.show_svg_source
+                        };
                         if !editor.show_svg_source {
                             let img = svg_preview(editor.state.read(cx).content());
                             editor.image = Some(img.clone());
@@ -7343,6 +7380,11 @@ impl Waku {
                         this.refresh_file_search_for_preview_toggle(cx);
                         cx.notify();
                     }
+                } else if was_split {
+                    this.state.markdown_preview = true;
+                    this.refresh_file_search_for_preview_toggle(cx);
+                    this.save();
+                    cx.notify();
                 } else {
                     this.toggle_markdown_preview(cx);
                 }
@@ -7718,13 +7760,16 @@ impl Waku {
                                 && editor.live_preview_epoch == epoch
                             {
                                 if is_svg {
-                                    let img = svg_preview(editor.state.read(cx).content());
-                                    editor.image = Some(img.clone());
-                                    if let Some(viewer) = &editor.image_view {
-                                        let source = gpui::ImageSource::from(img);
-                                        viewer.update(cx, |v, cx| v.set_source(source, cx));
+                                    let text = editor.state.read(cx).content();
+                                    if is_valid_svg_xml(text) {
+                                        let img = svg_preview(text);
+                                        editor.image = Some(img.clone());
+                                        if let Some(viewer) = &editor.image_view {
+                                            let source = gpui::ImageSource::from(img);
+                                            viewer.update(cx, |v, cx| v.set_source(source, cx));
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
                                 }
                                 #[cfg(target_os = "windows")]
                                 if html_preview::is_html_file(&path)
