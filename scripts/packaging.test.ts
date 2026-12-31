@@ -54,6 +54,14 @@ test("Windows packaging drops legacy Computer Use artifacts", () => {
   expect(installer).toContain('Name: "{app}\\resources\\computer-use\\CUA-LICENSE"');
 });
 
+test("Windows packaging ships the out-of-band ConPTY sidecar", () => {
+  const bundler = read("scripts/bundle-windows.ts");
+  const installer = read("resources/windows/narel.iss");
+  expect(bundler).toContain("ensureWindowsConpty({");
+  expect(installer).toContain('Source: "{#StageDir}\\conpty.dll"');
+  expect(installer).toContain('Source: "{#StageDir}\\OpenConsole.exe"');
+});
+
 test("Linux installer rejects unpublished downloads and accepts a local bundle", () => {
   const shell = process.platform === "win32"
     ? "C:/Program Files/Git/bin/bash.exe"

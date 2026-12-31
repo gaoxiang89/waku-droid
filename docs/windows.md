@@ -25,8 +25,9 @@ If even the default Narel folder contains Waku, Setup selects a separate
 anywhere and run `narel.exe` (or `<dir>\bin\narel.exe` from a terminal).
 
 **Keep the installation folder intact.** Narel looks for `narel-daemon.exe`
-beside the desktop executable and the Linux daemons under `remote/` for
-WSL and SSH connections. Create a shortcut if you want to launch it elsewhere.
+beside the desktop executable, its Microsoft ConPTY sidecar (`conpty.dll` and
+`OpenConsole.exe`), and the Linux daemons under `remote/` for WSL and SSH
+connections. Create a shortcut if you want to launch it elsewhere.
 
 A portable copy still updates itself: the updater passes the running
 directory to the installer, so it replaces that copy in place rather than

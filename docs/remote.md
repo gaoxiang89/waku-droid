@@ -269,7 +269,10 @@ Remote state lives in `~/.cache/narel[-dev]/server/` on Unix and
 - Hosts can be Linux, macOS, or Windows on x86_64 or aarch64, but a Windows
   host needs a `narel-daemon-windows-<arch>.exe` for that architecture. The
   Windows x64 package carries one; the current release workflow does not
-  build a Windows ARM64 daemon.
+  build a Windows ARM64 daemon. For full mouse tracking on a remote Windows
+  host, stage Microsoft's `conpty.dll` and `OpenConsole.exe` beside that
+  daemon; the Windows x64 package includes them and deployment uploads them
+  automatically when present.
 - On Windows, keeping the daemon alive after the SSH session closes depends
   on the OpenSSH job object allowing `CREATE_BREAKAWAY_FROM_JOB`. When it
   does not, the fallback process is stopped with the session.

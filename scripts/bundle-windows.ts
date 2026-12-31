@@ -19,6 +19,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ensureWindowsConpty } from "./conpty";
 
 const packageName = "waku";
 const projectRoot = resolve(import.meta.dir, "..");
@@ -214,6 +215,11 @@ try {
   // itself, so the layout is what makes an extracted zip runnable in place.
   const packageDirectory = join(staging, packageDirectoryName);
   await mkdir(packageDirectory, { recursive: true });
+  await ensureWindowsConpty({
+    targetDirectory,
+    destinations: [packageDirectory],
+    required: true,
+  });
   for (const file of ["narel.exe", "narel-daemon.exe"]) {
     await copyFile(join(releaseDirectory, file), join(packageDirectory, file));
   }

@@ -683,6 +683,97 @@ fn windows_install_script(fingerprint: &str, size: u64, force: bool) -> String {
     )
 }
 
+const WINDOWS_CONPTY_DLL: &str = "conpty.dll";
+const WINDOWS_OPEN_CONSOLE: &str = "OpenConsole.exe";
+
+#[derive(Clone, Debug)]
+struct WindowsSidecars {
+    dll: PathBuf,
+    open_console: PathBuf,
+}
+
+impl WindowsSidecars {
+    /// The daemon's own directory holds the sidecar Microsoft ConPTY files in
+    /// the Windows package and debug target. Cross-desktop builds can stage
+    /// them beside a manually supplied Windows daemon artifact.
+    fn beside(artifact: &Path) -> Option<Self> {
+        let directory = artifact.parent()?;
+        let dll = directory.join(WINDOWS_CONPTY_DLL);
+        let open_console = directory.join(WINDOWS_OPEN_CONSOLE);
+        (dll.is_file() && open_console.is_file()).then_some(Self { dll, open_console })
+    }
+
+    fn sizes(&self) -> anyhow::Result<WindowsSidecarSizes> {
+        Ok(WindowsSidecarSizes {
+            dll: std::fs::metadata(&self.dll)
+                .with_context(|| format!("could not inspect {}", self.dll.display()))?
+                .len(),
+            open_console: std::fs::metadata(&self.open_console)
+                .with_context(|| format!("could not inspect {}", self.open_console.display()))?
+                .len(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowsSidecarSizes {
+    dll: u64,
+    open_console: u64,
+}
+
+/// Installs the Microsoft ConPTY sidecar next to the remote Windows daemon.
+/// Kept separate from [`windows_install_script`] so the PowerShell payload
+/// stays under the cmd.exe/OpenSSH command-line limit. Reuses the files when
+/// both sizes already match; otherwise streams them after printing `upload`.
+fn windows_sidecars_install_script(sizes: WindowsSidecarSizes) -> String {
+    let dir_rel = windows_remote_directory();
+    let dll_size = sizes.dll;
+    let open_console_size = sizes.open_console;
+    format!(
+        "Set-StrictMode -Off;$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';\
+         $O=[Console]::Out;$E=[Console]::Error;$m1=$null;$m2=$null;\
+         function _d($p){{if($p){{try{{[IO.File]::Delete($p)}}catch{{}}}}}};\
+         function _q([int]$c){{_d $m1;_d $m2;$O.Flush();$E.Flush();[Environment]::Exit($c)}};\
+         try{{\
+           $h=if($env:USERPROFILE){{$env:USERPROFILE}}else{{$HOME}};\
+           $d=\"$h\\{dir_rel}\";\
+           $sd1='{WINDOWS_CONPTY_DLL}';$sz1=[int64]{dll_size};$sd2='{WINDOWS_OPEN_CONSOLE}';$sz2=[int64]{open_console_size};\
+           $p1=\"$d\\$sd1\";$p2=\"$d\\$sd2\";\
+           $ok=[IO.File]::Exists($p1) -and [IO.FileInfo]::new($p1).Length -eq $sz1 -and [IO.File]::Exists($p2) -and [IO.FileInfo]::new($p2).Length -eq $sz2;\
+           if($ok){{$O.WriteLine('ready');_q 0}};\
+           [void][IO.Directory]::CreateDirectory($d);\
+           {WINDOWS_OPEN_STDIN_FN}\
+           $g=\"$PID.$([guid]::NewGuid().Guid)\";$m1=\"$p1.$g.tmp\";$m2=\"$p2.$g.tmp\";\
+           $O.WriteLine('upload');$O.Flush();\
+           $in=Stdin;\
+           try{{\
+             function _r($path,[int64]$count){{\
+               $fs=[IO.File]::Create($path);\
+               try{{\
+                 $buf=[byte[]]::new(65536);$rem=$count;\
+                 while($rem -gt 0){{\
+                   $n=$in.Read($buf,0,[Math]::Min(65536,$rem));\
+                   if($n -le 0){{break}};\
+                   $fs.Write($buf,0,$n);$rem-=$n\
+                 }}\
+                 if($rem -gt 0){{throw \"incomplete ($rem B left)\"}}\
+               }}finally{{$fs.Dispose()}}\
+             }};\
+             _r $m1 $sz1;_r $m2 $sz2\
+           }}finally{{if($in){{$in.Dispose()}}}};\
+           $lp=\"$d\\install.lock\";$lk=$null;\
+           for($n=0;$n -lt 100;$n++){{try{{$lk=[IO.File]::Open($lp,'OpenOrCreate','ReadWrite','None');break}}catch{{Start-Sleep -m 50}}}};\
+           if(-not $lk){{throw 'lock timeout'}};\
+           try{{\
+             foreach($f in [IO.Directory]::GetFiles($d,'*.old.*')){{_d $f}};\
+             if([IO.File]::Exists($p1)){{$old=\"$p1.old.$g\";[IO.File]::Move($p1,$old);_d $old}};[IO.File]::Move($m1,$p1);\
+             if([IO.File]::Exists($p2)){{$old=\"$p2.old.$g\";[IO.File]::Move($p2,$old);_d $old}};[IO.File]::Move($m2,$p2)\
+           }}finally{{$lk.Dispose()}};\
+           $O.WriteLine('installed');_q 0\
+         }}catch{{$E.WriteLine($_.Exception.Message);_q 1}}"
+    )
+}
+
 #[derive(Clone, Copy)]
 enum InstallSource {
     WslPath,
@@ -763,6 +854,14 @@ fn deploy_ssh(
     artifact: &Artifact,
     force: bool,
 ) -> anyhow::Result<DeployOutcome> {
+    let windows_sidecars = (target.os == RemoteOs::Windows)
+        .then(|| WindowsSidecars::beside(&artifact.path))
+        .flatten();
+    let sidecar_sizes = windows_sidecars
+        .as_ref()
+        .map(WindowsSidecars::sizes)
+        .transpose()?
+        .unwrap_or_default();
     let remote_command = match target.os {
         RemoteOs::Linux | RemoteOs::Darwin => {
             let script = install_script(&artifact.fingerprint, force, InstallSource::Stdin);
@@ -847,6 +946,10 @@ fn deploy_ssh(
             drop(stdin);
             let status = wait_with_deadline(&mut child, Duration::from_secs(10));
             if status.is_some_and(|status| status.success()) {
+                drop(job.take());
+                if let Some(sidecars) = &windows_sidecars {
+                    deploy_windows_sidecars_ssh(connection, target, sidecars, &sidecar_sizes)?;
+                }
                 return Ok(DeployOutcome::Reused);
             }
             if status.is_none() {
@@ -871,13 +974,17 @@ fn deploy_ssh(
 
     let install_deadline = std::time::Instant::now() + SSH_INSTALL_TIMEOUT;
     let (upload_tx, upload_rx) = crossbeam_channel::bounded(1);
-    let artifact_path = artifact.path.clone();
+    let upload_paths = vec![artifact.path.clone()];
+    let expected_upload_size = artifact.size;
     std::thread::Builder::new()
         .name("waku-ssh-upload".into())
         .spawn(move || {
             let result = (|| -> std::io::Result<u64> {
-                let mut source = std::fs::File::open(&artifact_path)?;
-                let copied = std::io::copy(&mut source, &mut stdin)?;
+                let mut copied = 0_u64;
+                for path in upload_paths {
+                    let mut source = std::fs::File::open(&path)?;
+                    copied += std::io::copy(&mut source, &mut stdin)?;
+                }
                 stdin.flush()?;
                 Ok(copied)
             })();
@@ -897,11 +1004,10 @@ fn deploy_ssh(
         }
     };
     match uploaded {
-        Ok(copied) if copied == artifact.size => {}
+        Ok(copied) if copied == expected_upload_size => {}
         Ok(copied) => {
             let message = format!(
-                "daemon upload was truncated: wrote {copied} of {} bytes",
-                artifact.size
+                "daemon upload was truncated: wrote {copied} of {expected_upload_size} bytes"
             );
             return Err(failure(&mut child, &mut job, &message));
         }
@@ -921,6 +1027,10 @@ fn deploy_ssh(
     }
     let status = wait_with_deadline(&mut child, Duration::from_secs(10));
     if installed.is_ok() && status.is_some_and(|status| status.success()) {
+        drop(job.take());
+        if let Some(sidecars) = &windows_sidecars {
+            deploy_windows_sidecars_ssh(connection, target, sidecars, &sidecar_sizes)?;
+        }
         return Ok(DeployOutcome::Installed);
     }
     if status.is_none() {
@@ -933,6 +1043,160 @@ fn deploy_ssh(
     Err(anyhow!(
         "{}",
         with_detail("could not install narel-daemon", &format_stderr())
+    ))
+}
+
+fn deploy_windows_sidecars_ssh(
+    connection: &Connection,
+    target: RemoteTarget,
+    sidecars: &WindowsSidecars,
+    sizes: &WindowsSidecarSizes,
+) -> anyhow::Result<()> {
+    let script = windows_sidecars_install_script(*sizes);
+    let remote_command = wrap_windows_script(target.windows_shell, &script);
+    let mut command = ssh::upload_command(connection)?;
+    command
+        .arg(remote_command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("could not run ssh")?;
+    let mut job = adopt_child_into_kill_job(&child);
+    let mut stdin = child.stdin.take().context("ssh stdin is unavailable")?;
+    let stdout = child.stdout.take().context("ssh stdout is unavailable")?;
+    let stderr = StderrTail::capture(child.stderr.take().context("ssh stderr is unavailable")?);
+    let (lines_tx, lines) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let fail = |child: &mut std::process::Child, job: &mut Option<ChildJob>, message: &str| {
+        let _ = child.kill();
+        drop(job.take());
+        let _ = child.wait();
+        anyhow!(
+            "{}",
+            with_detail(
+                message,
+                &ssh::append_auth_hint(connection, stderr.finish_and_text())
+            )
+        )
+    };
+    let status_line = match wait_for_status_line(&lines, &["ready", "upload"], SSH_STATUS_TIMEOUT) {
+        Ok(line) => line,
+        Err(StatusWaitError::Timeout) => {
+            return Err(fail(
+                &mut child,
+                &mut job,
+                "timed out preparing the Windows ConPTY sidecar",
+            ));
+        }
+        Err(StatusWaitError::Disconnected(unexpected)) => {
+            drop(stdin);
+            let _ = wait_with_deadline(&mut child, Duration::from_secs(5));
+            drop(job.take());
+            let message = match unexpected {
+                Some(line) => format!("unexpected Windows ConPTY sidecar status {line:?}"),
+                None => format!(
+                    "could not prepare the Windows ConPTY sidecar on {}",
+                    connection.name
+                ),
+            };
+            return Err(anyhow!(
+                "{}",
+                with_detail(
+                    &message,
+                    &ssh::append_auth_hint(connection, stderr.finish_and_text())
+                )
+            ));
+        }
+    };
+    if status_line == "ready" {
+        drop(stdin);
+        let status = wait_with_deadline(&mut child, Duration::from_secs(10));
+        if status.is_some_and(|status| status.success()) {
+            drop(job.take());
+            return Ok(());
+        }
+        return Err(fail(
+            &mut child,
+            &mut job,
+            "could not reuse the Windows ConPTY sidecar",
+        ));
+    }
+    let dll = sidecars.dll.clone();
+    let open_console = sidecars.open_console.clone();
+    let expected = sizes.dll + sizes.open_console;
+    let (upload_tx, upload_rx) = crossbeam_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("waku-ssh-conpty-upload".into())
+        .spawn(move || {
+            let result = (|| -> std::io::Result<u64> {
+                let mut copied = 0_u64;
+                for path in [dll, open_console] {
+                    let mut source = std::fs::File::open(&path)?;
+                    copied += std::io::copy(&mut source, &mut stdin)?;
+                }
+                stdin.flush()?;
+                Ok(copied)
+            })();
+            drop(stdin);
+            let _ = upload_tx.send(result);
+        })
+        .context("could not start the ConPTY sidecar uploader")?;
+    let uploaded = match upload_rx.recv_timeout(SSH_INSTALL_TIMEOUT) {
+        Ok(result) => result,
+        Err(_) => {
+            return Err(fail(
+                &mut child,
+                &mut job,
+                "timed out uploading the Windows ConPTY sidecar",
+            ));
+        }
+    };
+    match uploaded {
+        Ok(copied) if copied == expected => {}
+        Ok(copied) => {
+            let message = format!(
+                "Windows ConPTY sidecar upload was truncated: wrote {copied} of {expected} bytes"
+            );
+            return Err(fail(&mut child, &mut job, &message));
+        }
+        Err(error) => {
+            let message = format!("could not upload the Windows ConPTY sidecar: {error}");
+            return Err(fail(&mut child, &mut job, &message));
+        }
+    }
+    let installed = wait_for_status_line(&lines, &["installed"], SSH_INSTALL_TIMEOUT);
+    if let Err(StatusWaitError::Timeout) = installed {
+        return Err(fail(
+            &mut child,
+            &mut job,
+            "timed out installing the Windows ConPTY sidecar",
+        ));
+    }
+    let status = wait_with_deadline(&mut child, Duration::from_secs(10));
+    if installed.is_ok() && status.is_some_and(|status| status.success()) {
+        drop(job.take());
+        return Ok(());
+    }
+    if status.is_none() {
+        let _ = child.kill();
+        drop(job.take());
+        let _ = child.wait();
+    } else {
+        drop(job.take());
+    }
+    Err(anyhow!(
+        "{}",
+        with_detail(
+            "could not install the Windows ConPTY sidecar",
+            &ssh::append_auth_hint(connection, stderr.finish_and_text())
+        )
     ))
 }
 
@@ -1119,6 +1383,18 @@ mod tests {
     #[test]
     fn windows_install_command_fits_cmd_length_limit() {
         let script = windows_install_script("0123456789abcdef", 28_922_880, false);
+        let sidecars = windows_sidecars_install_script(WindowsSidecarSizes {
+            dll: 110_112,
+            open_console: 1_066_528,
+        });
+        assert!(sidecars.contains(WINDOWS_CONPTY_DLL));
+        assert!(sidecars.contains(WINDOWS_OPEN_CONSOLE));
+        let sidecars_wrapped = ssh::wrap_powershell_script(&sidecars);
+        assert!(
+            sidecars_wrapped.len() < 7500,
+            "wrapped sidecar command length {} exceeded 7500",
+            sidecars_wrapped.len()
+        );
         let wrapped = ssh::wrap_powershell_script(&script);
         assert!(
             wrapped.len() < 7500,
@@ -1276,6 +1552,113 @@ mod tests {
             out3.lines().map(str::trim).collect::<Vec<_>>(),
             ["upload", "installed"]
         );
+    }
+
+    #[test]
+    fn windows_sidecars_are_discovered_beside_the_daemon_artifact() {
+        let root = std::env::temp_dir().join(format!("waku-conpty-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let daemon = root.join("narel-daemon.exe");
+        std::fs::write(&daemon, b"daemon").unwrap();
+        assert!(WindowsSidecars::beside(&daemon).is_none());
+        std::fs::write(root.join(WINDOWS_CONPTY_DLL), b"dll").unwrap();
+        std::fs::write(root.join(WINDOWS_OPEN_CONSOLE), b"console").unwrap();
+        let sidecars = WindowsSidecars::beside(&daemon).unwrap();
+        let sizes = sidecars.sizes().unwrap();
+        assert_eq!(sizes.dll, 3);
+        assert_eq!(sizes.open_console, 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sidecar_script_uploads_reuses_and_repairs_missing_files() {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let root = std::env::temp_dir().join(format!("waku-win-conpty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dll_bytes = b"conpty-dll-bytes";
+        let open_console_bytes = b"open-console-bytes";
+        let sizes = WindowsSidecarSizes {
+            dll: dll_bytes.len() as u64,
+            open_console: open_console_bytes.len() as u64,
+        };
+        let run_installer = |send_bytes: bool| -> (String, String, bool) {
+            let script = windows_sidecars_install_script(sizes);
+            let wrapped = ssh::wrap_powershell_script(&script);
+            let encoded = wrapped.split_whitespace().last().unwrap();
+            let mut child = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-NoLogo",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    encoded,
+                ])
+                .env("USERPROFILE", &root)
+                .env("HOME", &root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut first = String::new();
+            stdout.read_line(&mut first).unwrap();
+            if send_bytes {
+                assert_eq!(first.trim(), "upload");
+                stdin.write_all(dll_bytes).unwrap();
+                stdin.write_all(open_console_bytes).unwrap();
+                stdin.flush().unwrap();
+            }
+            drop(stdin);
+            let mut rest = String::new();
+            stdout.read_to_string(&mut rest).unwrap();
+            let status = child.wait().unwrap();
+            let mut err = String::new();
+            if let Some(mut se) = child.stderr {
+                let _ = se.read_to_string(&mut err);
+            }
+            (
+                format!("{first}{rest}").trim().to_owned(),
+                err,
+                status.success(),
+            )
+        };
+
+        let (out1, err1, ok1) = run_installer(true);
+        assert!(
+            ok1,
+            "fresh sidecar install failed: out={out1:?} err={err1:?}"
+        );
+        assert_eq!(
+            out1.lines().map(str::trim).collect::<Vec<_>>(),
+            ["upload", "installed"]
+        );
+        let remote_dir = root.join(windows_remote_directory());
+        let dll = remote_dir.join(WINDOWS_CONPTY_DLL);
+        let open_console = remote_dir.join(WINDOWS_OPEN_CONSOLE);
+        assert_eq!(std::fs::read(&dll).unwrap(), dll_bytes);
+        assert_eq!(std::fs::read(&open_console).unwrap(), open_console_bytes);
+
+        let (out2, err2, ok2) = run_installer(false);
+        assert!(ok2, "sidecar reuse failed: out={out2:?} err={err2:?}");
+        assert_eq!(out2.trim(), "ready");
+
+        std::fs::remove_file(&dll).unwrap();
+        let (out3, err3, ok3) = run_installer(true);
+        assert!(ok3, "sidecar repair failed: out={out3:?} err={err3:?}");
+        assert_eq!(
+            out3.lines().map(str::trim).collect::<Vec<_>>(),
+            ["upload", "installed"]
+        );
+        assert_eq!(std::fs::read(&dll).unwrap(), dll_bytes);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

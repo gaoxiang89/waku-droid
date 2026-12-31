@@ -2,6 +2,7 @@
 
 import { $ } from "bun";
 import { humanBytes, pruneIncrementalSessions } from "./clean-cache";
+import { ensureWindowsConpty } from "./conpty";
 import { watch, type FSWatcher } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -328,6 +329,12 @@ async function build(target: BuildTarget): Promise<boolean> {
 }
 
 async function buildDaemon(): Promise<boolean> {
+  if (isWindows) {
+    await ensureWindowsConpty({
+      targetDirectory: targetDir,
+      destinations: [join(targetDir, "debug")],
+    });
+  }
   console.log("[narel-dev] Building daemon...");
   const result =
     await $`cargo build --package waku-daemon --features dev-binary --bin narel-debug-daemon`.nothrow();

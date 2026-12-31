@@ -3988,11 +3988,17 @@ impl TerminalView {
             return;
         }
 
+        let windows_conpty = is_windows_terminal_target(&self.launcher, &self.working_directory);
         if let Some(button) = mouse_button_code(event.button)
             && let Some(cell) = self.viewport_cell_for_position(event.position, false)
             && let Some(session) = &self.session
-            && let Some(bytes) =
-                terminal_mouse_button_input(button, true, cell, &event.modifiers, session.mode())
+            && let Some(bytes) = terminal_mouse_button_input(
+                button,
+                true,
+                cell,
+                &event.modifiers,
+                effective_mouse_mode(session.mode(), windows_conpty),
+            )
         {
             self.selection_phase = SelectionPhase::Idle;
             self.mouse_reported_cell = Some(cell);
@@ -4037,14 +4043,20 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let windows_conpty = is_windows_terminal_target(&self.launcher, &self.working_directory);
         if event.pressed_button.is_none()
             && let Some(session) = &self.session
-            && session.mode().contains(TermMode::MOUSE_MOTION)
+            && effective_mouse_mode(session.mode(), windows_conpty)
+                .contains(TermMode::MOUSE_MOTION)
         {
             if let Some(cell) = self.viewport_cell_for_position(event.position, true)
                 && self.mouse_motion_cell != Some(cell)
-                && let Some(bytes) =
-                    terminal_mouse_move_input(None, cell, &event.modifiers, session.mode())
+                && let Some(bytes) = terminal_mouse_move_input(
+                    None,
+                    cell,
+                    &event.modifiers,
+                    effective_mouse_mode(session.mode(), windows_conpty),
+                )
             {
                 self.mouse_motion_cell = Some(cell);
                 session.write(bytes);
@@ -4070,7 +4082,7 @@ impl TerminalView {
                         Some(button),
                         cell,
                         &event.modifiers,
-                        session.mode(),
+                        effective_mouse_mode(session.mode(), windows_conpty),
                     ) {
                         session.write(bytes);
                     }
@@ -4140,6 +4152,7 @@ impl TerminalView {
             false
         };
         self.mouse_motion_cell = None;
+        let windows_conpty = is_windows_terminal_target(&self.launcher, &self.working_directory);
         if let Some(last_cell) = self.mouse_reported_cell.take()
             && let Some(button) = mouse_button_code(event.button)
             && let Some(session) = &self.session
@@ -4147,9 +4160,13 @@ impl TerminalView {
             let cell = self
                 .viewport_cell_for_position(event.position, true)
                 .unwrap_or(last_cell);
-            if let Some(bytes) =
-                terminal_mouse_button_input(button, false, cell, &event.modifiers, session.mode())
-            {
+            if let Some(bytes) = terminal_mouse_button_input(
+                button,
+                false,
+                cell,
+                &event.modifiers,
+                effective_mouse_mode(session.mode(), windows_conpty),
+            ) {
                 session.write(bytes);
             }
         }
@@ -4339,6 +4356,7 @@ impl TerminalView {
         let Some(session) = &self.session else {
             return;
         };
+        let windows_conpty = is_windows_terminal_target(&self.launcher, &self.working_directory);
         let delta = match event.delta {
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / TERMINAL_CELL_HEIGHT,
             ScrollDelta::Lines(delta) => delta.y,
@@ -4348,7 +4366,12 @@ impl TerminalView {
         if lines != 0 {
             self.scroll_accumulator -= lines as f32;
             let cell = self.viewport_cell_for_position(event.position, true);
-            match terminal_wheel_input(lines, cell, &event.modifiers, session.mode()) {
+            match terminal_wheel_input(
+                lines,
+                cell,
+                &event.modifiers,
+                effective_mouse_mode(session.mode(), windows_conpty),
+            ) {
                 Some(bytes) => session.write(bytes),
                 None => session.scroll(lines),
             }
@@ -5443,6 +5466,25 @@ fn terminal_file_path_with_location(
             return Some((path, location));
         }
         path = PathBuf::from(prefix);
+    }
+}
+
+/// Windows ConPTY consumes the child's mouse-tracking DECSET modes
+/// (`?1000`/`?1002`/`?1003`/`?1006`) instead of forwarding them, so the
+/// emulator cannot observe that a full-screen TUI asked for mouse reporting.
+/// Reconstruct SGR mouse reporting for alternate-screen apps that also
+/// enable bracketed paste, which is the pattern of full-screen TUIs such as
+/// pi; without this their scrollbar and wheel input never reach the app and
+/// alternate-scroll turns the wheel into arrow keys. Raw PTY hosts (macOS,
+/// Linux, remote daemons) report the real modes and are left untouched.
+fn effective_mouse_mode(mode: TermMode, windows_conpty: bool) -> TermMode {
+    if windows_conpty
+        && mode.contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE)
+        && !mode.intersects(TermMode::MOUSE_MODE)
+    {
+        mode | TermMode::MOUSE_MODE | TermMode::SGR_MOUSE
+    } else {
+        mode
     }
 }
 
@@ -8299,6 +8341,32 @@ mod tests {
             ClipboardPlatform::MacOs,
             &ctrl_v
         ));
+    }
+
+    #[test]
+    fn conpty_mouse_fallback_reports_to_fullscreen_tuis() {
+        let alt_paste = TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE;
+        let synthesized = effective_mouse_mode(alt_paste, true);
+        assert!(synthesized.intersects(TermMode::MOUSE_MODE));
+        assert!(synthesized.contains(TermMode::SGR_MOUSE));
+        assert_eq!(
+            terminal_wheel_input(
+                1,
+                Some((3, 4)),
+                &Modifiers::default(),
+                synthesized
+            ),
+            Some(b"\x1b[<64;4;5M".to_vec())
+        );
+        // Raw PTYs keep the child's real modes, and non-alt-screen prompts
+        // with bracketed paste must still select and scroll locally.
+        assert_eq!(effective_mouse_mode(alt_paste, false), alt_paste);
+        assert_eq!(
+            effective_mouse_mode(TermMode::BRACKETED_PASTE, true),
+            TermMode::BRACKETED_PASTE
+        );
+        let explicit = TermMode::ALT_SCREEN | TermMode::MOUSE_DRAG;
+        assert_eq!(effective_mouse_mode(explicit, true), explicit);
     }
 
     #[test]
