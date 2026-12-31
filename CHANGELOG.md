@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.73]
+
+- Eliminate the black flash when loading HTML, PDF, and browser previews on Windows, and smooth preview startup and resizing.
+- Speed up PDF preview loading, keep the SVG preview visible while a file is mid-edit, refine split preview toggle transitions, and hide unsupported find options in HTML previews.
+
 ## [0.1.72]
 
 - Add per-tab side-by-side split preview for Markdown, HTML, SVG, and CSV/TSV files, updating live as you edit.
