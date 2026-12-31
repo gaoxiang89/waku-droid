@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.74]
+
+- Bundle ConPTY on Windows so terminal apps that use mouse reporting (such as Claude Code and other TUI tools) work correctly.
+
 ## [0.1.73]
 
 - Eliminate the black flash when loading HTML, PDF, and browser previews on Windows, and smooth preview startup and resizing.
