@@ -3363,6 +3363,10 @@ impl TerminalView {
         &self.title
     }
 
+    pub(crate) fn has_custom_title(&self) -> bool {
+        self.custom_title
+    }
+
     pub fn exited(&self) -> bool {
         self.exited
     }
@@ -3371,6 +3375,37 @@ impl TerminalView {
     /// focus.
     pub fn needs_attention(&self) -> bool {
         self.needs_attention
+    }
+
+    pub(crate) fn clear_attention(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.needs_attention {
+            self.needs_attention = false;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn runtime_id(&self) -> Option<uuid::Uuid> {
+        self.session
+            .as_ref()
+            .and_then(|session| match &session.sender {
+                PtyInput::Remote(remote) => Some(remote.runtime_id),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn grid_dimensions(&self) -> (u16, u16) {
+        self.session
+            .as_ref()
+            .map(|session| {
+                (
+                    session.grid_size.0.min(u16::MAX as usize) as u16,
+                    session.grid_size.1.min(u16::MAX as usize) as u16,
+                )
+            })
+            .unwrap_or((80, 24))
     }
 
     pub fn set_panel_width(&mut self, width: f32) {

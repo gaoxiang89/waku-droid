@@ -1,13 +1,13 @@
 [package]
 name = "waku-gateway"
-version = "0.1.74"
+version.workspace = true
 edition = "2024"
 description = "Desktop-embedded asynchronous remote gateway for Waku mobile CLI clients"
 license = "GPL-3.0-only"
 
-# Standalone workspace marker so `cargo test --manifest-path crates/waku-gateway/Cargo.toml`
-# builds and tests cleanly before being added to the root workspace members.
-[workspace]
+[[bin]]
+name = "narel-gateway"
+path = "src/bin/narel-gateway.rs"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }

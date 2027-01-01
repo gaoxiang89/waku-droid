@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::ActivationExt as _;
+use waku_gateway::PermissionTier;
 
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 228.0;
@@ -6,7 +8,7 @@ const SETTINGS_SEARCH_CONTEXT: &str = "SettingsSidebar";
 const SETTINGS_SEARCH_PREDICATE: &str = "SettingsSidebar > TextInput";
 const FONT_SIZES: [f32; 7] = [12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0];
 
-const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 4] = [
+const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 5] = [
     (
         SettingsPage::General,
         "settings.general",
@@ -30,6 +32,12 @@ const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 4] = [
         "settings.connections",
         "icons/globe.svg",
         "settings.connections_keywords",
+    ),
+    (
+        SettingsPage::Gateway,
+        "settings.gateway",
+        "icons/lock.svg",
+        "settings.gateway_keywords",
     ),
 ];
 
@@ -352,12 +360,14 @@ impl Waku {
             SettingsPage::Appearance => tr!("settings.appearance"),
             SettingsPage::Daemon => tr!("settings.daemon"),
             SettingsPage::Connections => tr!("settings.connections"),
+            SettingsPage::Gateway => tr!("settings.gateway"),
         };
         let body = match current_page {
             SettingsPage::General => self.render_general_settings(cx),
             SettingsPage::Appearance => self.render_appearance_settings(cx),
             SettingsPage::Daemon => self.render_daemon_settings(cx),
             SettingsPage::Connections => self.render_connections_settings(cx),
+            SettingsPage::Gateway => self.render_gateway_settings(cx),
         };
         div()
             .flex_1()
@@ -989,6 +999,797 @@ impl Waku {
             .into_any_element()
     }
 
+    fn render_gateway_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current(cx);
+        let running = self.gateway.handle.is_some();
+        let enabled = running || self.gateway.config.enabled;
+        let pending = self.gateway.pending;
+        let fields_dirty = self.gateway_fields_dirty(cx);
+        let status = self.gateway.cached_status.as_ref();
+        let gateway_id = status
+            .map(|s| s.gateway_id)
+            .unwrap_or(self.gateway.config.gateway_id);
+        let gateway_id_full = gateway_id.to_string();
+        let gateway_id_short = gateway_id_full.chars().take(8).collect::<String>();
+        let listen_label = status
+            .and_then(|s| s.listen_addr)
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|| format!("127.0.0.1:{}", self.gateway.config.port));
+        let active_connections = status.map(|s| s.active_connections).unwrap_or(0);
+        let prevent_sleep = self.gateway.config.prevent_sleep;
+
+        let enable_toggle = toggle_switch(
+            "gateway-enabled-toggle",
+            enabled,
+            pending,
+            theme,
+            cx,
+            move |this, _, cx| this.set_gateway_enabled(!enabled, cx),
+        );
+
+        let sleep_toggle = toggle_switch(
+            "gateway-prevent-sleep-toggle",
+            prevent_sleep,
+            pending,
+            theme,
+            cx,
+            move |this, _, cx| this.set_gateway_prevent_sleep(!prevent_sleep, cx),
+        );
+
+        let apply_disabled = pending || !fields_dirty;
+        let apply_focus = self.transcript_control_focus("gateway-apply-settings", cx);
+        let apply_button = div()
+            .id("gateway-apply-settings")
+            .track_focus(&apply_focus)
+            .tab_index(0)
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .h(px(29.0))
+            .px(px(12.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .text_size(sp(12.5))
+            .text_color(theme.text_secondary)
+            .opacity(if apply_disabled { 0.55 } else { 1.0 })
+            .when(!apply_disabled, |element| {
+                element
+                    .hover(|element| element.bg(theme.overlay))
+                    .on_activation(cx, |this, _, cx| {
+                        this.apply_gateway_settings(cx);
+                    })
+            })
+            .child(if pending {
+                tr!("gateway.applying")
+            } else {
+                tr!("daemon.apply")
+            });
+
+        let copy_gateway_id = gateway_id_full.clone();
+        let gateway_id_copied = self.copied_control_feedback.contains_key("gateway-id");
+        let copy_id_focus = self.transcript_control_focus("gateway-copy-id", cx);
+        let status_badge_color = if running {
+            theme.accent
+        } else {
+            theme.text_tertiary
+        };
+        let status_text = if pending {
+            tr!("gateway.status_updating")
+        } else if running {
+            tr!(
+                "gateway.status_running",
+                addr = listen_label.as_str(),
+                count = active_connections
+            )
+        } else {
+            tr!("gateway.status_stopped")
+        };
+
+        let status_strip = div()
+            .px(px(20.0))
+            .pb(px(12.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(div().size(px(7.0)).rounded_full().bg(status_badge_color))
+                    .child(
+                        div()
+                            .text_size(sp(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(status_text),
+                    ),
+            )
+            .child(
+                div()
+                    .id("gateway-copy-id")
+                    .track_focus(&copy_id_focus)
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_default()
+                    .text_size(sp(11.5))
+                    .text_color(theme.text_secondary)
+                    .hover(|element| element.bg(theme.overlay))
+                    .child(SharedString::from(format!("ID {gateway_id_short}…")))
+                    .child(icon(
+                        if gateway_id_copied {
+                            "icons/check.svg"
+                        } else {
+                            "icons/copy.svg"
+                        },
+                        11.0,
+                        theme.text_tertiary,
+                    ))
+                    .on_activation(cx, move |this, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            copy_gateway_id.clone(),
+                        ));
+                        this.show_control_copied("gateway-id", cx);
+                    }),
+            );
+
+        let error_banner = self.gateway.last_error.as_ref().map(|err| {
+            div()
+                .mx(px(20.0))
+                .mb(px(12.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.danger)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon("icons/alert.svg", 13.0, theme.danger))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(sp(12.0))
+                        .text_color(theme.danger)
+                        .child(SharedString::from(err.clone())),
+                )
+        });
+
+        let selected_tier = self.gateway.pairing_tier;
+        let tier_readonly_focus = self.transcript_control_focus("gateway-tier-readonly", cx);
+        let tier_full_focus = self.transcript_control_focus("gateway-tier-full", cx);
+        let tier_selector = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("gateway-tier-readonly")
+                    .track_focus(&tier_readonly_focus)
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if selected_tier == PermissionTier::ReadOnly {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    })
+                    .bg(if selected_tier == PermissionTier::ReadOnly {
+                        theme.overlay_strong
+                    } else {
+                        theme.surface
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_default()
+                    .text_size(sp(12.5))
+                    .font_weight(if selected_tier == PermissionTier::ReadOnly {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(theme.text)
+                    .hover(|element| element.bg(theme.overlay))
+                    .child(icon("icons/eye.svg", 12.0, theme.text_secondary))
+                    .child(tr!("gateway.tier_read_only"))
+                    .on_activation(cx, |this, _, cx| {
+                        this.set_gateway_pairing_tier(PermissionTier::ReadOnly, cx);
+                    }),
+            )
+            .child(
+                div()
+                    .id("gateway-tier-full")
+                    .track_focus(&tier_full_focus)
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if selected_tier == PermissionTier::Full {
+                        theme.warning
+                    } else {
+                        theme.border_strong
+                    })
+                    .bg(if selected_tier == PermissionTier::Full {
+                        theme.overlay_strong
+                    } else {
+                        theme.surface
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_default()
+                    .text_size(sp(12.5))
+                    .font_weight(if selected_tier == PermissionTier::Full {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(theme.text)
+                    .hover(|element| element.bg(theme.overlay))
+                    .child(icon("icons/terminal.svg", 12.0, theme.warning))
+                    .child(tr!("gateway.tier_full"))
+                    .on_activation(cx, |this, _, cx| {
+                        this.set_gateway_pairing_tier(PermissionTier::Full, cx);
+                    }),
+            );
+
+        let full_shell_warning = (selected_tier == PermissionTier::Full).then(|| {
+            div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.warning)
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .child(icon("icons/alert.svg", 13.0, theme.warning)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(sp(12.0))
+                        .line_height(sp(17.0))
+                        .text_color(theme.warning)
+                        .child(tr!("gateway.full_shell_warning")),
+                )
+        });
+
+        let pairing_active = self.gateway.active_pairing.is_some();
+        let pair_button_focus = self.transcript_control_focus("gateway-pair-toggle-btn", cx);
+        let pair_button_disabled = !running || pending;
+        let pair_action_button = div()
+            .id("gateway-pair-toggle-btn")
+            .track_focus(&pair_button_focus)
+            .tab_index(0)
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .h(px(30.0))
+            .px(px(12.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .cursor_default()
+            .text_size(sp(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text)
+            .opacity(if pair_button_disabled { 0.55 } else { 1.0 })
+            .when(!pair_button_disabled, |element| {
+                element
+                    .hover(|element| element.bg(theme.overlay))
+                    .on_activation(cx, move |this, _, cx| {
+                        if pairing_active {
+                            this.close_gateway_pairing(cx);
+                        } else {
+                            this.open_gateway_pairing(cx);
+                        }
+                    })
+            })
+            .child(if pairing_active {
+                tr!("gateway.close_pairing_window")
+            } else {
+                tr!("gateway.open_pairing_window")
+            });
+
+        let active_pairing_view = self.gateway.active_pairing.as_ref().map(|active| {
+            let remaining_secs = (active.info.expires_at - Utc::now().timestamp()).max(0);
+            let mins = remaining_secs / 60;
+            let secs = remaining_secs % 60;
+            let expiry_text = tr!(
+                "gateway.pairing_expires_in",
+                time = format!("{mins}:{secs:02}").as_str()
+            );
+            let copy_uri = active.info.pairing_uri.clone();
+            let uri_copied = self
+                .copied_control_feedback
+                .contains_key("gateway-pair-uri");
+            let copy_uri_focus = self.transcript_control_focus("gateway-copy-pair-uri", cx);
+
+            let qr_element = active.qr_matrix.as_ref().map(|matrix| {
+                let cell_px = (180.0 / matrix.size.max(1) as f32).clamp(3.0, 6.0).floor();
+                let quiet_pad = cell_px * 3.0;
+                let mut rows = div().flex().flex_col();
+                for r in 0..matrix.size {
+                    let mut row_div = div().flex().flex_row();
+                    for c in 0..matrix.size {
+                        let dark = matrix.is_dark(r, c);
+                        row_div = row_div.child(
+                            div()
+                                .w(px(cell_px))
+                                .h(px(cell_px))
+                                .when(dark, |cell| cell.bg(rgb(0x111111))),
+                        );
+                    }
+                    rows = rows.child(row_div);
+                }
+                div()
+                    .p(px(quiet_pad))
+                    .rounded(px(10.0))
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex_none()
+                    .child(rows)
+            });
+
+            div()
+                .mt(px(4.0))
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(16.0))
+                        .children(qr_element)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(sp(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(tr!("gateway.scan_qr_hint")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(sp(12.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(expiry_text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(sp(11.5))
+                                        .line_height(sp(16.0))
+                                        .text_color(theme.text_tertiary)
+                                        .child(tr!("gateway.pairing_security_note")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(30.0))
+                                .px(px(9.0))
+                                .rounded(px(7.0))
+                                .bg(theme.raised)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .text_size(sp(11.5))
+                                .text_color(theme.text_secondary)
+                                .truncate()
+                                .child(SharedString::from(active.info.pairing_uri.clone())),
+                        )
+                        .child(
+                            div()
+                                .id("gateway-copy-pair-uri")
+                                .track_focus(&copy_uri_focus)
+                                .tab_index(0)
+                                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .cursor_default()
+                                .text_size(sp(12.0))
+                                .text_color(theme.text_secondary)
+                                .hover(|element| element.bg(theme.overlay))
+                                .child(icon(
+                                    if uri_copied {
+                                        "icons/check.svg"
+                                    } else {
+                                        "icons/copy.svg"
+                                    },
+                                    11.0,
+                                    theme.text_tertiary,
+                                ))
+                                .child(tr!("common.copy"))
+                                .on_activation(cx, move |this, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_uri.clone(),
+                                    ));
+                                    this.show_control_copied("gateway-pair-uri", cx);
+                                }),
+                        ),
+                )
+        });
+
+        let devices = &self.gateway.cached_devices;
+        let mut device_rows = div().flex().flex_col();
+        if devices.is_empty() {
+            device_rows = device_rows.child(
+                div()
+                    .px(px(20.0))
+                    .pb(px(16.0))
+                    .text_size(sp(12.5))
+                    .text_color(theme.text_tertiary)
+                    .child(tr!("gateway.no_devices")),
+            );
+        } else {
+            for (index, dev) in devices.iter().enumerate() {
+                if index > 0 {
+                    device_rows = device_rows.child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border));
+                }
+                let device_id = dev.device_id;
+                let revoke_id = format!("gateway-revoke-{device_id}");
+                let revoke_focus = self.transcript_control_focus(revoke_id.clone(), cx);
+                let tier_label = match dev.permission_tier {
+                    PermissionTier::Full => tr!("gateway.tier_full"),
+                    PermissionTier::ReadOnly => tr!("gateway.tier_read_only"),
+                };
+                let hosts_label = match &dev.allowed_hosts {
+                    None => tr!("gateway.all_hosts"),
+                    Some(list) if list.is_empty() => tr!("gateway.no_hosts"),
+                    Some(list) => list.join(", "),
+                };
+                let last_active_label = dev
+                    .last_active_at
+                    .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                    .map(|dt| {
+                        dt.with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| tr!("gateway.never_active"));
+                let connection_label = if dev.connected {
+                    tr!("gateway.device_online")
+                } else {
+                    tr!("gateway.device_offline")
+                };
+
+                device_rows = device_rows.child(
+                    div()
+                        .px(px(20.0))
+                        .py(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(sp(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(SharedString::from(dev.device_name.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(theme.surface)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(sp(11.0))
+                                                .text_color(if dev.connected {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_tertiary
+                                                })
+                                                .child(div().size(px(6.0)).rounded_full().bg(
+                                                    if dev.connected {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_tertiary
+                                                    },
+                                                ))
+                                                .child(connection_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(theme.surface)
+                                                .border_1()
+                                                .border_color(
+                                                    if dev.permission_tier == PermissionTier::Full {
+                                                        theme.warning
+                                                    } else {
+                                                        theme.border
+                                                    },
+                                                )
+                                                .text_size(sp(11.0))
+                                                .text_color(
+                                                    if dev.permission_tier == PermissionTier::Full {
+                                                        theme.warning
+                                                    } else {
+                                                        theme.text_secondary
+                                                    },
+                                                )
+                                                .child(tier_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(SharedString::from(tr!(
+                                            "gateway.device_meta",
+                                            hosts = hosts_label.as_str(),
+                                            last_active = last_active_label.as_str()
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(revoke_id))
+                                .track_focus(&revoke_focus)
+                                .tab_index(0)
+                                .focus_visible(|style| style.border_1().border_color(theme.danger))
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_default()
+                                .text_size(sp(12.0))
+                                .text_color(theme.danger)
+                                .hover(|element| element.bg(theme.overlay))
+                                .child(tr!("gateway.revoke"))
+                                .on_activation(cx, move |this, _, cx| {
+                                    this.revoke_gateway_device(device_id, cx);
+                                }),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .mt(px(15.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                setting_card(&theme)
+                    .child(setting_row(
+                        tr!("gateway.enable_title"),
+                        tr!("gateway.enable_description"),
+                        enable_toggle.into_any_element(),
+                        &theme,
+                    ))
+                    .child(status_strip)
+                    .children(error_banner)
+                    .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .py(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(sp(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(tr!("gateway.port")),
+                            )
+                            .child(
+                                div()
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .child(self.gateway.port_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(sp(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(tr!("gateway.public_url")),
+                            )
+                            .child(
+                                div()
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .child(self.gateway.public_url_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(sp(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(tr!("gateway.trusted_proxy_header")),
+                            )
+                            .child(
+                                div()
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .child(self.gateway.trusted_proxy_header_input.clone()),
+                            )
+                            .child(div().flex().justify_end().child(apply_button)),
+                    )
+                    .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
+                    .child(setting_row(
+                        tr!("gateway.prevent_sleep_title"),
+                        tr!("gateway.prevent_sleep_description"),
+                        sleep_toggle.into_any_element(),
+                        &theme,
+                    )),
+            )
+            .child(
+                setting_card(&theme).child(
+                    div()
+                        .px(px(20.0))
+                        .py(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(sp(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(tr!("gateway.pair_title")),
+                        )
+                        .child(
+                            div()
+                                .text_size(sp(12.5))
+                                .text_color(theme.text_secondary)
+                                .child(tr!("gateway.pair_description")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(tier_selector)
+                                .child(pair_action_button),
+                        )
+                        .children(full_shell_warning)
+                        .children(active_pairing_view),
+                ),
+            )
+            .child(
+                setting_card(&theme)
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .pt(px(14.0))
+                            .pb(px(10.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(sp(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(tr!("gateway.devices_title")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(sp(12.0))
+                                    .text_color(theme.text_tertiary)
+                                    .child(SharedString::from(format!("{}", devices.len()))),
+                            ),
+                    )
+                    .child(device_rows),
+            )
+            .into_any_element()
+    }
+
     fn daemon_exposure_fields_dirty(&self, cx: &App) -> bool {
         let port_text = self.daemon_port_input.read(cx).content().trim();
         let origins = self.daemon_origins_input.read(cx).content().trim();
@@ -1235,10 +2036,13 @@ mod tests {
                 SettingsPage::General,
                 SettingsPage::Appearance,
                 SettingsPage::Daemon,
-                SettingsPage::Connections
+                SettingsPage::Connections,
+                SettingsPage::Gateway
             ]
         );
         assert_eq!(pages("ssh"), [SettingsPage::Connections]);
+        assert_eq!(pages("gateway"), [SettingsPage::Gateway]);
+        assert_eq!(pages("mobile"), [SettingsPage::Gateway]);
         assert!(pages("acp").is_empty());
     }
 }

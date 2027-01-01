@@ -516,6 +516,9 @@ impl Waku {
                 self.refresh_host_projects(key, cx);
             }
         }
+        if self.poll_gateway_events(cx) {
+            changed = true;
+        }
         changed
     }
 

@@ -62,6 +62,20 @@ impl AppNotificationQueue {
         removed
     }
 
+    pub(super) fn clear_attention_by_entity(&mut self, terminal: EntityId) -> bool {
+        let mut removed = false;
+        self.attention.retain(|_, panes| {
+            if panes.remove(&terminal).is_some() {
+                removed = true;
+            }
+            !panes.is_empty()
+        });
+        let before = self.items.len();
+        self.items
+            .retain(|item| item.target != AppNotificationTarget::Terminal(terminal));
+        removed || self.items.len() != before
+    }
+
     fn forget_terminal(&mut self, project: Uuid, terminal: EntityId) {
         self.observed.remove(&terminal);
         self.clear_attention(project, terminal);
@@ -207,7 +221,10 @@ fn activate_notification_pane(
 }
 
 impl Waku {
-    fn notification_terminal(&self, terminal: EntityId) -> Option<(Uuid, Entity<TerminalView>)> {
+    pub(super) fn notification_terminal(
+        &self,
+        terminal: EntityId,
+    ) -> Option<(Uuid, Entity<TerminalView>)> {
         let (scope, group) = notification_group(
             terminal,
             &self.bottom_panel_terminal_groups,
@@ -269,6 +286,7 @@ impl Waku {
                 &pane,
                 move |this, _, _: &crate::terminal::TerminalFocused, cx| {
                     if this.app_notifications.clear_attention(project, terminal) {
+                        this.sync_gateway_catalog(cx);
                         cx.notify();
                     }
                 },
@@ -285,7 +303,10 @@ impl Waku {
             .entry(project)
             .or_default()
             .insert(terminal, pane.downgrade());
+        let gateway_title = title.clone();
+        let gateway_body = body.clone();
         queue.push(target, kind, title, body);
+        self.notify_gateway_terminal_attention(terminal, &gateway_title, &gateway_body, cx);
         cx.notify();
     }
 

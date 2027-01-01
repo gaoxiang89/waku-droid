@@ -376,7 +376,7 @@ async fn pairing_http_client_enforces_https_and_parses_responses() {
         MobileError::PairingRejected {
             status_code: 410,
             code: Some("pairing_expired".to_string()),
-            message: "pairing window expired".to_string(),
+            detail: "pairing window expired".to_string(),
             retryable: false,
         }
     );
@@ -390,7 +390,7 @@ async fn pairing_http_client_enforces_https_and_parses_responses() {
         MobileError::PairingRejected {
             status_code: 429,
             code: Some("rate_limited".to_string()),
-            message: "too many attempts".to_string(),
+            detail: "too many attempts".to_string(),
             retryable: true,
         }
     );

@@ -562,6 +562,7 @@ impl Waku {
                 this.state.bottom_panel_visible = this.bottom_panel_visible;
                 this.state.right_panel_visible = this.right_panel_visible;
                 this.save_terminal_layouts(cx, None);
+                this.sync_gateway_catalog(cx);
                 cx.notify();
             });
         })
@@ -732,6 +733,7 @@ impl Waku {
         }
         self.state.bottom_panel_visible = self.bottom_panel_visible;
         self.state.right_panel_visible = self.right_panel_visible;
+        self.sync_gateway_catalog(cx);
     }
 
     pub(super) fn save_terminal_layouts(

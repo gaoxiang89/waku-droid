@@ -610,3 +610,49 @@ terminal.restart_session: 重启终端会话
 terminal.restart_hint: 按 Enter 重新启动终端
 terminal.restore_sessions: 恢复工作区终端
 terminal.reconnecting: 连接中断，正在重连
+
+settings.gateway: 远程网关
+settings.gateway_keywords: 远程 网关 手机 移动 android 二维码 配对 令牌 caddy 隧道 反向代理 防休眠 吊销 remote gateway mobile qr
+gateway.enable_title: 启用远程网关
+gateway.enable_description: 通过本机回环反向代理将本机及已连接主机的 CLI 终端会话安全开放给已配对的手机客户端。
+gateway.status_running: "监听 %{addr} · %{count} 台已连接"
+gateway.status_stopped: 已停止
+gateway.status_updating: 更新中…
+gateway.port: 本机回环端口（127.0.0.1）
+gateway.port_placeholder: "17420"
+gateway.public_url: 公网 HTTPS 地址
+gateway.public_url_placeholder: https://narel.example.com
+gateway.trusted_proxy_header: 受信任代理 IP 请求头
+gateway.trusted_proxy_placeholder: X-Forwarded-For
+gateway.prevent_sleep_title: 网关运行时阻止系统休眠
+gateway.prevent_sleep_description: 保持当前电脑处于唤醒状态，确保手机端随时可访问 CLI 会话。
+gateway.applying: 应用中…
+gateway.started: 远程网关已启动
+gateway.stopped: 远程网关已停止
+gateway.start_failed: "无法启动远程网关：%{error}"
+gateway.save_failed: "无法保存远程网关设置：%{error}"
+gateway.settings_applied: 远程网关设置已保存
+gateway.invalid_public_url: "公网地址无效：%{error}"
+gateway.enable_first: 请先启用远程网关再配对设备
+gateway.pairing_failed: "无法开启配对窗口：%{error}"
+gateway.pair_title: 配对新设备
+gateway.pair_description: 配对默认关闭。开启 5 分钟一次性配对窗口后，使用手机客户端扫码完成配对。
+gateway.tier_read_only: 只读围观
+gateway.tier_full: 完整权限
+gateway.full_shell_warning: 授予完整权限（终端输入与新建终端）等价于授予所允许主机的完整 OS Shell 权限，请仅对本人受信任设备授权。
+gateway.open_pairing_window: 开启 5 分钟配对窗口
+gateway.close_pairing_window: 关闭配对窗口
+gateway.scan_qr_hint: 请使用 Narel 手机端扫描此二维码，或复制下方配对链接。
+gateway.pairing_expires_in: "剩余有效时间：%{time}"
+gateway.pairing_security_note: 一次性密钥；累计失败 5 次将立即作废并自动关闭配对窗口。
+gateway.devices_title: 已配对设备
+gateway.no_devices: 暂无已配对的移动设备。
+gateway.device_online: 在线
+gateway.device_offline: 离线
+gateway.all_hosts: 全部主机
+gateway.no_hosts: 无主机
+gateway.never_active: 从未活跃
+gateway.device_meta: "允许主机：%{hosts} · 最近活跃：%{last_active}"
+gateway.revoke: 吊销
+gateway.device_revoked: 已吊销设备访问权限
+gateway.revoke_failed: "无法吊销设备：%{error}"

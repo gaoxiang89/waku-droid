@@ -523,6 +523,7 @@ impl Waku {
                             this.hosts.hosts.push(host);
                             this.register_host_events(key.clone());
                             this.apply_host_projects(key.clone(), projects, cx);
+                            this.sync_gateway_catalog(cx);
                         }
                     }
                     Err(error) => {

@@ -19,12 +19,23 @@ name = "narel-updater"
 path = "src/bin/narel-updater.rs"
 
 [workspace]
-members = ["crates/waku-client", "crates/waku-core", "crates/waku-daemon", "crates/waku-protocol"]
+members = [
+  "crates/waku-client",
+  "crates/waku-core",
+  "crates/waku-daemon",
+  "crates/waku-gateway",
+  "crates/waku-gateway-protocol",
+  "crates/waku-mobile-core",
+  "crates/waku-protocol",
+]
 default-members = [
   ".",
   "crates/waku-client",
   "crates/waku-core",
   "crates/waku-daemon",
+  "crates/waku-gateway",
+  "crates/waku-gateway-protocol",
+  "crates/waku-mobile-core",
   "crates/waku-protocol",
 ]
 resolver = "2"
@@ -62,7 +73,10 @@ unicode-linebreak = "0.1.5"
 url = "2"
 uuid = { version = "1.18", features = ["v4", "serde"] }
 waku-client = { path = "crates/waku-client" }
+waku-gateway = { path = "crates/waku-gateway" }
+waku-gateway-protocol = { path = "crates/waku-gateway-protocol" }
 waku-protocol = { path = "crates/waku-protocol" }
+qrcode = { version = "0.14", default-features = false }
 pulldown-cmark = "0.13"
 roxmltree = "0.21.1"
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
@@ -211,6 +225,7 @@ windows-core = "0.61"
 # graph through GPUI.
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_System_Power",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
@@ -266,6 +281,18 @@ incremental = true
 debug = "line-tables-only"
 
 [profile.dev.package.waku-daemon]
+incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package.waku-gateway]
+incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package.waku-gateway-protocol]
+incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package.waku-mobile-core]
 incremental = true
 debug = "line-tables-only"
 

@@ -340,6 +340,13 @@ pub(crate) fn default_connections_path() -> PathBuf {
     default_app_settings_path().with_file_name("connections.json")
 }
 
+/// Embedded mobile remote gateway configuration and paired device hashes live
+/// beside `app.json`, separate from desktop preferences and never synced to
+/// remote daemons.
+pub fn default_gateway_path() -> PathBuf {
+    default_app_settings_path().with_file_name("gateway.json")
+}
+
 fn default_app_settings_path() -> PathBuf {
     if cfg!(debug_assertions) {
         StateStore::default_path().with_file_name("app.json")
@@ -928,5 +935,16 @@ mod tests {
             serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(on_disk_state.files_panel_width, 412.0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_gateway_path_sits_beside_connections_file() {
+        let gateway = default_gateway_path();
+        let connections = default_connections_path();
+        assert_eq!(
+            gateway.file_name().and_then(|name| name.to_str()),
+            Some("gateway.json")
+        );
+        assert_eq!(gateway.parent(), connections.parent());
     }
 }

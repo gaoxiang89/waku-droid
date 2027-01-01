@@ -192,13 +192,13 @@ pub async fn pair_gateway_internal(
         return Err(MobileError::PairingRejected {
             status_code: status.as_u16(),
             code: pair_err.code,
-            message: pair_err.message,
+            detail: pair_err.message,
             retryable,
         });
     }
 
     let fallback_text = String::from_utf8_lossy(&body_bytes).trim().to_string();
-    let message = if fallback_text.is_empty() {
+    let detail = if fallback_text.is_empty() {
         status
             .canonical_reason()
             .unwrap_or("pairing rejected")
@@ -210,7 +210,7 @@ pub async fn pair_gateway_internal(
     Err(MobileError::PairingRejected {
         status_code: status.as_u16(),
         code: None,
-        message,
+        detail,
         retryable: status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
     })
 }

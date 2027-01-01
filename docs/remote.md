@@ -279,6 +279,81 @@ Remote state lives in `~/.cache/narel[-dev]/server/` on Unix and
 `narel-daemon.exe`), `bin/narel` (or `bin/narel.cmd` and `bin/narel` on Windows),
 `daemon.json`, `daemon.lock`, and `daemon.log` (the daemon's stderr).
 
+## Mobile Remote Access (VPS + Caddy + `ssh -R`)
+
+Narel includes an embedded remote gateway (`127.0.0.1:17420`) that exposes
+CLI terminal sessions from your desktop and connected WSL/SSH hosts to the
+native Android client over a single HTTPS/WSS endpoint. The gateway binds only
+to loopback, rejects browser `Origin` headers, and never exposes file-tree,
+editor, Git, or host credential APIs.
+
+### 1. Reverse proxy on your VPS (Caddy)
+
+Point a DNS record (for example `narel.example.com`) at your VPS and configure
+Caddy to terminate TLS, forward WebSockets, pass the real client IP via
+`X-Forwarded-For`, and keep idle/read/write timeouts above the gateway's 75s
+heartbeat window:
+
+```caddyfile
+narel.example.com {
+    reverse_proxy 127.0.0.1:17420 {
+        # Keep WebSocket streams responsive and alive past the 75s idle timeout.
+        flush_interval -1
+        header_up X-Forwarded-For {remote_host}
+        transport http {
+            read_timeout 120s
+            write_timeout 120s
+            dial_timeout 10s
+        }
+    }
+}
+```
+
+Reload Caddy after saving (`sudo systemctl reload caddy`).
+
+### 2. Reverse SSH tunnel from your desktop to the VPS
+
+Forward port `17420` on the VPS loopback back to the desktop's embedded
+gateway. Use `ServerAliveInterval` and `ServerAliveCountMax` so dead NAT
+sessions are detected and recycled cleanly:
+
+```sh
+ssh -N \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:17420:127.0.0.1:17420 \
+  user@your-vps.example.com
+```
+
+### 3. Configure and pair your mobile device
+
+1. In Narel desktop, open **Settings → Remote Gateway**.
+2. Set **Port** to `17420`, **Public HTTPS URL** to `https://narel.example.com`,
+   and **Trusted proxy header** to `X-Forwarded-For` (so auth-failure rate
+   limiting keys on real client IPs behind Caddy).
+3. Optionally enable **Prevent system sleep** so the desktop stays awake while
+   the gateway is active, then click **Apply** and toggle **Enable Remote
+   Gateway** on.
+4. Under **Pair new device**, choose **Read-only** or **Full** access (note
+   that **Full** grants interactive OS shell input on allowed hosts) and click
+   **Open 5-minute pairing window**.
+5. Scan the displayed QR code (or paste the `narel-pair://v1?...` URI) in the
+   Narel Android app. Pairing secrets are single-use and automatically trip
+   closed after 5 failed attempts; paired devices can be revoked immediately
+   from the **Paired devices** list.
+
+> **Headless smoke test:** To test the VPS + Caddy + `ssh -R` pipeline without
+> launching the desktop GUI, run:
+>
+> ```sh
+> cargo run -p waku-gateway --bin narel-gateway -- \
+>   --port 17420 \
+>   --public-url https://narel.example.com \
+>   --trusted-proxy-header X-Forwarded-For \
+>   --open-pairing
+> ```
+
 ## Current limitations
 
 - The **Open in** menu for desktop applications is available only for local

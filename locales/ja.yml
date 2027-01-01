@@ -640,3 +640,49 @@ terminal.restart_session: ターミナルセッションを再起動
 terminal.restart_hint: Enter キーでターミナルを再起動
 terminal.restore_sessions: ワークスペースのターミナルを復元
 terminal.reconnecting: 接続が切断されました。再接続中
+
+settings.gateway: リモートゲートウェイ
+settings.gateway_keywords: リモート ゲートウェイ モバイル android qr ペアリング トークン caddy トンネル リバースプロキシ スリープ 失効 remote gateway mobile
+gateway.enable_title: リモートゲートウェイを有効にする
+gateway.enable_description: ループバックリバースプロキシ経由で、この PC および接続済みホストの CLI ターミナルセッションをペアリング済みモバイル端末に公開します。
+gateway.status_running: "%{addr} で待ち受け中 · %{count} 台接続中"
+gateway.status_stopped: 停止中
+gateway.status_updating: 更新中…
+gateway.port: ループバックポート（127.0.0.1）
+gateway.port_placeholder: "17420"
+gateway.public_url: 公開 HTTPS URL
+gateway.public_url_placeholder: https://narel.example.com
+gateway.trusted_proxy_header: 信頼するプロキシ IP ヘッダー
+gateway.trusted_proxy_placeholder: X-Forwarded-For
+gateway.prevent_sleep_title: ゲートウェイ稼働中はシステムスリープを防止
+gateway.prevent_sleep_description: モバイルからいつでも CLI セッションへ接続できるよう、ゲートウェイ稼働中はスリープを抑止します。
+gateway.applying: 適用中…
+gateway.started: リモートゲートウェイを起動しました
+gateway.stopped: リモートゲートウェイを停止しました
+gateway.start_failed: "リモートゲートウェイを起動できませんでした：%{error}"
+gateway.save_failed: "リモートゲートウェイ設定を保存できませんでした：%{error}"
+gateway.settings_applied: リモートゲートウェイ設定を保存しました
+gateway.invalid_public_url: "公開 URL が無効です：%{error}"
+gateway.enable_first: デバイスをペアリングする前にリモートゲートウェイを有効にしてください
+gateway.pairing_failed: "ペアリングウィンドウを開けませんでした：%{error}"
+gateway.pair_title: 新しいデバイスをペアリング
+gateway.pair_description: ペアリングは既定で無効です。5 分間のワンタイムウィンドウを開き、モバイルアプリで QR コードを読み取ってください。
+gateway.tier_read_only: 読み取り専用
+gateway.tier_full: フルアクセス
+gateway.full_shell_warning: フルアクセス（ターミナル入力および新規作成）を付与すると、許可されたホスト上の完全な OS シェル権限を付与することと同等になります。
+gateway.open_pairing_window: 5 分間のペアリングウィンドウを開く
+gateway.close_pairing_window: ペアリングウィンドウを閉じる
+gateway.scan_qr_hint: Narel モバイルアプリでこの QR コードを読み取るか、下のペアリング URI をコピーしてください。
+gateway.pairing_expires_in: "有効期限まで %{time}"
+gateway.pairing_security_note: ワンタイムシークレットです。5 回失敗すると自動的に失効しウィンドウが閉じます。
+gateway.devices_title: ペアリング済みデバイス
+gateway.no_devices: ペアリング済みのモバイルデバイスはありません。
+gateway.device_online: オンライン
+gateway.device_offline: オフライン
+gateway.all_hosts: すべてのホスト
+gateway.no_hosts: ホストなし
+gateway.never_active: 未使用
+gateway.device_meta: "許可ホスト：%{hosts} · 最終アクティブ：%{last_active}"
+gateway.revoke: 取り消し
+gateway.device_revoked: デバイスのアクセス権を取り消しました
+gateway.revoke_failed: "デバイスを取り消せませんでした：%{error}"

@@ -128,6 +128,7 @@ pub(super) enum SettingsPage {
     Appearance,
     Daemon,
     Connections,
+    Gateway,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -603,6 +604,7 @@ pub struct Waku {
     pub(super) daemon_reconfigure_pending: bool,
     pub(super) daemon_token_revealed: bool,
     pub(super) connections: connections_page::ConnectionsUi,
+    pub(super) gateway: gateway::GatewayUiState,
     pub(super) remote_folder_picker: Option<remote_folder_picker::RemoteFolderPicker>,
     pub(super) remote_folder_picker_generation: u64,
     pub(super) host_project_events: HashMap<HostKey, workspace::HostProjectEvents>,
@@ -824,6 +826,7 @@ mod commit_dialog;
 mod connections_page;
 mod file_search;
 mod footer;
+mod gateway;
 mod git_commit_view;
 mod git_graph;
 mod git_graph_actions;
@@ -1360,6 +1363,7 @@ impl Waku {
             input
         });
         let connections = connections_page::ConnectionsUi::new(window, cx);
+        let gateway = gateway::GatewayUiState::new(window, cx);
         let remote_folder_path_input = cx.new(|cx| TextInput::new(window, cx));
         let right_panel_file_rename_input = cx.new(|cx| TextInput::new(window, cx));
         let right_panel_diff_filter =
@@ -1512,13 +1516,17 @@ impl Waku {
             cx.on_app_quit(|this, cx| {
                 let (terminal_done, terminal_wait) = crossbeam_channel::bounded(1);
                 this.save_terminal_layouts(cx, Some(terminal_done));
-                let _ = terminal_wait.recv_timeout(Duration::from_secs(3));
                 this.save();
+                let gateway_handle = this.take_gateway_for_shutdown();
+                let _ = terminal_wait.recv_timeout(Duration::from_secs(3));
                 let flush = this
                     .hosts
                     .get(&HostKey::Local)
                     .map(|host| host.store.app_file_flusher());
                 let task = cx.background_executor().spawn(async move {
+                    if let Some(handle) = gateway_handle {
+                        handle.shutdown();
+                    }
                     if let Some(flush) = flush {
                         let _ = flush();
                     }
@@ -1617,6 +1625,17 @@ impl Waku {
                 )
                 .detach();
             }
+            for input in gateway.inputs() {
+                cx.subscribe(
+                    input,
+                    |this: &mut Self, _, event: &crate::input::InputEvent, cx| match event {
+                        crate::input::InputEvent::Submit(_) => this.apply_gateway_settings(cx),
+                        crate::input::InputEvent::Edited => cx.notify(),
+                        _ => {}
+                    },
+                )
+                .detach();
+            }
             git_graph_ui.subscribe(cx);
             cx.subscribe(
                 &git_graph_search,
@@ -1697,6 +1716,9 @@ impl Waku {
                                     }
                                     this.refresh_host_projects(key, cx);
                                 }
+                                this.sync_gateway_catalog(cx);
+                                cx.notify();
+                            } else if this.tick_gateway_1s(cx) {
                                 cx.notify();
                             }
                         })
@@ -1744,6 +1766,7 @@ impl Waku {
                 daemon_reconfigure_pending: false,
                 daemon_token_revealed: false,
                 connections,
+                gateway,
                 remote_folder_picker: None,
                 remote_folder_picker_generation: 0,
                 host_project_events: HashMap::new(),
@@ -1929,6 +1952,7 @@ impl Waku {
         entity.update(cx, |this, cx| {
             this.start_terminal_persistence(cx);
             this.start_connections_load(cx);
+            this.start_gateway_load(cx);
             this.detect_open_in_apps(cx);
             this.start_workspace_watch(cx);
             this.refresh_workspace_surfaces(cx);

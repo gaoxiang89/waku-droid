@@ -1250,3 +1250,94 @@ terminal.restore_sessions:
   en: Restore workspace terminals
 terminal.reconnecting:
   en: Connection lost — reconnecting
+
+settings.gateway:
+  en: Remote Gateway
+settings.gateway_keywords:
+  en: remote gateway mobile android phone qr pair token caddy tunnel reverse proxy sleep revoke
+gateway.enable_title:
+  en: Enable Remote Gateway
+gateway.enable_description:
+  en: Expose CLI terminal sessions from this desktop and connected hosts to paired mobile devices over a loopback reverse proxy.
+gateway.status_running:
+  en: "Listening on %{addr} · %{count} connected"
+gateway.status_stopped:
+  en: Stopped
+gateway.status_updating:
+  en: Updating…
+gateway.port:
+  en: Loopback port (127.0.0.1)
+gateway.port_placeholder:
+  en: "17420"
+gateway.public_url:
+  en: Public HTTPS URL
+gateway.public_url_placeholder:
+  en: https://narel.example.com
+gateway.trusted_proxy_header:
+  en: Trusted proxy IP header
+gateway.trusted_proxy_placeholder:
+  en: X-Forwarded-For
+gateway.prevent_sleep_title:
+  en: Prevent system sleep while gateway is active
+gateway.prevent_sleep_description:
+  en: Keep this computer awake while the Remote Gateway is running so mobile sessions stay reachable.
+gateway.applying:
+  en: Applying…
+gateway.started:
+  en: Remote Gateway started
+gateway.stopped:
+  en: Remote Gateway stopped
+gateway.start_failed:
+  en: "Could not start Remote Gateway: %{error}"
+gateway.save_failed:
+  en: "Could not save Remote Gateway settings: %{error}"
+gateway.settings_applied:
+  en: Remote Gateway settings saved
+gateway.invalid_public_url:
+  en: "Invalid public URL: %{error}"
+gateway.enable_first:
+  en: Enable the Remote Gateway before pairing a device
+gateway.pairing_failed:
+  en: "Could not open pairing window: %{error}"
+gateway.pair_title:
+  en: Pair new device
+gateway.pair_description:
+  en: Pairing is disabled by default. Open a 5-minute single-use window to scan the QR code from the mobile app.
+gateway.tier_read_only:
+  en: Read-only
+gateway.tier_full:
+  en: Full access
+gateway.full_shell_warning:
+  en: Granting Full access (WriteTerminal / OpenTerminal) is equivalent to granting full interactive OS shell access on allowed hosts.
+gateway.open_pairing_window:
+  en: Open 5-minute pairing window
+gateway.close_pairing_window:
+  en: Close pairing window
+gateway.scan_qr_hint:
+  en: Scan this QR code in the Narel mobile app or copy the pairing URI below.
+gateway.pairing_expires_in:
+  en: "Window expires in %{time}"
+gateway.pairing_security_note:
+  en: Single-use secret. The window automatically closes after 5 failed attempts.
+gateway.devices_title:
+  en: Paired devices
+gateway.no_devices:
+  en: No mobile devices paired yet.
+gateway.device_online:
+  en: Online
+gateway.device_offline:
+  en: Offline
+gateway.all_hosts:
+  en: All hosts
+gateway.no_hosts:
+  en: No hosts
+gateway.never_active:
+  en: Never
+gateway.device_meta:
+  en: "Hosts: %{hosts} · Last active: %{last_active}"
+gateway.revoke:
+  en: Revoke
+gateway.device_revoked:
+  en: Device access revoked
+gateway.revoke_failed:
+  en: "Could not revoke device: %{error}"

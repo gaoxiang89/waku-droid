@@ -1,13 +1,9 @@
 [package]
 name = "waku-mobile-core"
-version = "0.1.74"
+version.workspace = true
 edition = "2024"
 description = "Shared Rust mobile core with UniFFI bindings for Waku remote CLI clients"
 license = "GPL-3.0-only"
-
-# Standalone workspace marker so `cargo test --manifest-path crates/waku-mobile-core/Cargo.toml`
-# runs cleanly before this crate is added to the root Cargo.toml workspace members.
-[workspace]
 
 [lib]
 name = "waku_mobile_core"

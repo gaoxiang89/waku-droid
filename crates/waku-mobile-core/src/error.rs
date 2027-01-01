@@ -3,103 +3,107 @@
 use thiserror::Error;
 
 /// Structured error type returned by `waku-mobile-core` functions and methods.
+///
+/// Variant payload fields are intentionally named `detail` (never `message`) so
+/// UniFFI-generated Kotlin `MobileException` subclasses do not collide with
+/// `kotlin.Throwable.message`.
 #[derive(Clone, Debug, Error, Eq, PartialEq, uniffi::Error)]
 pub enum MobileError {
-    #[error("invalid pairing URI: {message}")]
-    InvalidPairingUri { message: String },
+    #[error("invalid pairing URI: {detail}")]
+    InvalidPairingUri { detail: String },
 
-    #[error("insecure URL rejected: {message}")]
-    InsecureUrl { message: String },
+    #[error("insecure URL rejected: {detail}")]
+    InsecureUrl { detail: String },
 
-    #[error("invalid argument: {message}")]
-    InvalidArgument { message: String },
+    #[error("invalid argument: {detail}")]
+    InvalidArgument { detail: String },
 
-    #[error("pairing rejected (HTTP {status_code}): {message}")]
+    #[error("pairing rejected (HTTP {status_code}): {detail}")]
     PairingRejected {
         status_code: u16,
         code: Option<String>,
-        message: String,
+        detail: String,
         retryable: bool,
     },
 
-    #[error("network error: {message}")]
-    Network { message: String },
+    #[error("network error: {detail}")]
+    Network { detail: String },
 
-    #[error("not connected: {message}")]
-    NotConnected { message: String },
+    #[error("not connected: {detail}")]
+    NotConnected { detail: String },
 
-    #[error("send failed: {message}")]
-    SendFailed { message: String },
+    #[error("send failed: {detail}")]
+    SendFailed { detail: String },
 
-    #[error("protocol error: {message}")]
-    Protocol { message: String },
+    #[error("protocol error: {detail}")]
+    Protocol { detail: String },
 
-    #[error("gateway RPC error: {message}")]
+    #[error("gateway RPC error: {detail}")]
     Rpc {
         code: Option<String>,
-        message: String,
+        detail: String,
     },
 
-    #[error("operation timed out: {message}")]
-    Timeout { message: String },
+    #[error("operation timed out: {detail}")]
+    Timeout { detail: String },
 
     #[error("attachment size {size_bytes} bytes exceeds maximum {max_bytes} bytes")]
     AttachmentTooLarge { size_bytes: u64, max_bytes: u64 },
 }
 
 impl MobileError {
-    pub fn invalid_pairing_uri(message: impl Into<String>) -> Self {
+    pub fn invalid_pairing_uri(detail: impl Into<String>) -> Self {
         Self::InvalidPairingUri {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn insecure_url(message: impl Into<String>) -> Self {
+    pub fn insecure_url(detail: impl Into<String>) -> Self {
         Self::InsecureUrl {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn invalid_argument(message: impl Into<String>) -> Self {
+    pub fn invalid_argument(detail: impl Into<String>) -> Self {
         Self::InvalidArgument {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn network(message: impl Into<String>) -> Self {
+    pub fn network(detail: impl Into<String>) -> Self {
         Self::Network {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn not_connected(message: impl Into<String>) -> Self {
+    pub fn not_connected(detail: impl Into<String>) -> Self {
         Self::NotConnected {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn send_failed(message: impl Into<String>) -> Self {
+    pub fn send_failed(detail: impl Into<String>) -> Self {
         Self::SendFailed {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn protocol(message: impl Into<String>) -> Self {
+    pub fn protocol(detail: impl Into<String>) -> Self {
         Self::Protocol {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn rpc(code: Option<String>, message: impl Into<String>) -> Self {
+    pub fn rpc(code: Option<String>, detail: impl Into<String>) -> Self {
         Self::Rpc {
             code,
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn timeout(message: impl Into<String>) -> Self {
+    pub fn timeout(detail: impl Into<String>) -> Self {
         Self::Timeout {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 }

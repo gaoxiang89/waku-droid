@@ -140,6 +140,7 @@ impl Waku {
             self.ensure_right_panel_terminals(cx);
             self.retain_right_panel_browsers();
         }
+        self.sync_gateway_catalog(cx);
         cx.notify();
     }
 
@@ -177,5 +178,6 @@ impl Waku {
             self.select_project(project_id, cx);
         }
         self.process_pending_open_requests(cx);
+        self.sync_gateway_catalog(cx);
     }
 }
