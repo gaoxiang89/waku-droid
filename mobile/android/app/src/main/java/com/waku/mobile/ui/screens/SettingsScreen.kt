@@ -5,7 +5,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,21 +24,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -49,6 +46,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,9 +55,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -70,6 +72,7 @@ import com.waku.mobile.data.PairedGateway
 import com.waku.mobile.data.QuickActionMacro
 import com.waku.mobile.platform.BiometricGate
 import com.waku.mobile.ui.AppViewModel
+import com.waku.mobile.ui.theme.WakuMonoFontFamily
 import com.waku.mobile.ui.theme.WakuStatusColors
 import uniffi.waku_mobile_core.MobileHostConnectionState
 import uniffi.waku_mobile_core.MobileHostKind
@@ -77,11 +80,7 @@ import uniffi.waku_mobile_core.MobileHostSummary
 import kotlin.math.roundToInt
 
 /**
- * Page 3 (Connections & Settings):
- * - Multi-PC gateway list & switcher + Scan QR / Manual Pair entry
- * - Connected & saved Local/WSL/SSH hosts with remote Reconnect button
- * - Font size slider, theme selector, keep-screen-on, biometric lock, background monitor service
- * - Custom quick-command macro editor
+ * Page 3 (Connections & Settings) — borderless grouped Obsidian layout.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,12 +107,16 @@ fun SettingsScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Connections & Settings") },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+                title = { Text("连接与设置") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                     }
                 },
             )
@@ -123,18 +126,18 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // 1. Paired Desktop Gateways (Multi-PC)
             item(key = "section-gateways") {
-                SectionHeader(title = "Paired Desktop Gateways")
+                SectionHeader(title = "已配对的桌面网关")
             }
 
             if (gateways.isEmpty()) {
                 item(key = "no-gateways") {
                     Text(
-                        text = "No paired desktop gateways yet.",
+                        text = "尚未配对任何桌面设备。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -152,29 +155,30 @@ fun SettingsScreen(
             item(key = "pair-btn") {
                 Button(
                     onClick = onOpenPairing,
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.QrCodeScanner,
+                        imageVector = Icons.Rounded.QrCodeScanner,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Scan QR / Manual Pair New Computer")
+                    Text("扫码 / 手动配对新电脑")
                 }
             }
 
-            // 2. Desktop-Managed Hosts (Local / WSL / SSH)
+            // 2. Desktop-Managed Hosts
             item(key = "section-hosts") {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(modifier = Modifier.height(8.dp))
-                SectionHeader(title = "Desktop Hosts (Local / WSL / SSH)")
+                Spacer(modifier = Modifier.height(6.dp))
+                SectionHeader(title = "桌面主机（Local / WSL / SSH）")
             }
 
             if (hosts.isEmpty()) {
                 item(key = "no-hosts") {
                     Text(
-                        text = "Connect to an online desktop gateway to view hosts.",
+                        text = "连接在线桌面网关后可查看主机列表。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -190,14 +194,13 @@ fun SettingsScreen(
 
             // 3. Display & Behavior Preferences
             item(key = "section-prefs") {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(modifier = Modifier.height(8.dp))
-                SectionHeader(title = "Terminal & App Preferences")
+                Spacer(modifier = Modifier.height(6.dp))
+                SectionHeader(title = "终端与外观")
             }
 
             item(key = "pref-font-size") {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -208,11 +211,12 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("Terminal Font Size", style = MaterialTheme.typography.titleSmall)
+                            Text("终端字号", style = MaterialTheme.typography.titleSmall)
                             Text(
                                 text = "${preferences.fontSizeSp} sp",
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
                         }
@@ -224,18 +228,21 @@ fun SettingsScreen(
                             steps = AppPreferences.MAX_FONT_SIZE_SP - AppPreferences.MIN_FONT_SIZE_SP - 1,
                         )
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(10.dp),
                             color = WakuStatusColors.TerminalBackground,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "$ claude --resume  # 80x24 preview",
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = preferences.fontSizeSp.sp,
-                                ),
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(10.dp),
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(color = Color(0xFF7AA2F7))) { append("❯ ") }
+                                    withStyle(SpanStyle(color = WakuStatusColors.TerminalForeground)) {
+                                        append("antigravity ")
+                                    }
+                                    withStyle(SpanStyle(color = WakuStatusColors.Online)) { append("ctx 12%") }
+                                },
+                                fontFamily = WakuMonoFontFamily,
+                                fontSize = preferences.fontSizeSp.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             )
                         }
                     }
@@ -244,25 +251,51 @@ fun SettingsScreen(
 
             item(key = "pref-theme") {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text("Theme", style = MaterialTheme.typography.titleSmall)
+                        Text("主题", style = MaterialTheme.typography.titleSmall)
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             AppThemeMode.entries.forEach { mode ->
-                                FilterChip(
-                                    selected = preferences.themeMode == mode,
+                                val selected = preferences.themeMode == mode
+                                val label = when (mode) {
+                                    AppThemeMode.SYSTEM -> "跟随系统"
+                                    AppThemeMode.DARK -> "深色"
+                                    AppThemeMode.LIGHT -> "浅色"
+                                }
+                                Surface(
                                     onClick = { viewModel.setThemeMode(mode) },
-                                    label = { Text(mode.displayLabel) },
-                                )
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(vertical = 9.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -271,33 +304,33 @@ fun SettingsScreen(
 
             item(key = "pref-toggles") {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
                         PreferenceToggleRow(
-                            title = "Keep Screen On",
-                            subtitle = "Prevent display sleep while watching live CLI output",
+                            title = "屏幕常亮",
+                            subtitle = "查看实时 CLI 输出时保持屏幕不休眠",
                             checked = preferences.keepScreenOn,
                             onCheckedChange = { viewModel.setKeepScreenOn(it) },
                         )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                         PreferenceToggleRow(
-                            title = "Biometric Unlock",
+                            title = "生物识别锁",
                             subtitle = if (biometricAvailable) {
-                                "Require fingerprint / face / device PIN to open Narel Mobile"
+                                "打开 Narel 时验证指纹、面容或设备密码"
                             } else {
-                                "No biometric or screen lock enrolled on this device"
+                                "此设备未设置锁屏或生物识别"
                             },
                             checked = preferences.biometricLockEnabled,
                             enabled = biometricAvailable,
                             onCheckedChange = { viewModel.setBiometricLock(it) },
                         )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                         PreferenceToggleRow(
-                            title = "Background Attention Monitor",
-                            subtitle = "Notify when a CLI needs input. Android 15+ limits background sync to 6 hours per 24 hours.",
+                            title = "后台提醒监听",
+                            subtitle = "CLI 等待审批或执行出错时推送通知（Android 15+ 每日后台同步上限 6 小时）",
                             checked = preferences.monitorServiceEnabled,
                             onCheckedChange = { enabled ->
                                 if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -321,25 +354,35 @@ fun SettingsScreen(
 
             // 4. Custom Quick-Action Macros
             item(key = "section-macros") {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    SectionHeader(title = "Custom Quick-Action Macros")
-                    OutlinedButton(
+                    SectionHeader(title = "自定义快捷指令")
+                    Surface(
                         onClick = { showAddMacroDialog = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
                     ) {
-                        Icon(
-                            Icons.Default.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Add", style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                "新增",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
                     }
                 }
             }
@@ -347,7 +390,7 @@ fun SettingsScreen(
             if (preferences.customMacros.isEmpty()) {
                 item(key = "no-macros") {
                     Text(
-                        text = "No custom quick-action macros configured.",
+                        text = "暂无自定义快捷指令。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -366,15 +409,15 @@ fun SettingsScreen(
     pendingRemoval?.let { gateway ->
         AlertDialog(
             onDismissRequest = { pendingRemoval = null },
-            title = { Text("Forget ${gateway.displayHost}?") },
-            text = { Text("This removes the local token. You will need to pair again to reconnect.") },
+            title = { Text("移除 ${gateway.displayHost}？") },
+            text = { Text("将删除本地配对凭证，后续需要重新扫码配对。") },
             confirmButton = {
                 Button(onClick = {
                     pendingRemoval = null
                     viewModel.removeGateway(gateway.gatewayId)
-                }) { Text("Forget") }
+                }) { Text("移除") }
             },
-            dismissButton = { TextButton(onClick = { pendingRemoval = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { pendingRemoval = null }) { Text("取消") } },
         )
     }
 
@@ -393,8 +436,9 @@ fun SettingsScreen(
 private fun SectionHeader(title: String) {
     Text(
         text = title,
-        style = MaterialTheme.typography.titleSmall,
+        style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.primary,
+        fontWeight = FontWeight.SemiBold,
     )
 }
 
@@ -405,19 +449,17 @@ private fun GatewayRowCard(
     onDelete: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = if (gateway.active) {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+        onClick = onSelect,
+        shape = RoundedCornerShape(14.dp),
+        color = if (gateway.active) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
         } else {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            MaterialTheme.colorScheme.surfaceContainer
         },
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onSelect),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -433,15 +475,15 @@ private fun GatewayRowCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${gateway.deviceName} · ${if (gateway.isReadOnly) "Read-only" else "Full access"} · v${gateway.protocolVersion}",
+                    text = "${gateway.deviceName} · ${if (gateway.isReadOnly) "只读" else "完全控制"} · v${gateway.protocolVersion}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             IconButton(onClick = onDelete) {
                 Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "Remove gateway",
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "删除网关",
                     tint = MaterialTheme.colorScheme.error,
                 )
             }
@@ -461,12 +503,12 @@ private fun HostStatusCard(
         MobileHostKind.UNKNOWN -> "Host"
     }
     val (dotColor, stateLabel) = when (host.state) {
-        MobileHostConnectionState.CONNECTED -> WakuStatusColors.Online to "Connected"
-        MobileHostConnectionState.CONNECTING -> WakuStatusColors.Warning to "Connecting"
-        MobileHostConnectionState.RECONNECTING -> WakuStatusColors.Warning to "Reconnecting"
-        MobileHostConnectionState.DISCONNECTED -> WakuStatusColors.Exited to "Disconnected"
-        MobileHostConnectionState.ERROR -> WakuStatusColors.Error to "Error"
-        MobileHostConnectionState.UNKNOWN -> WakuStatusColors.Exited to "Unknown"
+        MobileHostConnectionState.CONNECTED -> WakuStatusColors.Online to "已连接"
+        MobileHostConnectionState.CONNECTING -> WakuStatusColors.Warning to "连接中"
+        MobileHostConnectionState.RECONNECTING -> WakuStatusColors.Warning to "重连中"
+        MobileHostConnectionState.DISCONNECTED -> WakuStatusColors.Exited to "已断开"
+        MobileHostConnectionState.ERROR -> WakuStatusColors.Error to "异常"
+        MobileHostConnectionState.UNKNOWN -> WakuStatusColors.Exited to "未知"
     }
 
     val canReconnect = host.allowed &&
@@ -475,18 +517,18 @@ private fun HostStatusCard(
         host.state != MobileHostConnectionState.CONNECTED
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(10.dp)
+                    .size(9.dp)
                     .clip(CircleShape)
                     .background(dotColor),
             )
@@ -498,24 +540,30 @@ private fun HostStatusCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "$kindLabel · $stateLabel · ${host.projects.size} projects" +
-                        if (!host.allowed) " · Restricted" else "",
+                    text = "$kindLabel · $stateLabel · ${host.projects.size} 个项目" +
+                        if (!host.allowed) " · 受限" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             if (canReconnect) {
-                OutlinedButton(
+                Surface(
                     onClick = onReconnect,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Reconnect", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text("重连", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         }
@@ -559,12 +607,12 @@ private fun MacroRowCard(
     onDelete: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -572,7 +620,7 @@ private fun MacroRowCard(
                 Text(macro.label, style = MaterialTheme.typography.titleSmall)
                 Text(
                     text = macro.payload + if (macro.submitWithEnter) " ↵" else "",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = WakuMonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -580,8 +628,8 @@ private fun MacroRowCard(
             }
             IconButton(onClick = onDelete) {
                 Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "Delete macro",
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "删除指令",
                     tint = MaterialTheme.colorScheme.error,
                 )
             }
@@ -600,20 +648,22 @@ private fun AddMacroDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add Quick-Action Macro") },
+        title = { Text("新增快捷指令") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = label,
                     onValueChange = { label = it },
-                    label = { Text("Pill Label (e.g. Continue)") },
+                    label = { Text("按钮名称（如 Continue / 压缩）") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = payload,
                     onValueChange = { payload = it },
-                    label = { Text("Command / Reply Text") },
+                    label = { Text("发送内容（支持 / 命令）") },
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(
@@ -626,7 +676,7 @@ private fun AddMacroDialog(
                         checked = submitWithEnter,
                         onCheckedChange = { submitWithEnter = it },
                     )
-                    Text("Submit with Enter (\\r)", style = MaterialTheme.typography.bodyMedium)
+                    Text("自动附加回车提交 (\\r)", style = MaterialTheme.typography.bodyMedium)
                 }
             }
         },
@@ -634,13 +684,14 @@ private fun AddMacroDialog(
             Button(
                 onClick = { onConfirm(label, payload, submitWithEnter) },
                 enabled = label.isNotBlank(),
+                shape = RoundedCornerShape(12.dp),
             ) {
-                Text("Add")
+                Text("添加")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("取消")
             }
         },
     )

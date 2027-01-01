@@ -48,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -143,9 +144,13 @@ fun QrScannerScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Pair Desktop Gateway") },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+                title = { Text("配对桌面网关") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -162,41 +167,92 @@ fun QrScannerScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(14.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                FilterChip(
-                    selected = mode == PairEntryMode.SCAN_QR,
+                Surface(
                     onClick = {
                         onClearError()
                         mode = PairEntryMode.SCAN_QR
                     },
-                    label = { Text("Scan QR") },
-                    leadingIcon = {
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (mode == PairEntryMode.SCAN_QR) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        Color.Transparent
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Icon(
                             Icons.Default.QrCodeScanner,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            tint = if (mode == PairEntryMode.SCAN_QR) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(16.dp),
                         )
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                FilterChip(
-                    selected = mode == PairEntryMode.MANUAL,
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            text = "扫码配对",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (mode == PairEntryMode.SCAN_QR) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+                Surface(
                     onClick = {
                         onClearError()
                         mode = PairEntryMode.MANUAL
                     },
-                    label = { Text("Manual Code") },
-                    leadingIcon = {
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (mode == PairEntryMode.MANUAL) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        Color.Transparent
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Icon(
                             Icons.Default.Edit,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            tint = if (mode == PairEntryMode.MANUAL) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(16.dp),
                         )
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            text = "手动输入",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (mode == PairEntryMode.MANUAL) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
             }
 
             OutlinedTextField(

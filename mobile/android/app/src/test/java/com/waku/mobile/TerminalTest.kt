@@ -17,6 +17,9 @@ import com.waku.mobile.data.TerminalDisplayMode
 import com.waku.mobile.terminal.DirectPtyInputSinkView
 import com.waku.mobile.terminal.RemoteTerminalBridge
 import com.waku.mobile.terminal.RemoteTerminalCanvas
+import com.waku.mobile.ui.extractLastBlock
+import com.waku.mobile.ui.formatCompactPath
+import com.waku.mobile.ui.formatShellOrProcessTitle
 import com.waku.mobile.ui.imageSampleSize
 import java.time.Duration
 import kotlinx.coroutines.flow.take
@@ -187,5 +190,39 @@ class TerminalTest {
         assertEquals(1, imageSampleSize(2048, 1200))
         assertEquals(2, imageSampleSize(2049, 1080))
         assertEquals(8, imageSampleSize(8000, 12000))
+    }
+
+    @Test
+    fun kittyKeyboardProtocolSequencesAreSanitizedAcrossChunks() {
+        val bridge = RemoteTerminalBridge()
+        bridge.applySnapshot(true, 60, 12, "\u001b[=5;1uAntigravity".toByteArray())
+        // Also test a split CSI sequence across two chunks and standard DEC sequence preservation
+        bridge.appendOutput(" \u001b[>1".toByteArray())
+        bridge.appendOutput(";2u\u001b[?25lCLI".toByteArray())
+        assertEquals("Antigravity CLI", bridge.emulator.screen.transcriptText)
+    }
+
+    @Test
+    fun rawWindowsPathsAndSessionTitlesAreFormattedCleanly() {
+        assertEquals(
+            "PowerShell 7",
+            formatShellOrProcessTitle("C:\\Program Files\\PowerShell\\7\\pwsh.exe"),
+        )
+        assertEquals(
+            "CMD",
+            formatShellOrProcessTitle("C:\\Windows\\System32\\cmd.exe"),
+        )
+        assertEquals(
+            "Antigravity CLI",
+            formatShellOrProcessTitle("Antigravity CLI"),
+        )
+        assertEquals(
+            "~/git/waku-droid",
+            formatCompactPath("C:\\Users\\gaoxi\\git\\waku-droid"),
+        )
+        assertEquals(
+            "> ls\nCargo.toml",
+            extractLastBlock("> echo hi\nhi\n> ls\nCargo.toml\n\n"),
+        )
     }
 }

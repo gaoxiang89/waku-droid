@@ -14,10 +14,10 @@ enum class AppThemeMode(val storageValue: String, val displayLabel: String) {
     }
 }
 
-enum class TerminalDisplayMode(val label: String) {
-    FOLLOW_DESKTOP("Follow Desktop"),
-    MOBILE_FIT("Mobile Fit"),
-    TEXT_READER("Text Reader"),
+enum class TerminalDisplayMode(val label: String, val shortLabel: String) {
+    FOLLOW_DESKTOP("Follow Desktop", "Desktop"),
+    MOBILE_FIT("Mobile Fit", "Fit"),
+    TEXT_READER("Text Reader", "Reader"),
 }
 
 enum class TerminalInputMode(val label: String) {
@@ -68,9 +68,9 @@ data class AppPreferences(
     val customMacros: List<QuickActionMacro> = defaultCustomMacros(),
 ) {
     companion object {
-        const val MIN_FONT_SIZE_SP = 9
-        const val MAX_FONT_SIZE_SP = 24
-        const val DEFAULT_FONT_SIZE_SP = 13
+        const val MIN_FONT_SIZE_SP = 8
+        const val MAX_FONT_SIZE_SP = 22
+        const val DEFAULT_FONT_SIZE_SP = 11
 
         fun defaultCustomMacros(): List<QuickActionMacro> = listOf(
             QuickActionMacro(

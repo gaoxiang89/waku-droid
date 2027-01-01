@@ -6,11 +6,120 @@ import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
+import com.termux.terminal.TextStyle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
+import java.io.ByteArrayOutputStream
+
+/**
+ * Stateful streaming filter that removes unsupported Kitty Keyboard Protocol CSI sequences
+ * (`ESC [ (=|>|<|?) [0-9;]* u`, e.g. `\u001b[=5;1u`) before feeding Termux's [TerminalEmulator],
+ * preventing stray `5;1u` artifacts on modern CLI agents without touching standard DEC/CSI codes.
+ */
+internal class KittyKeyboardSanitizer {
+    private enum class State { GROUND, ESC, CSI_START, KITTY_PARAMS }
+
+    private var state = State.GROUND
+    private val pending = ByteArray(32)
+    private var pendingLen = 0
+
+    fun reset() {
+        state = State.GROUND
+        pendingLen = 0
+    }
+
+    fun filter(input: ByteArray): ByteArray {
+        if (input.isEmpty()) return input
+        var out: ByteArrayOutputStream? = null
+
+        fun ensureOut(copiedUpTo: Int): ByteArrayOutputStream {
+            val existing = out
+            if (existing != null) return existing
+            val created = ByteArrayOutputStream(input.size + pendingLen)
+            if (copiedUpTo > 0) created.write(input, 0, copiedUpTo)
+            out = created
+            return created
+        }
+
+        fun flushPending(stream: ByteArrayOutputStream) {
+            if (pendingLen > 0) {
+                stream.write(pending, 0, pendingLen)
+                pendingLen = 0
+            }
+        }
+
+        for (i in input.indices) {
+            val b = input[i]
+            val c = b.toInt() and 0xFF
+            when (state) {
+                State.GROUND -> {
+                    if (c == 0x1B) {
+                        ensureOut(i)
+                        pending[0] = b
+                        pendingLen = 1
+                        state = State.ESC
+                    } else {
+                        out?.write(c)
+                    }
+                }
+
+                State.ESC -> {
+                    val stream = ensureOut(i)
+                    if (c == '['.code) {
+                        pending[pendingLen++] = b
+                        state = State.CSI_START
+                    } else if (c == 0x1B) {
+                        flushPending(stream)
+                        pending[0] = b
+                        pendingLen = 1
+                        state = State.ESC
+                    } else {
+                        flushPending(stream)
+                        stream.write(c)
+                        state = State.GROUND
+                    }
+                }
+
+                State.CSI_START -> {
+                    val stream = ensureOut(i)
+                    if (c == '='.code || c == '>'.code || c == '<'.code || c == '?'.code) {
+                        pending[pendingLen++] = b
+                        state = State.KITTY_PARAMS
+                    } else {
+                        flushPending(stream)
+                        stream.write(c)
+                        state = State.GROUND
+                    }
+                }
+
+                State.KITTY_PARAMS -> {
+                    val stream = ensureOut(i)
+                    if (c == 'u'.code) {
+                        // Drop complete Kitty keyboard protocol sequence
+                        pendingLen = 0
+                        state = State.GROUND
+                    } else if ((c in '0'.code..'9'.code || c == ';'.code) && pendingLen < pending.size) {
+                        pending[pendingLen++] = b
+                    } else if (c == 0x1B) {
+                        flushPending(stream)
+                        pending[0] = b
+                        pendingLen = 1
+                        state = State.ESC
+                    } else {
+                        flushPending(stream)
+                        stream.write(c)
+                        state = State.GROUND
+                    }
+                }
+            }
+        }
+
+        return out?.toByteArray() ?: input
+    }
+}
 
 /**
  * Bridges remote PTY snapshot/stream byte chunks from `waku-mobile-core` into a Termux
@@ -25,6 +134,8 @@ class RemoteTerminalBridge(
     private val onEmulatorReplyBytes: (ByteArray) -> Unit = {},
     private val onCopyToClipboard: (String) -> Unit = {},
 ) {
+    private val sanitizer = KittyKeyboardSanitizer()
+
     private val _cols = MutableStateFlow(initialCols.coerceAtLeast(MIN_COLS))
     val cols: StateFlow<Int> = _cols.asStateFlow()
 
@@ -108,13 +219,15 @@ class RemoteTerminalBridge(
         private set
 
     private fun createEmulator(cols: Int, rows: Int): TerminalEmulator {
-        return TerminalEmulator(
+        val emu = TerminalEmulator(
             terminalOutput,
             cols,
             rows,
             TRANSCRIPT_ROWS,
             sessionClient,
         )
+        applyObsidianPalette(emu)
+        return emu
     }
 
     @MainThread
@@ -127,18 +240,24 @@ class RemoteTerminalBridge(
         val safeCols = cols.coerceIn(MIN_COLS, MAX_COLS)
         val safeRows = rows.coerceIn(MIN_ROWS, MAX_ROWS)
         if (reset) {
+            sanitizer.reset()
             emulator = createEmulator(safeCols, safeRows)
         } else if (emulator.mColumns != safeCols || emulator.mRows != safeRows) {
             emulator.resize(safeCols, safeRows)
         }
-        if (data.isNotEmpty()) emulator.append(data, data.size)
+        if (data.isNotEmpty()) {
+            val cleaned = sanitizer.filter(data)
+            if (cleaned.isNotEmpty()) emulator.append(cleaned, cleaned.size)
+        }
         syncDerivedState()
     }
 
     @MainThread
     fun appendOutput(data: ByteArray) {
         if (data.isEmpty()) return
-        emulator.append(data, data.size)
+        val cleaned = sanitizer.filter(data)
+        if (cleaned.isEmpty()) return
+        emulator.append(cleaned, cleaned.size)
         syncDerivedState()
     }
 
@@ -178,5 +297,45 @@ class RemoteTerminalBridge(
         const val MAX_COLS = 512
         const val MIN_ROWS = 6
         const val MAX_ROWS = 256
+
+        const val TERMINAL_BG_ARGB = 0xFF0C0F14.toInt()
+        private const val TERMINAL_FG_ARGB = 0xFFE6EDF3.toInt()
+        private const val TERMINAL_CURSOR_ARGB = 0xFF7AA2F7.toInt()
+
+        // Refined Tokyo Night / Ghostty 16-color ANSI palette matching Obsidian canvas.
+        private val OBSIDIAN_ANSI_16 = intArrayOf(
+            0xFF151922.toInt(), // 0 black
+            0xFFF7768E.toInt(), // 1 red
+            0xFF9ECE6A.toInt(), // 2 green
+            0xFFE0AF68.toInt(), // 3 yellow
+            0xFF7AA2F7.toInt(), // 4 blue
+            0xFFBB9AF7.toInt(), // 5 magenta
+            0xFF7DCFFF.toInt(), // 6 cyan
+            0xFFC0CAF5.toInt(), // 7 white
+            0xFF4F5B72.toInt(), // 8 bright black
+            0xFFFF899D.toInt(), // 9 bright red
+            0xFFB9F27C.toInt(), // 10 bright green
+            0xFFFFC777.toInt(), // 11 bright yellow
+            0xFF8DB0FF.toInt(), // 12 bright blue
+            0xFFCDA8FF.toInt(), // 13 bright magenta
+            0xFFA4DAFF.toInt(), // 14 bright cyan
+            0xFFF0F4FF.toInt(), // 15 bright white
+        )
+
+        private fun applyObsidianPalette(emu: TerminalEmulator) {
+            val colors = emu.mColors.mCurrentColors
+            for (i in OBSIDIAN_ANSI_16.indices) {
+                if (i < colors.size) colors[i] = OBSIDIAN_ANSI_16[i]
+            }
+            if (TextStyle.COLOR_INDEX_FOREGROUND < colors.size) {
+                colors[TextStyle.COLOR_INDEX_FOREGROUND] = TERMINAL_FG_ARGB
+            }
+            if (TextStyle.COLOR_INDEX_BACKGROUND < colors.size) {
+                colors[TextStyle.COLOR_INDEX_BACKGROUND] = TERMINAL_BG_ARGB
+            }
+            if (TextStyle.COLOR_INDEX_CURSOR < colors.size) {
+                colors[TextStyle.COLOR_INDEX_CURSOR] = TERMINAL_CURSOR_ARGB
+            }
+        }
     }
 }

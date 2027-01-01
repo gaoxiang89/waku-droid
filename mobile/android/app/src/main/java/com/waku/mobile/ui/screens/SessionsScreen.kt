@@ -1,6 +1,5 @@
 package com.waku.mobile.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -22,21 +21,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Computer
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +43,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,14 +54,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.waku.mobile.data.HostFilter
 import com.waku.mobile.data.PairedGateway
 import com.waku.mobile.ui.AppViewModel
+import com.waku.mobile.ui.resolveSessionDisplayMeta
+import com.waku.mobile.ui.theme.WakuMonoFontFamily
 import com.waku.mobile.ui.theme.WakuStatusColors
 import uniffi.waku_mobile_core.ConnectionState
 import uniffi.waku_mobile_core.GatewayHelloInfo
@@ -73,14 +75,9 @@ import uniffi.waku_mobile_core.MobilePermissionTier
 import uniffi.waku_mobile_core.MobileSessionSummary
 
 /**
- * Page 1 (Home): CLI Conversations list.
- *
- * Strictly CLI conversations (zero file tree, zero code editor, zero Git panels):
- * - Top connection status bar (Online / Reconnecting / AuthFailed / UpgradeRequired)
- * - Host filter pills (All / Local / WSL / SSH)
- * - Pinned Needs Attention cards (bell/notification/failed exit code)
- * - Grouped flat Host -> Project CLI session cards
- * - + FAB to open a new CLI terminal inside a registered project
+ * Page 1 (Home): CLI Conversations list — clean Obsidian borderless cards with pull-to-refresh,
+ * inline top-bar connection dot (only shows alert banner when offline/degraded),
+ * cleaned session titles, and live JetBrains Mono output previews.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -121,8 +118,12 @@ fun SessionsScreen(
         filteredSessions.filter { it.needsAttention || it.failedExitCode != null }
     }
 
-    val groupedByHost = remember(filteredSessions, hostById) {
+    val groupedByHost = remember(filteredSessions) {
         filteredSessions.groupBy { it.hostId }
+    }
+
+    val availableHostKinds = remember(hosts) {
+        hosts.map { it.kind }.distinct()
     }
 
     val canOpenTerminal = activeGateway != null &&
@@ -130,18 +131,71 @@ fun SessionsScreen(
         !isReadOnly &&
         hosts.any { it.allowed && it.projects.isNotEmpty() }
 
+    val statusDotColor = when (connectionState) {
+        is ConnectionState.Online -> WakuStatusColors.Online
+        is ConnectionState.Connecting,
+        is ConnectionState.Authenticating,
+        is ConnectionState.Reconnecting,
+        -> WakuStatusColors.Warning
+        is ConnectionState.AuthFailed,
+        is ConnectionState.UpgradeRequired,
+        -> WakuStatusColors.Error
+        is ConnectionState.Disconnected -> WakuStatusColors.Exited
+    }
+
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                ),
                 title = {
-                    Column {
-                        Text(
-                            text = "CLI Conversations",
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-                        activeGateway?.let { gw ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(
-                                text = gw.displayHost,
+                                text = "Narel",
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            if (activeGateway != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDotColor),
+                                )
+                            }
+                            if (isReadOnly && activeGateway != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Visibility,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(11.dp),
+                                        )
+                                        Text("只读", fontSize = 10.sp)
+                                    }
+                                }
+                            }
+                        }
+                        activeGateway?.let { gw ->
+                            val sub = buildString {
+                                append(gw.displayHost)
+                                helloInfo?.deviceName?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                            }
+                            Text(
+                                text = sub,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -151,16 +205,12 @@ fun SessionsScreen(
                     }
                 },
                 actions = {
-                    if (activeGateway != null) {
-                        IconButton(
-                            onClick = { viewModel.refreshAll() },
-                            enabled = !isRefreshing && connectionState is ConnectionState.Online,
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh sessions")
-                        }
-                    }
                     IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "Connections and Settings")
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "连接与设置",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 },
             )
@@ -169,10 +219,11 @@ fun SessionsScreen(
             if (canOpenTerminal) {
                 FloatingActionButton(
                     onClick = { showNewTerminalDialog = true },
+                    shape = RoundedCornerShape(16.dp),
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = "New CLI Terminal")
+                    Icon(Icons.Rounded.Add, contentDescription = "新建终端")
                 }
             }
         },
@@ -182,14 +233,15 @@ fun SessionsScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            ConnectionStatusBanner(
-                activeGateway = activeGateway,
-                connectionState = connectionState,
-                helloInfo = helloInfo,
-                isReadOnly = isReadOnly,
-                onReconnect = { viewModel.reconnectActiveGateway() },
-                onPair = onOpenPairing,
-            )
+            // Only show banner when gateway is NOT smoothly Online (keeps healthy UI ultra-clean)
+            if (activeGateway != null && connectionState !is ConnectionState.Online) {
+                ConnectionAlertBanner(
+                    activeGateway = activeGateway!!,
+                    connectionState = connectionState,
+                    onReconnect = { viewModel.reconnectActiveGateway() },
+                    onPair = onOpenPairing,
+                )
+            }
 
             if (activeGateway == null) {
                 EmptyPairingPrompt(
@@ -199,143 +251,145 @@ fun SessionsScreen(
                         .weight(1f),
                 )
             } else {
-                HostFilterBar(
-                    selected = hostFilter,
-                    onSelect = { viewModel.setHostFilter(it) },
-                )
+                if (availableHostKinds.size > 1 || hostFilter != HostFilter.ALL) {
+                    HostFilterStrip(
+                        selected = hostFilter,
+                        onSelect = { viewModel.setHostFilter(it) },
+                    )
+                }
 
-                LazyColumn(
+                PullToRefreshBox(
+                    isRefreshing = isRefreshing,
+                    onRefresh = { viewModel.refreshAll() },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(
-                        start = 12.dp,
-                        end = 12.dp,
-                        top = 6.dp,
-                        bottom = 88.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (attentionSessions.isNotEmpty()) {
-                        item(key = "header-attention") {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.NotificationsActive,
-                                    contentDescription = null,
-                                    tint = WakuStatusColors.Attention,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = "Needs Attention (${attentionSessions.size})",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = WakuStatusColors.Attention,
-                                )
-                            }
-                        }
-
-                        items(
-                            items = attentionSessions,
-                            key = { "attn-${it.hostId}-${it.sessionId}" },
-                        ) { session ->
-                            SessionCard(
-                                session = session,
-                                host = hostById[session.hostId],
-                                isPinnedAttention = true,
-                                onClick = {
-                                    onOpenSession(
-                                        session.hostId,
-                                        session.sessionId,
-                                        session.runtimeId,
-                                    )
-                                },
-                            )
-                        }
-
-                        item(key = "divider-attention") {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(vertical = 4.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                            )
-                        }
-                    }
-
-                    if (filteredSessions.isEmpty()) {
-                        item(key = "empty-sessions") {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 24.dp),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(24.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = 4.dp,
+                            bottom = 92.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (attentionSessions.isNotEmpty()) {
+                            item(key = "header-attention") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Terminal,
+                                        imageVector = Icons.Rounded.NotificationsActive,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(36.dp),
+                                        tint = WakuStatusColors.Attention,
+                                        modifier = Modifier.size(16.dp),
                                     )
                                     Text(
-                                        text = if (connectionState is ConnectionState.Online) {
-                                            "No active CLI sessions match this filter."
-                                        } else {
-                                            "Waiting for gateway connection..."
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        text = "需要处理 (${attentionSessions.size})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = WakuStatusColors.Attention,
+                                        fontWeight = FontWeight.SemiBold,
                                     )
                                 }
                             }
-                        }
-                    } else {
-                        groupedByHost.forEach { (hostId, hostSessions) ->
-                            val hostSummary = hostById[hostId]
-                            item(key = "host-hdr-$hostId") {
-                                HostGroupHeader(
-                                    hostId = hostId,
-                                    host = hostSummary,
-                                    sessionCount = hostSessions.size,
+
+                            items(
+                                items = attentionSessions,
+                                key = { "attn-${it.hostId}-${it.sessionId}" },
+                            ) { session ->
+                                SessionCard(
+                                    session = session,
+                                    host = hostById[session.hostId],
+                                    isPinnedAttention = true,
+                                    onClick = {
+                                        onOpenSession(
+                                            session.hostId,
+                                            session.sessionId,
+                                            session.runtimeId,
+                                        )
+                                    },
                                 )
                             }
+                        }
 
-                            val byProject = hostSessions.groupBy {
-                                it.projectName?.takeIf { name -> name.isNotBlank() } ?: "General"
+                        if (filteredSessions.isEmpty()) {
+                            item(key = "empty-sessions") {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 24.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(28.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Terminal,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(34.dp),
+                                        )
+                                        Text(
+                                            text = if (connectionState is ConnectionState.Online) {
+                                                "当前没有活跃的终端会话"
+                                            } else {
+                                                "正在连接桌面网关…"
+                                            },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                             }
-
-                            byProject.forEach { (projectName, projectSessions) ->
-                                item(key = "proj-hdr-$hostId-$projectName") {
-                                    Text(
-                                        text = projectName,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+                        } else {
+                            groupedByHost.forEach { (hostId, hostSessions) ->
+                                val hostSummary = hostById[hostId]
+                                item(key = "host-hdr-$hostId") {
+                                    HostGroupHeader(
+                                        hostId = hostId,
+                                        host = hostSummary,
+                                        sessionCount = hostSessions.size,
                                     )
                                 }
 
-                                items(
-                                    items = projectSessions,
-                                    key = { "sess-${it.hostId}-${it.sessionId}" },
-                                ) { session ->
-                                    SessionCard(
-                                        session = session,
-                                        host = hostSummary,
-                                        isPinnedAttention = false,
-                                        onClick = {
-                                            onOpenSession(
-                                                session.hostId,
-                                                session.sessionId,
-                                                session.runtimeId,
-                                            )
-                                        },
-                                    )
+                                val byProject = hostSessions.groupBy {
+                                    it.projectName?.takeIf { name -> name.isNotBlank() } ?: "通用"
+                                }
+
+                                byProject.forEach { (projectName, projectSessions) ->
+                                    item(key = "proj-hdr-$hostId-$projectName") {
+                                        Text(
+                                            text = projectName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+                                        )
+                                    }
+
+                                    items(
+                                        items = projectSessions,
+                                        key = { "sess-${it.hostId}-${it.sessionId}" },
+                                    ) { session ->
+                                        SessionCard(
+                                            session = session,
+                                            host = hostSummary,
+                                            isPinnedAttention = false,
+                                            onClick = {
+                                                onOpenSession(
+                                                    session.hostId,
+                                                    session.sessionId,
+                                                    session.runtimeId,
+                                                )
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -360,91 +414,75 @@ fun SessionsScreen(
 }
 
 @Composable
-private fun ConnectionStatusBanner(
-    activeGateway: PairedGateway?,
+private fun ConnectionAlertBanner(
+    activeGateway: PairedGateway,
     connectionState: ConnectionState,
-    helloInfo: GatewayHelloInfo?,
-    isReadOnly: Boolean,
     onReconnect: () -> Unit,
     onPair: () -> Unit,
 ) {
-    if (activeGateway == null) return
-
     val (dotColor, statusText, bgColor, actionLabel, onAction) = when (connectionState) {
-        is ConnectionState.Online -> BannerMeta(
-            dotColor = WakuStatusColors.Online,
-            text = buildString {
-                append("Online")
-                helloInfo?.deviceName?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
-            },
-            bgColor = MaterialTheme.colorScheme.surfaceContainer,
-            actionLabel = null,
-            action = null,
-        )
-
         is ConnectionState.Connecting -> BannerMeta(
             dotColor = WakuStatusColors.Warning,
-            text = "Connecting to ${activeGateway.displayHost}...",
+            text = "正在连接 ${activeGateway.displayHost}…",
             bgColor = MaterialTheme.colorScheme.surfaceContainer,
             actionLabel = null,
             action = null,
         )
-
         is ConnectionState.Authenticating -> BannerMeta(
             dotColor = WakuStatusColors.Warning,
-            text = "Authenticating...",
+            text = "正在验证设备身份…",
             bgColor = MaterialTheme.colorScheme.surfaceContainer,
             actionLabel = null,
             action = null,
         )
-
         is ConnectionState.Reconnecting -> BannerMeta(
             dotColor = WakuStatusColors.Warning,
-            text = "Reconnecting (attempt ${connectionState.attempt})...",
-            bgColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f),
-            actionLabel = "Retry Now",
+            text = "正在重连（第 ${connectionState.attempt} 次）…",
+            bgColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+            actionLabel = "立即重试",
             action = onReconnect,
         )
-
         is ConnectionState.AuthFailed -> BannerMeta(
             dotColor = WakuStatusColors.Error,
-            text = "Auth failed: ${connectionState.message}",
+            text = "认证失败：${connectionState.message}",
             bgColor = MaterialTheme.colorScheme.errorContainer,
-            actionLabel = "Re-pair",
+            actionLabel = "重新配对",
             action = onPair,
         )
-
         is ConnectionState.UpgradeRequired -> BannerMeta(
             dotColor = WakuStatusColors.Error,
-            text = "Upgrade required: ${connectionState.message}",
+            text = "需要升级客户端：${connectionState.message}",
             bgColor = MaterialTheme.colorScheme.errorContainer,
             actionLabel = null,
             action = null,
         )
-
         is ConnectionState.Disconnected -> BannerMeta(
             dotColor = WakuStatusColors.Exited,
-            text = "Disconnected",
+            text = "已断开连接",
             bgColor = MaterialTheme.colorScheme.surfaceContainer,
-            actionLabel = "Connect",
+            actionLabel = "重连",
             action = onReconnect,
         )
+        is ConnectionState.Online -> return
     }
 
     Surface(
+        shape = RoundedCornerShape(12.dp),
         color = bgColor,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(9.dp)
+                    .size(8.dp)
                     .clip(CircleShape)
                     .background(dotColor),
             )
@@ -455,28 +493,6 @@ private fun ConnectionStatusBanner(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (isReadOnly) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Visibility,
-                            contentDescription = null,
-                            modifier = Modifier.size(12.dp),
-                        )
-                        Text(
-                            text = "Read-only",
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    }
-                }
-            }
             if (actionLabel != null && onAction != null) {
                 TextButton(
                     onClick = onAction,
@@ -498,7 +514,7 @@ private data class BannerMeta(
 )
 
 @Composable
-private fun HostFilterBar(
+private fun HostFilterStrip(
     selected: HostFilter,
     onSelect: (HostFilter) -> Unit,
 ) {
@@ -506,15 +522,31 @@ private fun HostFilterBar(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 14.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         HostFilter.entries.forEach { filter ->
-            FilterChip(
-                selected = selected == filter,
+            val isSelected = selected == filter
+            Surface(
                 onClick = { onSelect(filter) },
-                label = { Text(filter.label) },
-            )
+                shape = RoundedCornerShape(20.dp),
+                color = if (isSelected) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainer
+                },
+            ) {
+                Text(
+                    text = filter.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+            }
         }
     }
 }
@@ -543,15 +575,15 @@ private fun HostGroupHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 8.dp, bottom = 2.dp),
+            .padding(top = 10.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(
-            imageVector = Icons.Default.Computer,
+            imageVector = Icons.Rounded.Computer,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(15.dp),
         )
         Text(
             text = host?.name ?: hostId,
@@ -560,27 +592,21 @@ private fun HostGroupHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        Surface(
-            shape = RoundedCornerShape(6.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(stateColor),
-                )
-                Text(
-                    text = "$kindLabel · $sessionCount",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(stateColor),
+            )
+            Text(
+                text = "$kindLabel · $sessionCount",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -592,7 +618,7 @@ private fun SessionCard(
     isPinnedAttention: Boolean,
     onClick: () -> Unit,
 ) {
-    val displayTitle = session.title?.takeIf { it.isNotBlank() } ?: session.cwdDisplay
+    val meta = remember(session) { resolveSessionDisplayMeta(session) }
     val statusColor = when {
         session.failedExitCode != null -> WakuStatusColors.Error
         session.needsAttention -> WakuStatusColors.Attention
@@ -600,29 +626,20 @@ private fun SessionCard(
         else -> WakuStatusColors.Online
     }
 
-    val borderStroke = when {
-        isPinnedAttention && session.failedExitCode != null ->
-            BorderStroke(1.dp, WakuStatusColors.Error.copy(alpha = 0.65f))
-        isPinnedAttention ->
-            BorderStroke(1.dp, WakuStatusColors.Attention.copy(alpha = 0.65f))
-        else ->
-            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    val containerColor = when {
+        isPinnedAttention && session.failedExitCode != null -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+        isPinnedAttention -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+        else -> MaterialTheme.colorScheme.surfaceContainer
     }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (isPinnedAttention) {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        } else {
-            MaterialTheme.colorScheme.surfaceContainer
-        },
-        border = borderStroke,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
@@ -632,13 +649,13 @@ private fun SessionCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(9.dp)
+                        .size(8.dp)
                         .clip(CircleShape)
                         .background(statusColor),
                 )
                 Text(
-                    text = displayTitle,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    text = meta.primaryTitle,
+                    style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -656,6 +673,12 @@ private fun SessionCard(
                         )
                     }
                 }
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.size(18.dp),
+                )
             }
 
             Row(
@@ -663,38 +686,33 @@ private fun SessionCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                if (isPinnedAttention) {
+                val metaLine = if (isPinnedAttention) {
                     val hostLabel = host?.name ?: session.hostId
-                    val projLabel = session.projectName?.let { " / $it" }.orEmpty()
-                    Text(
-                        text = "$hostLabel$projLabel",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
+                    val projLabel = session.projectName?.let { " · $it" }.orEmpty()
+                    "$hostLabel$projLabel"
                 } else {
-                    Text(
-                        text = session.cwdDisplay,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
+                    buildString {
+                        meta.processLabel?.let { append("$it · ") }
+                        append(meta.compactCwd)
+                    }
                 }
-
-                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = metaLine,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = WakuMonoFontFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
 
                 if (session.desktopViewing) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                     ) {
                         Text(
-                            text = "Desktop",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "桌面查看中",
+                            fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
@@ -712,14 +730,14 @@ private fun SessionCard(
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Default.ErrorOutline,
+                                imageVector = Icons.Rounded.ErrorOutline,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.size(12.dp),
+                                modifier = Modifier.size(11.dp),
                             )
                             Text(
-                                text = "Exit $code",
-                                style = MaterialTheme.typography.labelSmall,
+                                text = "退出 $code",
+                                fontSize = 10.sp,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
                             )
                         }
@@ -732,8 +750,8 @@ private fun SessionCard(
                         color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     ) {
                         Text(
-                            text = "Exited",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "已退出",
+                            fontSize = 10.sp,
                             color = WakuStatusColors.Exited,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
@@ -743,19 +761,21 @@ private fun SessionCard(
 
             session.lastOutputPreview?.takeIf { it.isNotBlank() }?.let { preview ->
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    shape = RoundedCornerShape(9.dp),
+                    color = WakuStatusColors.TerminalBackground,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = preview.trim(),
                         style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = WakuMonoFontFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
                         ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = WakuStatusColors.TerminalForeground.copy(alpha = 0.8f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                     )
                 }
             }
@@ -773,32 +793,46 @@ private fun EmptyPairingPrompt(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(
-            imageVector = Icons.Default.QrCodeScanner,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(64.dp),
-        )
-        Spacer(modifier = Modifier.height(16.dp))
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+            modifier = Modifier.size(76.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.QrCodeScanner,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(38.dp),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(20.dp))
         Text(
-            text = "Connect to Your Desktop Narel Gateway",
-            style = MaterialTheme.typography.titleMedium,
+            text = "连接桌面端 Narel 网关",
+            style = MaterialTheme.typography.titleLarge,
+            textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Scan the one-time pairing QR code in Narel Desktop Settings to view and interact with your Local, WSL, and SSH CLI sessions over HTTPS/WSS.",
+            text = "扫描桌面端设置中的配对二维码，随时随地在手机上操控 Local、WSL 和 SSH 终端会话。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
-        Spacer(modifier = Modifier.height(20.dp))
-        Button(onClick = onPairClick) {
+        Spacer(modifier = Modifier.height(24.dp))
+        Button(
+            onClick = onPairClick,
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp),
+        ) {
             Icon(
-                imageVector = Icons.Default.QrCodeScanner,
+                imageVector = Icons.Rounded.QrCodeScanner,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
             )
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Pair Desktop Gateway")
+            Text("扫码配对电脑")
         }
     }
 }
@@ -817,11 +851,11 @@ private fun NewTerminalDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("New CLI Terminal") },
+        title = { Text("新建终端") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Select Host",
+                    text = "选择主机",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -832,42 +866,66 @@ private fun NewTerminalDialog(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     hosts.forEach { host ->
-                        FilterChip(
-                            selected = host.id == selectedHost?.id,
+                        val selected = host.id == selectedHost?.id
+                        Surface(
                             onClick = {
                                 selectedHostId = host.id
                                 selectedProjectId = host.projects.firstOrNull()?.id
                             },
-                            label = { Text(host.name) },
-                        )
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                        ) {
+                            Text(
+                                text = host.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
                     }
                 }
 
                 Text(
-                    text = "Select Project",
+                    text = "选择项目",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     selectedHost?.projects.orEmpty().forEach { project ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { selectedProjectId = project.id }
-                                .padding(vertical = 4.dp),
+                        Surface(
+                            onClick = { selectedProjectId = project.id },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (project.id == selectedProjectId) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                Color.Transparent
+                            },
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            RadioButton(
-                                selected = project.id == selectedProjectId,
-                                onClick = { selectedProjectId = project.id },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = project.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                            ) {
+                                RadioButton(
+                                    selected = project.id == selectedProjectId,
+                                    onClick = { selectedProjectId = project.id },
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = project.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -877,13 +935,14 @@ private fun NewTerminalDialog(
             Button(
                 onClick = { selectedProjectId?.let(onConfirm) },
                 enabled = selectedProjectId != null,
+                shape = RoundedCornerShape(12.dp),
             ) {
-                Text("Open")
+                Text("打开")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("取消")
             }
         },
     )

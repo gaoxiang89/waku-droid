@@ -26,9 +26,11 @@ import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.res.ResourcesCompat
 import com.termux.terminal.KeyHandler
 import com.termux.terminal.TerminalEmulator
 import com.termux.view.TerminalRenderer
+import com.waku.mobile.R
 import com.waku.mobile.data.AppPreferences
 import com.waku.mobile.data.TerminalDisplayMode
 import com.waku.mobile.data.TerminalInputMode
@@ -195,7 +197,10 @@ internal class DirectPtyInputSinkView(
 // TerminalView also sends scroll, selection and autofill through a local PTY.
 // Only the renderer is session-independent; remote input goes through the sink.
 internal class RemoteTerminalCanvas(context: Context) : View(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+    private val monoTypeface: Typeface = loadTerminalTypeface(context)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = monoTypeface }
+    private val horizontalPadPx = dpToPx(context, 8f)
+    private val topPadPx = dpToPx(context, 4f)
     private var renderer: TerminalRenderer? = null
     private var emulator: TerminalEmulator? = null
     private var lastRevision = -1L
@@ -205,6 +210,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
     private var inset = 0
     private var xOffset = 0f
     private var manualRowsBack: Float? = null
+    private var lastReportedScrolledBack = false
     private var fit = false
     private var fontSp = 0
     private var accumulatedScale = 1f
@@ -214,6 +220,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
     var onScaleFont: (Int) -> Unit = {}
     var onGrid: (Int, Int) -> Unit = { _, _ -> }
     var onScrollKeys: (ByteArray) -> Unit = {}
+    var onScrolledBackChanged: (Boolean) -> Unit = {}
     var canWrite = false
 
     private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -266,6 +273,19 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
 
     private var wheelRemainder = 0f
 
+    fun scrollToBottom() {
+        manualRowsBack = null
+        notifyScrollState(false)
+        invalidate()
+    }
+
+    private fun notifyScrollState(scrolledBack: Boolean) {
+        if (lastReportedScrolledBack != scrolledBack) {
+            lastReportedScrolledBack = scrolledBack
+            onScrolledBackChanged(scrolledBack)
+        }
+    }
+
     private fun scrollRows(event: MotionEvent, delta: Float) {
         val term = emulator ?: return
         val overflow = overflowRows(term)
@@ -289,6 +309,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
         } else {
             val next = (rowsBack(term) - delta).coerceIn(0f, (overflow + term.screen.activeTranscriptRows).toFloat())
             manualRowsBack = next.takeUnless { it == 0f && term.cursorRow == term.mRows - 1 }
+            notifyScrollState((manualRowsBack ?: 0f) > 1.5f)
             invalidate()
         }
     }
@@ -302,8 +323,8 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
     private fun cellAt(e: MotionEvent): Point {
         val term = emulator ?: return Point()
         return Point(
-            ((xOffset + e.x) / cellWidth).toInt().coerceIn(0, term.mColumns - 1),
-            (((e.y - inset) / lineHeight).toInt() + topRow(term))
+            ((xOffset + e.x - horizontalPadPx) / cellWidth).toInt().coerceIn(0, term.mColumns - 1),
+            (((e.y - topPadPx - inset) / lineHeight).toInt() + topRow(term))
                 .coerceIn(-term.screen.activeTranscriptRows, term.mRows - 1),
         )
     }
@@ -368,9 +389,10 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
     }
 
     private fun reversed(a: Point, b: Point) = a.y > b.y || (a.y == b.y && a.x > b.x)
-    private fun maxX() = if (fit) 0f else ((emulator?.mColumns ?: 0) * cellWidth - width).coerceAtLeast(0f)
+    private fun contentWidth() = (width - 2 * horizontalPadPx).coerceAtLeast(1)
+    private fun maxX() = if (fit) 0f else ((emulator?.mColumns ?: 0) * cellWidth - contentWidth()).coerceAtLeast(0f)
     private fun overflowRows(term: TerminalEmulator) =
-        (term.mRows - ((height - inset) / lineHeight).coerceAtLeast(1)).coerceAtLeast(0)
+        (term.mRows - ((height - topPadPx - inset) / lineHeight).coerceAtLeast(1)).coerceAtLeast(0)
 
     // A fresh desktop shell can have many blank rows below its prompt.
     private fun rowsBack(term: TerminalEmulator): Float = manualRowsBack
@@ -388,7 +410,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
             cellWidth = paint.measureText("X").coerceAtLeast(1f)
             lineHeight = ceil(paint.fontSpacing).toInt().coerceAtLeast(1)
             inset = lineHeight + ceil(paint.ascent()).toInt()
-            renderer = TerminalRenderer(px, Typeface.MONOSPACE)
+            renderer = TerminalRenderer(px, monoTypeface)
             fit = mobileFit
             reportGrid()
         }
@@ -398,6 +420,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
             emulator = term
             xOffset = 0f
             manualRowsBack = null
+            notifyScrollState(false)
         }
         lastGrid = grid
         if (!sameGrid || metricsChanged) endSelection()
@@ -417,6 +440,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
         // alternate screen has no history for a scrolled row to move into.
         if (back != null && back > 0f && !term.isAlternateBufferActive) {
             manualRowsBack = (back + scrolled).coerceAtMost((overflowRows(term) + history).toFloat())
+            notifyScrollState((manualRowsBack ?: 0f) > 1.5f)
         }
         val start = selectionStart ?: return
         val end = selectionEnd ?: return
@@ -433,26 +457,36 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = reportGrid()
 
     private fun reportGrid() {
-        if (fit && width > 0 && height > inset) {
+        if (fit && width > 2 * horizontalPadPx && height > topPadPx + inset) {
             onGrid(
-                (width / cellWidth).toInt().coerceAtLeast(RemoteTerminalBridge.MIN_COLS),
-                ((height - inset) / lineHeight).coerceAtLeast(RemoteTerminalBridge.MIN_ROWS),
+                (contentWidth() / cellWidth).toInt().coerceAtLeast(RemoteTerminalBridge.MIN_COLS),
+                ((height - topPadPx - inset) / lineHeight).coerceAtLeast(RemoteTerminalBridge.MIN_ROWS),
             )
         }
     }
 
     override fun onDraw(canvas: Canvas) {
+        canvas.drawColor(RemoteTerminalBridge.TERMINAL_BG_ARGB)
         val term = emulator ?: return
         xOffset = xOffset.coerceIn(0f, maxX())
         val top = topRow(term)
-        canvas.translate(-xOffset, -top.coerceAtLeast(0) * lineHeight.toFloat())
+        canvas.save()
+        canvas.translate(horizontalPadPx - xOffset, topPadPx - top.coerceAtLeast(0) * lineHeight.toFloat())
         val a = selectionStart
         val b = selectionEnd
         val reverse = a != null && b != null && reversed(a, b)
         val first = if (reverse) b else a
         val last = if (reverse) a else b
-        renderer?.render(term, canvas, top.coerceAtMost(0),
-            first?.y ?: -1, last?.y ?: -1, first?.x ?: -1, last?.x ?: -1)
+        renderer?.render(
+            term,
+            canvas,
+            top.coerceAtMost(0),
+            first?.y ?: -1,
+            last?.y ?: -1,
+            first?.x ?: -1,
+            last?.x ?: -1,
+        )
+        canvas.restore()
     }
 }
 
@@ -460,9 +494,10 @@ private class RemoteTerminalContainer(context: Context) : FrameLayout(context) {
     val terminal = RemoteTerminalCanvas(context)
     val sink = DirectPtyInputSinkView(context)
     private val keyboard = context.getSystemService(InputMethodManager::class.java)
+    var lastJumpToBottomToken = 0
 
     init {
-        setBackgroundColor(0xFF0B0F14.toInt())
+        setBackgroundColor(RemoteTerminalBridge.TERMINAL_BG_ARGB)
         addView(terminal, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(sink, LayoutParams(1, 1))
         terminal.setOnClickListener { if (sink.inputEnabled) showKeyboard() }
@@ -490,10 +525,12 @@ fun TerminalCanvasView(
     canWrite: Boolean,
     ctrlLatched: Boolean,
     altLatched: Boolean,
+    jumpToBottomToken: Int = 0,
     onConsumeLatchedModifiers: () -> Unit,
     onSendRawBytes: (ByteArray) -> Unit,
     onMobileFitGridChanged: (cols: Int, rows: Int) -> Unit,
     onFontSizeScaled: (Int) -> Unit,
+    onScrolledBackChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     AndroidView(
@@ -517,15 +554,34 @@ fun TerminalCanvasView(
                     container.releaseKeyboard()
                 }
             }
+            if (container.lastJumpToBottomToken != jumpToBottomToken) {
+                container.lastJumpToBottomToken = jumpToBottomToken
+                container.terminal.scrollToBottom()
+            }
             container.terminal.apply {
                 this.canWrite = canWrite
                 onScrollKeys = sink.onRawBytes
                 onGrid = onMobileFitGridChanged
                 onScaleFont = onFontSizeScaled
+                this.onScrolledBackChanged = onScrolledBackChanged
                 update(bridge.emulator, revision, baseFontSizeSp, displayMode == TerminalDisplayMode.MOBILE_FIT)
             }
         },
     )
+}
+
+private fun loadTerminalTypeface(context: Context): Typeface {
+    return runCatching {
+        ResourcesCompat.getFont(context, R.font.jetbrains_mono_regular)
+    }.getOrNull() ?: Typeface.MONOSPACE
+}
+
+private fun dpToPx(context: Context, dp: Float): Int {
+    return TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        dp,
+        context.resources.displayMetrics,
+    ).roundToInt()
 }
 
 private fun spToPx(context: Context, sp: Int): Int {
