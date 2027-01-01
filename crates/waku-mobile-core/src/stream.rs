@@ -268,21 +268,23 @@ impl TerminalStreamTracker {
                 Some(prev) => {
                     if snapshot.offset <= prev {
                         Vec::new()
-                    } else {
-                        let start = snapshot.offset.saturating_sub(snapshot.data.len() as u64);
+                    } else if let Some(start) =
+                        snapshot.offset.checked_sub(snapshot.data.len() as u64)
+                    {
+                        entry.last_offset = Some(snapshot.offset);
                         if start < prev {
                             let skip = (prev - start) as usize;
-                            let sliced = if skip < snapshot.data.len() {
-                                snapshot.data[skip..].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            entry.last_offset = Some(snapshot.offset);
-                            sliced
+                            snapshot.data[skip..].to_vec()
                         } else {
-                            entry.last_offset = Some(snapshot.offset);
                             snapshot.data.clone()
                         }
+                    } else {
+                        // Malformed incremental snapshot (`offset < data.len()`);
+                        // take only the trailing `offset - prev` bytes to avoid duplicating.
+                        let delta = (snapshot.offset - prev) as usize;
+                        let start_idx = snapshot.data.len().saturating_sub(delta);
+                        entry.last_offset = Some(snapshot.offset);
+                        snapshot.data[start_idx..].to_vec()
                     }
                 }
             }
@@ -355,7 +357,20 @@ impl TerminalStreamTracker {
             return BinaryChunkOutcome::Duplicate;
         }
 
-        let start = end_offset.saturating_sub(data.len() as u64);
+        let Some(start) = end_offset.checked_sub(data.len() as u64) else {
+            // Malformed frame where `end_offset < data.len()`; request resync safely.
+            entry.resync_in_flight = true;
+            entry.clear_pending();
+            return BinaryChunkOutcome::GapDetected {
+                request: ResyncRequest {
+                    host_id: entry.host_id.clone(),
+                    session_id: key.session_id,
+                    runtime_id: key.runtime_id,
+                    after: Some(last_offset),
+                },
+            };
+        };
+
         if start > last_offset {
             entry.resync_in_flight = true;
             entry.clear_pending();
@@ -370,20 +385,6 @@ impl TerminalStreamTracker {
         }
 
         let skip = (last_offset - start) as usize;
-        if skip > data.len() {
-            // Malformed frame where end_offset < data.len(); request resync safely.
-            entry.resync_in_flight = true;
-            entry.clear_pending();
-            return BinaryChunkOutcome::GapDetected {
-                request: ResyncRequest {
-                    host_id: entry.host_id.clone(),
-                    session_id: key.session_id,
-                    runtime_id: key.runtime_id,
-                    after: Some(last_offset),
-                },
-            };
-        }
-
         let slice = &data[skip..];
         entry.last_offset = Some(end_offset);
         BinaryChunkOutcome::Emit {
@@ -591,6 +592,32 @@ mod tests {
         );
         assert_eq!(applied.drained_outputs, vec![(12, b"ab".to_vec())]);
         assert_eq!(tracker.last_offset(session, runtime), Some(12));
+    }
+
+    #[test]
+    fn malformed_frame_with_end_less_than_len_triggers_resync_without_emit() {
+        let mut tracker = TerminalStreamTracker::new();
+        let session = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+
+        tracker.begin_attach("local".into(), session, runtime, None);
+        tracker.apply_snapshot("local", session, runtime, &snapshot(3, true, b"abc"));
+
+        // Malformed frame: last_offset (3) < end_offset (5) < data.len() (10).
+        // Must NOT emit 7 bytes or advance last_offset; must trigger resync after 3.
+        let outcome = tracker.apply_binary_chunk(session, runtime, 5, b"0123456789");
+        assert_eq!(
+            outcome,
+            BinaryChunkOutcome::GapDetected {
+                request: ResyncRequest {
+                    host_id: "local".into(),
+                    session_id: session,
+                    runtime_id: runtime,
+                    after: Some(3),
+                }
+            }
+        );
+        assert_eq!(tracker.last_offset(session, runtime), Some(3));
     }
 
     #[test]

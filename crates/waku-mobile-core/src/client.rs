@@ -267,8 +267,56 @@ impl ClientInner {
         }
     }
 
+    /// Atomically verify `generation` is still active under `self.state.lock()`
+    /// before transitioning `connection_state` (and optionally stopping the loop).
+    ///
+    /// Returns `false` if this loop generation has already been superseded or
+    /// disconnected, guaranteeing an exiting loop can never overwrite `Disconnected`
+    /// or a newer generation's state.
+    fn set_connection_state_for_generation(
+        &self,
+        generation: u64,
+        next: ConnectionState,
+        stop_loop: bool,
+    ) -> bool {
+        let should_emit = {
+            let mut guard = self.state.lock();
+            if !guard.loop_running || guard.loop_generation != generation {
+                return false;
+            }
+            if stop_loop {
+                guard.loop_running = false;
+            }
+            if guard.connection_state == next {
+                false
+            } else {
+                guard.connection_state = next.clone();
+                true
+            }
+        };
+        if should_emit {
+            self.emit(ListenerEvent::ConnectionStateChanged(next));
+        }
+        true
+    }
+
     fn clear_active_connection(&self, reason: MobileError) {
         let old = self.state.lock().active_conn.take();
+        if let Some(conn) = old {
+            let _ = conn.outbound_tx.send(WsOutbound::Close);
+            conn.fail_all_pending(reason);
+        }
+    }
+
+    fn clear_active_connection_for_generation(&self, generation: u64, reason: MobileError) {
+        let old = {
+            let mut guard = self.state.lock();
+            if guard.loop_generation != generation {
+                None
+            } else {
+                guard.active_conn.take()
+            }
+        };
         if let Some(conn) = old {
             let _ = conn.outbound_tx.send(WsOutbound::Close);
             conn.fail_all_pending(reason);
@@ -791,41 +839,45 @@ async fn connection_loop(inner: Arc<ClientInner>, generation: u64) {
     let mut attempt: u32 = 0;
 
     loop {
-        if !is_current_generation(&inner, generation) {
+        if !inner.set_connection_state_for_generation(
+            generation,
+            ConnectionState::Connecting,
+            false,
+        ) {
             break;
         }
-
-        inner.set_connection_state(ConnectionState::Connecting);
 
         match run_single_connection(&inner, generation).await {
             SessionExit::Stopped => break,
             SessionExit::AuthFailed(message) => {
-                inner.clear_active_connection(MobileError::not_connected(message.clone()));
-                {
-                    let mut guard = inner.state.lock();
-                    if guard.loop_generation == generation {
-                        guard.loop_running = false;
-                    }
-                }
-                inner.set_connection_state(ConnectionState::AuthFailed { message });
+                inner.clear_active_connection_for_generation(
+                    generation,
+                    MobileError::not_connected(message.clone()),
+                );
+                let _ = inner.set_connection_state_for_generation(
+                    generation,
+                    ConnectionState::AuthFailed { message },
+                    true,
+                );
                 break;
             }
             SessionExit::UpgradeRequired(message) => {
-                inner.clear_active_connection(MobileError::not_connected(message.clone()));
-                {
-                    let mut guard = inner.state.lock();
-                    if guard.loop_generation == generation {
-                        guard.loop_running = false;
-                    }
-                }
-                inner.set_connection_state(ConnectionState::UpgradeRequired { message });
+                inner.clear_active_connection_for_generation(
+                    generation,
+                    MobileError::not_connected(message.clone()),
+                );
+                let _ = inner.set_connection_state_for_generation(
+                    generation,
+                    ConnectionState::UpgradeRequired { message },
+                    true,
+                );
                 break;
             }
             SessionExit::TransientDrop { reason, was_online } => {
-                inner.clear_active_connection(MobileError::send_failed(reason));
-                if !is_current_generation(&inner, generation) {
-                    break;
-                }
+                inner.clear_active_connection_for_generation(
+                    generation,
+                    MobileError::send_failed(reason),
+                );
 
                 if was_online {
                     attempt = 1;
@@ -838,21 +890,39 @@ async fn connection_loop(inner: Arc<ClientInner>, generation: u64) {
                     inner.options.backoff_initial_ms,
                     inner.options.backoff_max_ms,
                 );
-                inner.set_connection_state(ConnectionState::Reconnecting {
-                    attempt,
-                    next_retry_ms,
-                });
+
+                // Register both waiters BEFORE transitioning state to `Reconnecting`
+                // so neither a concurrent `disconnect()` nor an immediate
+                // `notify_network_changed()` triggered by `on_connection_state_changed`
+                // can fire before the waiters are armed.
+                let stop_fut = inner.stop_signal.notified();
+                let net_fut = inner.network_changed.notified();
+                tokio::pin!(stop_fut);
+                tokio::pin!(net_fut);
+                stop_fut.as_mut().enable();
+                net_fut.as_mut().enable();
+
+                if !inner.set_connection_state_for_generation(
+                    generation,
+                    ConnectionState::Reconnecting {
+                        attempt,
+                        next_retry_ms,
+                    },
+                    false,
+                ) {
+                    break;
+                }
 
                 let sleep = tokio::time::sleep(Duration::from_millis(next_retry_ms));
                 tokio::pin!(sleep);
 
                 tokio::select! {
                     _ = &mut sleep => {}
-                    _ = inner.network_changed.notified() => {
+                    _ = &mut net_fut => {
                         // Cancel backoff immediately on network change and reset attempt counter.
                         attempt = 0;
                     }
-                    _ = inner.stop_signal.notified() => {
+                    _ = &mut stop_fut => {
                         break;
                     }
                 }
@@ -895,6 +965,13 @@ async fn dial_websocket(
 }
 
 async fn run_single_connection(inner: &Arc<ClientInner>, generation: u64) -> SessionExit {
+    let dial_stop = inner.stop_signal.notified();
+    tokio::pin!(dial_stop);
+    dial_stop.as_mut().enable();
+    if !is_current_generation(inner, generation) {
+        return SessionExit::Stopped;
+    }
+
     let ws_stream = tokio::select! {
         res = tokio::time::timeout(inner.options.handshake_timeout, dial_websocket(&inner.ws_url)) => match res {
             Ok(Ok(stream)) => stream,
@@ -904,14 +981,16 @@ async fn run_single_connection(inner: &Arc<ClientInner>, generation: u64) -> Ses
                 was_online: false,
             },
         },
-        _ = inner.stop_signal.notified() => return SessionExit::Stopped,
+        _ = &mut dial_stop => return SessionExit::Stopped,
     };
 
-    if !is_current_generation(inner, generation) {
+    if !inner.set_connection_state_for_generation(
+        generation,
+        ConnectionState::Authenticating,
+        false,
+    ) {
         return SessionExit::Stopped;
     }
-
-    inner.set_connection_state(ConnectionState::Authenticating);
 
     let (mut ws_sink, mut ws_reader) = ws_stream.split();
 
@@ -1045,6 +1124,15 @@ async fn run_single_connection(inner: &Arc<ClientInner>, generation: u64) -> Ses
         return SessionExit::Stopped;
     }
 
+    // Arm stop and network-change waiters BEFORE publishing Online so
+    // immediate calls from `on_connection_state_changed(Online)` are never lost.
+    let online_stop = inner.stop_signal.notified();
+    let online_net = inner.network_changed.notified();
+    tokio::pin!(online_stop);
+    tokio::pin!(online_net);
+    online_stop.as_mut().enable();
+    online_net.as_mut().enable();
+
     // Install active connection and mark Online.
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<WsOutbound>();
     let active_conn = Arc::new(ActiveConnection::new(outbound_tx.clone()));
@@ -1129,7 +1217,9 @@ async fn run_single_connection(inner: &Arc<ClientInner>, generation: u64) -> Ses
                 }
                 break SessionExit::TransientDrop { reason, was_online: true };
             }
-            _ = inner.network_changed.notified() => {
+            _ = &mut online_net => {
+                online_net.set(inner.network_changed.notified());
+                online_net.as_mut().enable();
                 if !is_current_generation(inner, generation) {
                     break SessionExit::Stopped;
                 }
@@ -1169,7 +1259,7 @@ async fn run_single_connection(inner: &Arc<ClientInner>, generation: u64) -> Ses
                     let _ = outbound_tx.send(WsOutbound::Ping(b"ka".to_vec()));
                 }
             }
-            _ = inner.stop_signal.notified() => {
+            _ = &mut online_stop => {
                 break SessionExit::Stopped;
             }
         }
