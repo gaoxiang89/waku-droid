@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Narel Mobile</string>
+    <string name="monitor_channel_name">Gateway Monitor</string>
+    <string name="monitor_channel_desc">Keeps the remote CLI gateway connection alive in monitor mode.</string>
+    <string name="attention_channel_name">CLI Session Attention</string>
+    <string name="attention_channel_desc">Alerts when a remote CLI agent requests approval, rings the bell, or fails.</string>
+</resources>
