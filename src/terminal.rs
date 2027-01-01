@@ -21,9 +21,9 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
 use alacritty_terminal::tty::{self, Shell};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gpui::{
@@ -894,6 +894,17 @@ impl RemoteTerminal {
             dirty.mark_redraw();
             let _ = wake.try_send(());
         };
+        let flush_update = |parser: &mut alacritty_terminal::vte::ansi::Processor,
+                            alerts: &mut PtyOutputScanner| {
+            if parser.sync_timeout().sync_timeout().is_some() {
+                let mut grid = term.lock();
+                parser.stop_sync(&mut *grid);
+                alerts.reconcile_focus_mode(parser, &mut *grid);
+                dirty.mark_grid_changed();
+                drop(grid);
+                let _ = wake.try_send(());
+            }
+        };
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return;
@@ -939,6 +950,10 @@ impl RemoteTerminal {
                             | PtyScanEvent::ClearFocusMode => {}
                         });
                         parser.advance(&mut *grid, &snapshot.data);
+                        if parser.sync_timeout().sync_timeout().is_some() {
+                            // Buffered replay events must stay under replay suppression.
+                            parser.stop_sync(&mut *grid);
+                        }
                         alerts.reconcile_focus_mode(&mut parser, &mut *grid);
                         replaying.store(false, Ordering::Release);
                         let size_changed = snapshot.cols as usize != desired.0
@@ -1060,7 +1075,18 @@ impl RemoteTerminal {
                     }
                 }
             }
-            match events.recv_timeout(Duration::from_secs(1)) {
+            // VTE records the deadline but only its caller can flush a stalled
+            // synchronized update. Check it even when the queue never goes idle.
+            let mut timeout = Duration::from_secs(1);
+            if let Some(deadline) = parser.sync_timeout().sync_timeout() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    flush_update(&mut parser, &mut alerts);
+                    continue;
+                }
+                timeout = timeout.min(remaining);
+            }
+            match events.recv_timeout(timeout) {
                 Ok(event) => match event.event.kind.as_str() {
                     "terminalOutput" => {
                         let Some(bytes) = event
@@ -1098,16 +1124,22 @@ impl RemoteTerminal {
                         });
                         let mut grid = term.lock();
                         parser.advance(&mut *grid, bytes);
-                        alerts.reconcile_focus_mode(&mut parser, &mut *grid);
+                        if parser.sync_timeout().sync_timeout().is_none() {
+                            alerts.reconcile_focus_mode(&mut parser, &mut *grid);
+                        } else if parser.sync_bytes_count() >= bytes.len() {
+                            continue;
+                        }
                         dirty.mark_grid_changed();
                         drop(grid);
                         let _ = wake.try_send(());
                     }
                     "terminalExited" => {
+                        flush_update(&mut parser, &mut alerts);
                         exited(&ui_events);
                         return;
                     }
                     "terminalError" => {
+                        flush_update(&mut parser, &mut alerts);
                         let message = event
                             .event
                             .payload
@@ -1181,6 +1213,7 @@ struct TerminalEventProxy {
 struct TerminalDamage {
     redraw: AtomicBool,
     revision: AtomicU64,
+    input_pending: AtomicBool,
 }
 
 impl TerminalDamage {
@@ -1188,6 +1221,16 @@ impl TerminalDamage {
         Self {
             redraw: AtomicBool::new(redraw),
             revision: AtomicU64::new(0),
+            input_pending: AtomicBool::new(false),
+        }
+    }
+
+    fn next_interval(&self) -> Duration {
+        // Only the first wake after input gets the shorter coalescing window.
+        if self.input_pending.swap(false, Ordering::AcqRel) {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(16)
         }
     }
 
@@ -1564,10 +1607,12 @@ impl TerminalSession {
             return;
         }
 
-        self.grid_size = (columns, rows);
         let dimensions = TerminalDimensions { columns, rows };
         {
-            let mut term = self.term.lock_unfair();
+            let Some(mut term) = self.term.try_lock_unfair() else {
+                return;
+            };
+            self.grid_size = (columns, rows);
             term.resize(dimensions);
             self.dirty.mark_grid_changed();
         }
@@ -1599,6 +1644,7 @@ impl TerminalSession {
     }
 
     fn prepare_for_user_input(&self) {
+        self.dirty.input_pending.store(true, Ordering::Release);
         let mut term = self.term.lock_unfair();
         let mut changed = term.selection.take().is_some();
         if !term.mode().contains(TermMode::ALT_SCREEN) && term.grid().display_offset() != 0 {
@@ -1632,7 +1678,6 @@ impl TerminalSession {
         &self,
         theme: Theme,
         selection_color: Hsla,
-        cursor_style: TerminalCursorStyle,
         hovered_link: Option<&Match>,
         search: Option<&mut TerminalSearch>,
     ) -> Arc<TerminalSnapshot> {
@@ -1651,19 +1696,25 @@ impl TerminalSession {
             text_color: pack_hsla(theme.text),
             terminal_color: pack_hsla(theme.terminal),
             selection_color: pack_hsla(selection_color),
-            cursor_style,
             hovered_link: hovered_link.cloned(),
             search_generation,
         };
-        let dirty = self.dirty.needs_redraw() || self.snapshot_dirty.swap(false, Ordering::AcqRel);
-        if !dirty
-            && let Some((cached_key, cached_snapshot)) = self.cached_snapshot.lock().as_ref()
-            && *cached_key == key
-        {
-            return cached_snapshot.clone();
+        let dirty = self.snapshot_dirty.swap(false, Ordering::AcqRel) || self.dirty.needs_redraw();
+        let mut cache = self.cached_snapshot.lock();
+        let previous = cache
+            .as_ref()
+            .filter(|(old, _)| *old == key)
+            .map(|(_, frame)| frame);
+        if !dirty && let Some(frame) = previous {
+            return frame.clone();
         }
-
-        let term = self.term.lock_unfair();
+        let Some(mut term) = self.term.try_lock_unfair() else {
+            self.snapshot_dirty.store(true, Ordering::Release);
+            return cache
+                .as_ref()
+                .map(|(_, frame)| frame.clone())
+                .unwrap_or_default();
+        };
         // Matches on screen, in grid order, so the cell walk below can advance
         // through them with one cursor instead of testing every match.
         let mut search_matches: Vec<Match> = Vec::new();
@@ -1700,220 +1751,201 @@ impl TerminalSession {
         let mut next_search_match = 0;
         let match_color = theme.warning.opacity(0.32);
         let current_match_color = theme.accent.opacity(0.55);
+        let mut changed = vec![false; rows];
+        match term.damage() {
+            TermDamage::Full => changed.fill(true),
+            TermDamage::Partial(lines) => {
+                for line in lines {
+                    changed[line.line] = true;
+                }
+            }
+        }
+        term.reset_damage();
         let content = term.renderable_content();
         let selection = content.selection;
-        let cursor_row = content.cursor.point.line.0 + content.display_offset as i32;
-        let cursor_column = content.cursor.point.column.0;
+        let display_offset = content.display_offset;
+        let history_size = term.grid().history_size();
+        let colors = *content.colors;
         let cursor_shape = content.cursor.shape;
-        let cursor_style = if matches!(
-            cursor_shape,
-            alacritty_terminal::vte::ansi::CursorShape::Hidden
-        ) {
-            TerminalCursorStyle::Hidden
-        } else {
-            cursor_style
-        };
-        let is_outline_cursor = cursor_style == TerminalCursorStyle::Outline
-            || (cursor_style == TerminalCursorStyle::Solid
-                && matches!(
-                    cursor_shape,
-                    alacritty_terminal::vte::ansi::CursorShape::HollowBlock
-                ));
-        let outline_cursor = (is_outline_cursor
-            && (0..rows as i32).contains(&cursor_row)
-            && cursor_column < columns)
+        let cursor_row = content.cursor.point.line.0 + display_offset as i32;
+        let cursor_column = content.cursor.point.column.0;
+        let cursor_position = ((0..rows as i32).contains(&cursor_row) && cursor_column < columns)
             .then_some((cursor_row as usize, cursor_column));
-        let mut cells = vec![TerminalCell::blank(theme); columns * rows];
 
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + content.display_offset as i32;
-            let column = indexed.point.column.0;
-            if row < 0 || row as usize >= rows || column >= columns {
+        // Grid damage excludes selections and overlays. A wrapped search hit
+        // can also change a different row from the one receiving output.
+        if previous
+            .is_none_or(|old| old.display_offset != display_offset || old.selection != selection)
+            || search_generation.is_some()
+        {
+            changed.fill(true);
+        }
+        let mut raw = Vec::with_capacity(columns * changed.iter().filter(|&&dirty| dirty).count());
+        for (row, &dirty) in changed.iter().enumerate() {
+            if dirty {
+                let line = Line(row as i32 - display_offset as i32);
+                raw.extend_from_slice(&term.grid()[line][..]);
+            }
+        }
+        drop(term);
+
+        let mut raw_rows = raw.chunks_exact(columns);
+        let mut rendered = Vec::with_capacity(rows);
+        let mut cells = Vec::with_capacity(columns);
+        let mut block_cursor_row = None;
+        for (row_idx, dirty) in changed.into_iter().enumerate() {
+            if !dirty && let Some(old) = previous {
+                rendered.push(old.rows[row_idx].clone());
                 continue;
             }
-            let cell = indexed.cell;
-            let ch = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                '\0'
-            } else if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-                || cell.flags.contains(Flags::HIDDEN)
-            {
-                ' '
-            } else {
-                cell.c
-            };
-            let zerowidth = cell.zerowidth();
-
-            let mut foreground = resolve_color(cell.fg, content.colors, theme, true);
-            let mut background = resolve_color(cell.bg, content.colors, theme, false);
-            if cell.flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut foreground, &mut background);
-            }
-            // `Flags::DIM_BOLD` and `Flags::BOLD_ITALIC` are unions of the
-            // individual bits, so testing them with `intersects` would also
-            // match plain bold or italic cells.
-            if cell.flags.contains(Flags::DIM) {
-                if theme.is_dark {
-                    foreground.l *= 0.7;
+            let row = raw_rows.next().unwrap();
+            cells.clear();
+            for (column, cell) in row.iter().enumerate() {
+                let point = TerminalPoint::new(
+                    Line(row_idx as i32 - display_offset as i32),
+                    Column(column),
+                );
+                let ch = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    '\0'
+                } else if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::HIDDEN)
+                {
+                    ' '
                 } else {
-                    foreground.l = 1.0 - (1.0 - foreground.l) * 0.7;
-                }
-            }
-            let is_exact_fg = matches!(cell.fg, Color::Spec(_) | Color::Indexed(16..=255));
-            if !is_exact_fg && !is_decorative_terminal_char(ch) && ch != ' ' && ch != '\0' {
-                foreground = ensure_minimum_terminal_contrast(foreground, background);
-            }
-            if selection.is_some_and(|selection| selection.contains(indexed.point)) {
-                background = selection_color;
-                foreground = theme.text;
-            } else if current_match
-                .as_ref()
-                .is_some_and(|found| found.contains(&indexed.point))
-            {
-                background = current_match_color;
-                foreground = theme.text;
-            } else if !search_matches.is_empty() {
-                while search_matches
-                    .get(next_search_match)
-                    .is_some_and(|found| *found.end() < indexed.point)
-                {
-                    next_search_match += 1;
-                }
-                if search_matches
-                    .get(next_search_match)
-                    .is_some_and(|found| found.contains(&indexed.point))
-                {
-                    background = match_color;
-                    foreground = theme.text;
-                }
-            }
-            let under_solid_block_cursor = cursor_style == TerminalCursorStyle::Solid
-                && matches!(
-                    cursor_shape,
-                    alacritty_terminal::vte::ansi::CursorShape::Block
-                )
-                && row == cursor_row
-                && (column == cursor_column
-                    || (column == cursor_column + 1
-                        && cell.flags.contains(Flags::WIDE_CHAR_SPACER)));
-            if under_solid_block_cursor {
-                background = theme.text;
-                foreground = theme.terminal;
-            }
+                    cell.c
+                };
+                let zerowidth = cell.zerowidth();
 
-            cells[row as usize * columns + column] = TerminalCell {
-                ch,
-                zerowidth,
-                foreground,
-                background,
-                bold: cell.flags.contains(Flags::BOLD),
-                italic: cell.flags.contains(Flags::ITALIC),
-                underline: cell.flags.intersects(Flags::ALL_UNDERLINES)
-                    || hovered_link.is_some_and(|bounds| bounds.contains(&indexed.point)),
-                strikeout: cell.flags.contains(Flags::STRIKEOUT),
-            };
+                let mut foreground = resolve_color(cell.fg, &colors, theme, true);
+                let mut background = resolve_color(cell.bg, &colors, theme, false);
+                if cell.flags.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut foreground, &mut background);
+                }
+                // `Flags::DIM_BOLD` and `Flags::BOLD_ITALIC` are unions of the
+                // individual bits, so testing them with `intersects` would also
+                // match plain bold or italic cells.
+                if cell.flags.contains(Flags::DIM) {
+                    if theme.is_dark {
+                        foreground.l *= 0.7;
+                    } else {
+                        foreground.l = 1.0 - (1.0 - foreground.l) * 0.7;
+                    }
+                }
+                let is_exact_fg = matches!(cell.fg, Color::Spec(_) | Color::Indexed(16..=255));
+                if !is_exact_fg && !is_decorative_terminal_char(ch) && ch != ' ' && ch != '\0' {
+                    foreground = ensure_minimum_terminal_contrast(foreground, background);
+                }
+                if selection.is_some_and(|selection| selection.contains(point)) {
+                    background = selection_color;
+                    foreground = theme.text;
+                } else if current_match
+                    .as_ref()
+                    .is_some_and(|found| found.contains(&point))
+                {
+                    background = current_match_color;
+                    foreground = theme.text;
+                } else if !search_matches.is_empty() {
+                    while search_matches
+                        .get(next_search_match)
+                        .is_some_and(|found| *found.end() < point)
+                    {
+                        next_search_match += 1;
+                    }
+                    if search_matches
+                        .get(next_search_match)
+                        .is_some_and(|found| found.contains(&point))
+                    {
+                        background = match_color;
+                        foreground = theme.text;
+                    }
+                }
+                cells.push(TerminalCell {
+                    ch,
+                    zerowidth,
+                    foreground,
+                    background,
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.intersects(Flags::ALL_UNDERLINES)
+                        || hovered_link.is_some_and(|bounds| bounds.contains(&point)),
+                    strikeout: cell.flags.contains(Flags::STRIKEOUT),
+                });
+            }
+            rendered.push(Arc::new(TerminalRow::build(row_idx, &cells, theme)));
+            if cursor_shape == CursorShape::Block
+                && cursor_row == row_idx as i32
+                && cursor_column < columns
+            {
+                let wide = row
+                    .get(cursor_column + 1)
+                    .is_some_and(|cell| cell.flags.contains(Flags::WIDE_CHAR_SPACER));
+                for cell in &mut cells[cursor_column..=cursor_column + usize::from(wide)] {
+                    cell.background = theme.text;
+                    cell.foreground = theme.terminal;
+                }
+                block_cursor_row = Some(TerminalRow::build(row_idx, &cells, theme));
+            }
         }
 
+        let snapshot = Arc::new(TerminalSnapshot {
+            rows: rendered,
+            block_cursor_row,
+            selection,
+            display_offset,
+            history_size,
+            cursor_shape,
+            cursor_position,
+        });
+        *cache = Some((key, snapshot.clone()));
+        snapshot
+    }
+}
+
+impl TerminalRow {
+    fn build(row_idx: usize, row: &[TerminalCell<'_>], theme: Theme) -> Self {
         let mut bg_rects: Vec<TerminalBgRect> = Vec::new();
         let mut block_rects: Vec<TerminalSubcellRect> = Vec::new();
         let mut batched_runs: Vec<TerminalBatchedRun> = Vec::new();
 
-        for (row_idx, row) in cells.chunks(columns).enumerate() {
-            let mut active_batch: Option<(usize, usize, bool, String, TextRun)> = None;
+        let mut active_batch: Option<(usize, usize, bool, String, TextRun)> = None;
 
-            for (col_idx, cell) in row.iter().enumerate() {
-                if cell.background != theme.terminal {
-                    if let Some(last) = bg_rects.last_mut().filter(|r| {
-                        r.row == row_idx && r.end_col == col_idx && r.color == cell.background
-                    }) {
-                        last.end_col = col_idx + 1;
-                    } else {
-                        bg_rects.push(TerminalBgRect {
-                            row: row_idx,
-                            start_col: col_idx,
-                            end_col: col_idx + 1,
-                            color: cell.background,
-                        });
-                    }
+        for (col_idx, cell) in row.iter().enumerate() {
+            if cell.background != theme.terminal {
+                if let Some(last) = bg_rects.last_mut().filter(|r| {
+                    r.row == row_idx && r.end_col == col_idx && r.color == cell.background
+                }) {
+                    last.end_col = col_idx + 1;
+                } else {
+                    bg_rects.push(TerminalBgRect {
+                        row: row_idx,
+                        start_col: col_idx,
+                        end_col: col_idx + 1,
+                        color: cell.background,
+                    });
                 }
+            }
 
-                if cell.ch == '\0' {
-                    continue;
-                }
-                let len = cell.ch.len_utf8()
-                    + cell
-                        .zerowidth
-                        .map_or(0, |zw| zw.iter().map(|c| c.len_utf8()).sum::<usize>());
-                let custom_drawn = collect_custom_terminal_glyph_rects(
-                    row_idx,
-                    col_idx,
-                    cell.ch,
-                    cell.foreground,
-                    &mut block_rects,
-                );
-                let draw_char = if custom_drawn { ' ' } else { cell.ch };
-                let is_blank_undecorated = draw_char == ' '
-                    && (custom_drawn || cell.zerowidth.is_none())
-                    && !cell.underline
-                    && !cell.strikeout;
-                if is_blank_undecorated {
-                    if let Some((start_col, _, _, batch_text, batch_style)) = active_batch.take() {
-                        batched_runs.push(TerminalBatchedRun {
-                            row: row_idx,
-                            start_col,
-                            text: SharedString::from(batch_text),
-                            style: batch_style,
-                        });
-                    }
-                    continue;
-                }
-
-                let mut run_font = terminal_font_for_char(draw_char);
-                if cell.bold {
-                    run_font.weight = FontWeight::BOLD;
-                }
-                if cell.italic {
-                    run_font.style = FontStyle::Italic;
-                }
-                let cell_text_run = TextRun {
-                    len: if custom_drawn { 1 } else { len },
-                    font: run_font,
-                    color: cell.foreground,
-                    background_color: None,
-                    underline: cell.underline.then_some(UnderlineStyle {
-                        thickness: px(1.0),
-                        color: Some(cell.foreground),
-                        wavy: false,
-                    }),
-                    strikethrough: cell.strikeout.then_some(StrikethroughStyle {
-                        thickness: px(1.0),
-                        color: Some(cell.foreground),
-                    }),
-                };
-                let breaks_after = !draw_char.is_ascii()
-                    || is_wide_terminal_char(draw_char)
-                    || (!custom_drawn && cell.zerowidth.is_some_and(|zw| !zw.is_empty()));
-
-                if let Some((_, end_col, prev_breaks, batch_text, batch_style)) =
-                    active_batch.as_mut()
-                {
-                    if !*prev_breaks
-                        && !breaks_after
-                        && *end_col == col_idx
-                        && batch_style.font == cell_text_run.font
-                        && batch_style.color == cell_text_run.color
-                        && batch_style.underline == cell_text_run.underline
-                        && batch_style.strikethrough == cell_text_run.strikethrough
-                    {
-                        batch_text.push(draw_char);
-                        if !custom_drawn && let Some(zw) = cell.zerowidth {
-                            batch_text.extend(zw);
-                        }
-                        batch_style.len += cell_text_run.len;
-                        *end_col = col_idx + 1;
-                        *prev_breaks = breaks_after;
-                        continue;
-                    }
-                    let (start_col, _, _, batch_text, batch_style) = active_batch.take().unwrap();
+            if cell.ch == '\0' {
+                continue;
+            }
+            let len = cell.ch.len_utf8()
+                + cell
+                    .zerowidth
+                    .map_or(0, |zw| zw.iter().map(|c| c.len_utf8()).sum::<usize>());
+            let custom_drawn = collect_custom_terminal_glyph_rects(
+                row_idx,
+                col_idx,
+                cell.ch,
+                cell.foreground,
+                &mut block_rects,
+            );
+            let draw_char = if custom_drawn { ' ' } else { cell.ch };
+            let is_blank_undecorated = draw_char == ' '
+                && (custom_drawn || cell.zerowidth.is_none())
+                && !cell.underline
+                && !cell.strikeout;
+            if is_blank_undecorated {
+                if let Some((start_col, _, _, batch_text, batch_style)) = active_batch.take() {
                     batched_runs.push(TerminalBatchedRun {
                         row: row_idx,
                         start_col,
@@ -1921,22 +1953,55 @@ impl TerminalSession {
                         style: batch_style,
                     });
                 }
-
-                let mut batch_text = String::with_capacity(16);
-                batch_text.push(draw_char);
-                if !custom_drawn && let Some(zw) = cell.zerowidth {
-                    batch_text.extend(zw);
-                }
-                active_batch = Some((
-                    col_idx,
-                    col_idx + 1,
-                    breaks_after,
-                    batch_text,
-                    cell_text_run,
-                ));
+                continue;
             }
 
-            if let Some((start_col, _, _, batch_text, batch_style)) = active_batch.take() {
+            let mut run_font = terminal_font_for_char(draw_char);
+            if cell.bold {
+                run_font.weight = FontWeight::BOLD;
+            }
+            if cell.italic {
+                run_font.style = FontStyle::Italic;
+            }
+            let cell_text_run = TextRun {
+                len: if custom_drawn { 1 } else { len },
+                font: run_font,
+                color: cell.foreground,
+                background_color: None,
+                underline: cell.underline.then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(cell.foreground),
+                    wavy: false,
+                }),
+                strikethrough: cell.strikeout.then_some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(cell.foreground),
+                }),
+            };
+            let breaks_after = !draw_char.is_ascii()
+                || is_wide_terminal_char(draw_char)
+                || (!custom_drawn && cell.zerowidth.is_some_and(|zw| !zw.is_empty()));
+
+            if let Some((_, end_col, prev_breaks, batch_text, batch_style)) = active_batch.as_mut()
+            {
+                if !*prev_breaks
+                    && !breaks_after
+                    && *end_col == col_idx
+                    && batch_style.font == cell_text_run.font
+                    && batch_style.color == cell_text_run.color
+                    && batch_style.underline == cell_text_run.underline
+                    && batch_style.strikethrough == cell_text_run.strikethrough
+                {
+                    batch_text.push(draw_char);
+                    if !custom_drawn && let Some(zw) = cell.zerowidth {
+                        batch_text.extend(zw);
+                    }
+                    batch_style.len += cell_text_run.len;
+                    *end_col = col_idx + 1;
+                    *prev_breaks = breaks_after;
+                    continue;
+                }
+                let (start_col, _, _, batch_text, batch_style) = active_batch.take().unwrap();
                 batched_runs.push(TerminalBatchedRun {
                     row: row_idx,
                     start_col,
@@ -1944,19 +2009,34 @@ impl TerminalSession {
                     style: batch_style,
                 });
             }
+
+            let mut batch_text = String::with_capacity(16);
+            batch_text.push(draw_char);
+            if !custom_drawn && let Some(zw) = cell.zerowidth {
+                batch_text.extend(zw);
+            }
+            active_batch = Some((
+                col_idx,
+                col_idx + 1,
+                breaks_after,
+                batch_text,
+                cell_text_run,
+            ));
         }
 
-        let snapshot = Arc::new(TerminalSnapshot {
+        if let Some((start_col, _, _, batch_text, batch_style)) = active_batch.take() {
+            batched_runs.push(TerminalBatchedRun {
+                row: row_idx,
+                start_col,
+                text: SharedString::from(batch_text),
+                style: batch_style,
+            });
+        }
+        Self {
             bg_rects,
             block_rects,
             batched_runs,
-            outline_cursor,
-            cursor_shape,
-            cursor_position: ((0..rows as i32).contains(&cursor_row) && cursor_column < columns)
-                .then_some((cursor_row as usize, cursor_column)),
-        });
-        *self.cached_snapshot.lock() = Some((key, snapshot.clone()));
-        snapshot
+        }
     }
 }
 
@@ -1974,6 +2054,8 @@ struct TerminalScrollbarTarget {
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
     dirty: Arc<TerminalDamage>,
     viewport_rows: usize,
+    history_size: usize,
+    display_offset: usize,
 }
 
 impl scrollbar::Scrollable for TerminalScrollbarTarget {
@@ -1982,13 +2064,11 @@ impl scrollbar::Scrollable for TerminalScrollbarTarget {
     }
 
     fn max_offset(&self) -> Pixels {
-        px(self.term.lock_unfair().grid().history_size() as f32 * TERMINAL_CELL_HEIGHT)
+        px(self.history_size as f32 * TERMINAL_CELL_HEIGHT)
     }
 
     fn scrolled(&self) -> Pixels {
-        let term = self.term.lock_unfair();
-        let grid = term.grid();
-        let lines_above = grid.history_size().saturating_sub(grid.display_offset());
+        let lines_above = self.history_size.saturating_sub(self.display_offset);
         px(lines_above as f32 * TERMINAL_CELL_HEIGHT)
     }
 
@@ -2022,21 +2102,6 @@ struct TerminalCell<'a> {
     strikeout: bool,
 }
 
-impl TerminalCell<'_> {
-    fn blank(theme: Theme) -> Self {
-        Self {
-            ch: ' ',
-            zerowidth: None,
-            foreground: theme.text,
-            background: theme.terminal,
-            bold: false,
-            italic: false,
-            underline: false,
-            strikeout: false,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TerminalBgRect {
     row: usize,
@@ -2065,13 +2130,36 @@ struct TerminalBatchedRun {
     style: TextRun,
 }
 
+#[derive(Default)]
 struct TerminalSnapshot {
+    rows: Vec<Arc<TerminalRow>>,
+    block_cursor_row: Option<TerminalRow>,
+    selection: Option<alacritty_terminal::selection::SelectionRange>,
+    display_offset: usize,
+    history_size: usize,
+    cursor_shape: CursorShape,
+    cursor_position: Option<(usize, usize)>,
+}
+
+impl TerminalSnapshot {
+    fn paint_rows(&self, style: TerminalCursorStyle) -> impl Iterator<Item = &TerminalRow> {
+        self.rows.iter().enumerate().map(move |(index, row)| {
+            if style == TerminalCursorStyle::Solid
+                && self.cursor_position.is_some_and(|(y, _)| index == y)
+                && let Some(cursor) = &self.block_cursor_row
+            {
+                cursor
+            } else {
+                row.as_ref()
+            }
+        })
+    }
+}
+
+struct TerminalRow {
     bg_rects: Vec<TerminalBgRect>,
     block_rects: Vec<TerminalSubcellRect>,
     batched_runs: Vec<TerminalBatchedRun>,
-    outline_cursor: Option<(usize, usize)>,
-    cursor_shape: alacritty_terminal::vte::ansi::CursorShape,
-    cursor_position: Option<(usize, usize)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2082,7 +2170,6 @@ struct TerminalSnapshotKey {
     text_color: u32,
     terminal_color: u32,
     selection_color: u32,
-    cursor_style: TerminalCursorStyle,
     hovered_link: Option<Match>,
     /// The find bar's generation while it is open; it changes with the query
     /// and the current match.
@@ -3008,6 +3095,7 @@ impl TerminalView {
                     )
                 })
                 .await;
+            let damage = started.as_ref().ok().map(|session| session.dirty.clone());
             if this
                 .update(cx, |this, cx| {
                     match started {
@@ -3018,28 +3106,34 @@ impl TerminalView {
                         }
                     }
                     cx.notify();
-                    this.session.is_some()
                 })
-                .ok()
-                != Some(true)
+                .is_err()
             {
                 return;
             }
-            while wake_rx.recv().await.is_ok() {
-                let keep_polling = this
-                    .update(cx, |this, cx| {
-                        if this.poll(cx) {
-                            cx.notify();
-                        }
-                        this.session.is_some() && !this.exited && this.error.is_none()
-                    })
-                    .unwrap_or(false);
-                if !keep_polling {
-                    break;
+            let Some(damage) = damage else {
+                return;
+            };
+            let mut last_poll: Option<Instant> = None;
+            let mut backlog = false;
+            while backlog || wake_rx.recv().await.is_ok() {
+                let interval = damage.next_interval();
+                if let Some(last) = last_poll
+                    && let Some(delay) = interval.checked_sub(last.elapsed())
+                {
+                    cx.background_executor().timer(delay).await;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                last_poll = Some(Instant::now());
+                let Ok(Some(more)) = this.update(cx, |this, cx| {
+                    if this.poll(cx) {
+                        cx.notify();
+                    }
+                    let session = this.session.as_ref()?;
+                    (!this.exited && this.error.is_none()).then(|| !session.ui_events.is_empty())
+                }) else {
+                    break;
+                };
+                backlog = more;
             }
         })
         .detach();
@@ -3247,11 +3341,14 @@ impl TerminalView {
             matches!(&self.launcher, TerminalLauncher::Daemon(daemon) if daemon.is_disconnected());
         let mut changed = session.take_dirty() || reconnecting != self.reconnecting;
         self.reconnecting = reconnecting;
-        while let Some(event) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.ui_events.try_recv().ok())
-        {
+        for _ in 0..100 {
+            let Some(event) = self
+                .session
+                .as_ref()
+                .and_then(|session| session.ui_events.try_recv().ok())
+            else {
+                break;
+            };
             changed = true;
             match event {
                 TerminalUiEvent::Title(title) => {
@@ -4596,15 +4693,19 @@ impl Render for TerminalView {
             None
         } else {
             self.session.as_ref().map(|session| {
-                session.snapshot(
-                    theme,
-                    selection_color,
-                    cursor_style,
-                    hovered_link,
-                    self.search.as_mut(),
-                )
+                session.snapshot(theme, selection_color, hovered_link, self.search.as_mut())
             })
         };
+        if let Some(session) = &self.session
+            && (session.snapshot_dirty.load(Ordering::Acquire)
+                || session.grid_size != (columns, rows))
+        {
+            // The parser was busy. Reuse the last complete grid for this frame.
+            window.request_animation_frame();
+        }
+        let scroll_metrics = snapshot
+            .as_ref()
+            .map_or((0, 0), |frame| (frame.history_size, frame.display_offset));
         self.cursor_position = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.cursor_position);
@@ -4644,7 +4745,6 @@ impl Render for TerminalView {
 
         if let Some(snapshot) = snapshot {
             let TerminalSnapshot {
-                outline_cursor,
                 cursor_shape,
                 cursor_position,
                 ..
@@ -4654,7 +4754,14 @@ impl Render for TerminalView {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        paint_terminal_snapshot(&paint_snapshot, bounds, cell_width, window, cx);
+                        paint_terminal_snapshot(
+                            &paint_snapshot,
+                            cursor_style,
+                            bounds,
+                            cell_width,
+                            window,
+                            cx,
+                        );
                     },
                 )
                 .w_full()
@@ -4690,7 +4797,12 @@ impl Render for TerminalView {
                     _ => {}
                 }
             }
-            if let Some((row, column)) = *outline_cursor {
+            if *cursor_shape != CursorShape::Hidden
+                && (cursor_style == TerminalCursorStyle::Outline
+                    || (cursor_style == TerminalCursorStyle::Solid
+                        && *cursor_shape == CursorShape::HollowBlock))
+                && let Some((row, column)) = *cursor_position
+            {
                 screen = screen.child(
                     div()
                         .absolute()
@@ -4871,6 +4983,8 @@ impl Render for TerminalView {
                     term: session.term.clone(),
                     dirty: session.dirty.clone(),
                     viewport_rows: session.grid_size.1,
+                    history_size: scroll_metrics.0,
+                    display_offset: scroll_metrics.1,
                 },
                 &self.scrollbar_state,
             )
@@ -6327,12 +6441,16 @@ fn terminal_rgb(index: usize, is_dark: bool) -> Rgb {
 
 fn paint_terminal_snapshot(
     snapshot: &TerminalSnapshot,
+    cursor_style: TerminalCursorStyle,
     bounds: Bounds<Pixels>,
     cell_width: f32,
     window: &mut Window,
     cx: &mut App,
 ) {
-    for rect in &snapshot.bg_rects {
+    for rect in snapshot
+        .paint_rows(cursor_style)
+        .flat_map(|row| &row.bg_rects)
+    {
         let origin = gpui::point(
             bounds.origin.x + px((rect.start_col as f32 * cell_width).floor()),
             bounds.origin.y + px(rect.row as f32 * TERMINAL_CELL_HEIGHT),
@@ -6345,7 +6463,10 @@ fn paint_terminal_snapshot(
     }
     let sub_w = cell_width / TERMINAL_SUBCELL_COLS as f32;
     let sub_h = TERMINAL_CELL_HEIGHT / TERMINAL_SUBCELL_ROWS as f32;
-    for rect in &snapshot.block_rects {
+    for rect in snapshot
+        .paint_rows(cursor_style)
+        .flat_map(|row| &row.block_rects)
+    {
         let origin = gpui::point(
             bounds.origin.x + px((rect.sub_col as f32 * sub_w).floor()),
             bounds.origin.y + px((rect.sub_row as f32 * sub_h).floor()),
@@ -6358,7 +6479,10 @@ fn paint_terminal_snapshot(
         );
         window.paint_quad(gpui::fill(Bounds::new(origin, size), rect.color));
     }
-    for run in &snapshot.batched_runs {
+    for run in snapshot
+        .paint_rows(cursor_style)
+        .flat_map(|row| &row.batched_runs)
+    {
         let pos = gpui::point(
             bounds.origin.x + px(run.start_col as f32 * cell_width),
             bounds.origin.y + px(run.row as f32 * TERMINAL_CELL_HEIGHT),
@@ -7707,13 +7831,13 @@ mod tests {
                 let snapshot = view.session.as_ref().unwrap().snapshot(
                     theme,
                     theme.selection,
-                    TerminalCursorStyle::Outline,
                     None,
                     view.search.as_mut(),
                 );
                 let current = snapshot
-                    .bg_rects
+                    .rows
                     .iter()
+                    .flat_map(|row| &row.bg_rects)
                     .filter(|rect| rect.color == theme.accent.opacity(0.55))
                     .map(|rect| (rect.row, rect.start_col, rect.end_col))
                     .collect::<Vec<_>>();
@@ -8403,6 +8527,71 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn terminal_input_priority_and_metadata_batches(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let (view, _) = test_view_with_session(cx, 40, 6);
+            view.update(cx, |view, cx| {
+                let session = view.session.as_mut().unwrap();
+                assert_eq!(session.dirty.next_interval(), Duration::from_millis(16));
+                session.prepare_for_user_input();
+                assert_eq!(session.dirty.next_interval(), Duration::from_millis(4));
+                assert_eq!(session.dirty.next_interval(), Duration::from_millis(16));
+                let (send, recv) = unbounded();
+                session.ui_events = recv;
+                for i in 0..101 {
+                    send.send(TerminalUiEvent::Title(i.to_string())).unwrap();
+                }
+                send.send(TerminalUiEvent::Exited).unwrap();
+                assert!(view.poll(cx));
+                assert_eq!(view.title, "99");
+                assert!(!view.exited);
+                assert!(view.poll(cx));
+                assert_eq!(view.title, "100");
+                assert!(view.exited);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn snapshot_tracks_wide_cursor_selection_scrollback_and_resize(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let (view, _) = test_view_with_session(cx, 20, 3);
+            view.update(cx, |view, cx| {
+                let theme = Theme::dark();
+                let frame = |view: &TerminalView| {
+                    let session = view.session.as_ref().unwrap();
+                    session.take_dirty();
+                    session.snapshot(theme, theme.selection, None, None)
+                };
+                feed_view(view, "中e\u{301}\r\nsecond\r\nthird\x1b[H".as_bytes());
+                let first = frame(view);
+                let solid = first.paint_rows(TerminalCursorStyle::Solid).next().unwrap();
+                assert_eq!(solid.bg_rects[0].end_col, 2);
+                assert_eq!(first.rows[0].batched_runs[1].text.as_ref(), "e\u{301}");
+                feed_view(view, b"\x1b[3;1Hnew");
+                let moved = frame(view);
+                assert!(moved.rows[0].bg_rects.is_empty());
+                assert!(Arc::ptr_eq(&first.rows[1], &moved.rows[1]));
+                assert_eq!(moved.rows[2].batched_runs[0].text.as_ref(), "newrd");
+                view.select_all(cx);
+                let selected = frame(view);
+                assert_eq!(selected.rows[1].bg_rects[0].color, theme.selection);
+                view.session.as_ref().unwrap().prepare_for_user_input();
+                assert!(frame(view).rows[1].bg_rects.is_empty());
+                feed_view(view, b"\r\nfourth");
+                let bottom = frame(view);
+                assert_eq!(bottom.rows[0].batched_runs[0].text.as_ref(), "second");
+                view.session.as_ref().unwrap().scroll_display(Scroll::Top);
+                let top = frame(view);
+                assert_eq!((top.history_size, top.display_offset), (1, 1));
+                assert_eq!(top.rows[0].batched_runs[0].text.as_ref(), "中");
+                view.session.as_mut().unwrap().resize(30, 5, 8.);
+                assert_eq!(frame(view).rows.len(), 5);
+            });
+        });
+    }
+
     #[test]
     fn snapshot_cache_reuses_clean_frames_and_invalidates_on_dirty_or_style_change() {
         let (sender, _written) = unbounded();
@@ -8446,42 +8635,33 @@ mod tests {
         let theme = Theme::dark();
         assert!(session.take_dirty());
 
-        let first = session.snapshot(
-            theme,
-            theme.selection,
-            TerminalCursorStyle::Outline,
-            None,
-            None,
-        );
-        let second = session.snapshot(
-            theme,
-            theme.selection,
-            TerminalCursorStyle::Outline,
-            None,
-            None,
-        );
+        let first = session.snapshot(theme, theme.selection, None, None);
+        let second = session.snapshot(theme, theme.selection, None, None);
         assert!(Arc::ptr_eq(&first, &second));
+        let solid = first.paint_rows(TerminalCursorStyle::Solid).next().unwrap();
+        let hidden = first
+            .paint_rows(TerminalCursorStyle::Hidden)
+            .next()
+            .unwrap();
+        assert_ne!(solid.bg_rects, hidden.bg_rects);
 
-        // Cursor style or dirty flag invalidates the cached snapshot.
-        let solid = session.snapshot(
-            theme,
-            theme.selection,
-            TerminalCursorStyle::Solid,
-            None,
-            None,
-        );
-        assert!(!Arc::ptr_eq(&first, &solid));
-
-        session.dirty.mark_redraw();
+        let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
+        parser.advance(&mut *session.term.lock(), b"progress");
+        session.dirty.mark_grid_changed();
         assert!(session.take_dirty());
-        let rebuilt = session.snapshot(
-            theme,
-            theme.selection,
-            TerminalCursorStyle::Solid,
-            None,
-            None,
-        );
-        assert!(!Arc::ptr_eq(&solid, &rebuilt));
+        let busy = session.term.lock();
+        let stale = session.snapshot(theme, theme.selection, None, None);
+        assert!(Arc::ptr_eq(&first, &stale));
+        drop(busy);
+        let rebuilt = session.snapshot(theme, theme.selection, None, None);
+        assert!(!Arc::ptr_eq(&first.rows[0], &rebuilt.rows[0]));
+        assert_eq!(rebuilt.rows[0].batched_runs[0].text.as_ref(), "progress");
+        for row in 1..4 {
+            assert!(Arc::ptr_eq(&first.rows[row], &rebuilt.rows[row]));
+        }
+        let light = Theme::light();
+        let restyled = session.snapshot(light, light.selection, None, None);
+        assert!(!Arc::ptr_eq(&rebuilt.rows[1], &restyled.rows[1]));
     }
 
     #[test]
@@ -8899,19 +9079,14 @@ mod tests {
             processor.advance(&mut *term, "中文ok".as_bytes());
         }
         let theme = Theme::dark();
-        let snapshot = session.snapshot(
-            theme,
-            theme.selection,
-            TerminalCursorStyle::Outline,
-            None,
-            None,
-        );
+        let snapshot = session.snapshot(theme, theme.selection, None, None);
         // "中文" occupies columns 0..4, "ok" columns 4..6. Each wide character
         // is its own run so the renderer can advance it by two cells, "ok"
         // shares one run, and the four trailing blank columns emit no text.
         let runs: Vec<(usize, &str)> = snapshot
-            .batched_runs
+            .rows
             .iter()
+            .flat_map(|row| &row.batched_runs)
             .map(|run| (run.start_col, run.text.as_ref()))
             .collect();
         assert_eq!(runs, vec![(0, "中"), (2, "文"), (4, "ok")]);
@@ -9733,21 +9908,15 @@ mod tests {
             processor.advance(&mut *term, "中a█─".as_bytes());
         }
         let theme = Theme::dark();
-        let snapshot = session.snapshot(
-            theme,
-            theme.selection,
-            TerminalCursorStyle::Outline,
-            None,
-            None,
-        );
+        let snapshot = session.snapshot(theme, theme.selection, None, None);
         // '中' is at col 0, 'a' is anchored at col 2 (not shifted by '中' advance),
         // while '█' and '─' are rendered as subcell rects rather than text runs.
-        assert_eq!(snapshot.batched_runs.len(), 2);
-        assert_eq!(snapshot.batched_runs[0].start_col, 0);
-        assert_eq!(snapshot.batched_runs[0].text.as_ref(), "中");
-        assert_eq!(snapshot.batched_runs[1].start_col, 2);
-        assert_eq!(snapshot.batched_runs[1].text.as_ref(), "a");
-        assert!(!snapshot.block_rects.is_empty());
+        assert_eq!(snapshot.rows[0].batched_runs.len(), 2);
+        assert_eq!(snapshot.rows[0].batched_runs[0].start_col, 0);
+        assert_eq!(snapshot.rows[0].batched_runs[0].text.as_ref(), "中");
+        assert_eq!(snapshot.rows[0].batched_runs[1].start_col, 2);
+        assert_eq!(snapshot.rows[0].batched_runs[1].text.as_ref(), "a");
+        assert!(!snapshot.rows[0].block_rects.is_empty());
     }
 
     #[test]
@@ -9986,6 +10155,154 @@ mod tests {
         stop_server.store(true, Ordering::Release);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_terminal_flushes_unfinished_updates_and_recovers_a_quiet_tail() {
+        use base64::Engine as _;
+        use waku_protocol::{ClientMessage, SequencedEvent, ServerMessage, WireEvent};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let id = uuid::Uuid::new_v4();
+        let (advance, next) = unbounded();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let send = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>,
+                        message: ServerMessage| {
+                socket
+                    .send(tungstenite::Message::Text(
+                        serde_json::to_string(&message).unwrap().into(),
+                    ))
+                    .unwrap();
+            };
+            socket.read().unwrap();
+            send(
+                &mut socket,
+                ServerMessage::Hello {
+                    protocol_version: waku_protocol::PROTOCOL_VERSION,
+                    daemon_version: "test".into(),
+                },
+            );
+            let ClientMessage::Request(request) =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+            else {
+                panic!()
+            };
+            send(
+                &mut socket,
+                ServerMessage::Response {
+                    request_id: request.request_id,
+                    outcome: waku_protocol::ResponseOutcome::Ok {
+                        payload: waku_protocol::ResponsePayload::Ack,
+                    },
+                },
+            );
+            let mut sequence = 0;
+            let mut event = |event| {
+                sequence += 1;
+                ServerMessage::Event(SequencedEvent {
+                    session_id: id,
+                    runtime_id: id,
+                    epoch: id,
+                    sequence,
+                    event,
+                })
+            };
+            let mut output = |bytes: &[u8], offset| {
+                event(WireEvent::new(
+                    "terminalOutput",
+                    serde_json::json!({
+                        "data": base64::engine::general_purpose::STANDARD.encode(bytes), "offset": offset,
+                    }),
+                ))
+            };
+            let first = b"\x1b[?2026hfirst";
+            send(&mut socket, output(first, first.len()));
+            next.recv_timeout(Duration::from_secs(3)).unwrap();
+
+            // No more live output follows the gap until the client has
+            // recovered the prompt from the daemon's replay window.
+            let end = first.len() + 1;
+            send(&mut socket, output(b"", end));
+            let ClientMessage::Request(attach) =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+            else {
+                panic!()
+            };
+            assert!(
+                matches!(attach.command, waku_client::Command::AttachTerminal {after: Some(n), ..} if n == first.len() as u64)
+            );
+            send(
+                &mut socket,
+                ServerMessage::Response {
+                    request_id: attach.request_id,
+                    outcome: waku_protocol::ResponseOutcome::Ok {
+                        payload: waku_protocol::ResponsePayload::TerminalOutput {
+                            snapshot: waku_protocol::TerminalOutput {
+                                offset: end as u64,
+                                reset: false,
+                                rows: 24,
+                                cols: 80,
+                                exited: false,
+                                data: b">".to_vec(),
+                            },
+                        },
+                    },
+                },
+            );
+            next.recv_timeout(Duration::from_secs(3)).unwrap();
+            let last = b"\x1b[?2026hlast";
+            send(&mut socket, output(last, end + last.len()));
+            send(
+                &mut socket,
+                event(WireEvent::new("terminalExited", serde_json::Value::Null)),
+            );
+            let _ = next.recv_timeout(Duration::from_secs(3));
+            let _ = socket.close(None);
+        });
+        let supervisor = waku_client::DaemonSupervisor::connect(&address, "tok".into()).unwrap();
+        let (wake, wakes) = smol::channel::bounded(1);
+        let session = TerminalSession::new(
+            &std::env::temp_dir(),
+            None,
+            80,
+            24,
+            TerminalLauncher::Daemon(supervisor),
+            TerminalReplyColors::new(Theme::dark()),
+            (id, true),
+            Arc::new(AtomicBool::new(false)),
+            wake,
+        )
+        .unwrap();
+        for column in [5, 6] {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if wakes.try_recv().is_ok()
+                    && session.term.lock().grid().cursor.point.column.0 == column
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no redraw for column {column}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            advance.send(()).unwrap();
+        }
+        assert!(matches!(
+            session.ui_events.recv_timeout(Duration::from_secs(2)),
+            Ok(TerminalUiEvent::Exited)
+        ));
+        let line = session.term.lock().grid()[Line(0)][..Column(10)]
+            .iter()
+            .map(|cell| cell.c)
+            .collect::<String>();
+        assert_eq!(line, "first>last");
+        advance.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

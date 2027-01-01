@@ -180,6 +180,7 @@ impl Drop for ConnectionSubscription<'_> {
 /// One connected client's delivery state.
 struct Subscriber {
     messages: Sender<ServerMessage>,
+    terminal_gaps: HashMap<Uuid, u64>,
     /// Signalled when the subscriber falls too far behind and is dropped from
     /// the hub. The connection polls it and closes, letting the client
     /// reconnect and resume from its last replayed cursor.
@@ -203,6 +204,7 @@ impl Subscriber {
         (
             Self {
                 messages,
+                terminal_gaps: HashMap::new(),
                 kicked,
                 client_kind,
                 client_pid,
@@ -557,6 +559,17 @@ impl Hub {
         }
     }
 
+    fn resolve_terminal_gap(&self, subscriber_id: u64, message: &mut ServerMessage) {
+        if let ServerMessage::Event(event) = message
+            && event.event.kind == "terminalOutput"
+            && event.event.payload["data"] == ""
+            && let Some(subscriber) = self.state.lock().subscribers.get_mut(&subscriber_id)
+            && let Some(offset) = subscriber.terminal_gaps.remove(&event.session_id)
+        {
+            event.event.payload["offset"] = offset.into();
+        }
+    }
+
     /// Sends `message` to every subscriber except `skip`, dropping any whose
     /// bounded queue is full. Buffering a stalled client at the daemon's
     /// event rate is how resident memory grew without bound; a dropped
@@ -585,7 +598,7 @@ impl Hub {
                 .then(|| state.terminal_subscribers.get(&session_id))
         });
         let mut overwhelmed = Vec::new();
-        for (&subscriber_id, subscriber) in &state.subscribers {
+        for (&subscriber_id, subscriber) in &mut state.subscribers {
             if Some(subscriber_id) == skip {
                 continue;
             }
@@ -595,22 +608,35 @@ impl Hub {
             {
                 continue;
             }
+            let marker;
+            let mut message = message;
             if is_ephemeral_terminal_output
                 && subscriber.messages.len() >= MAX_QUEUED_MESSAGES_PER_SUBSCRIBER / 2
+                && let ServerMessage::Event(event) = message
+                && let Some(offset) = event.event.payload["offset"].as_u64()
             {
-                // Drop ephemeral terminal chunks when a subscriber's queue is
-                // past its high watermark rather than filling the queue and
-                // tearing down the entire WebSocket connection. The client's
-                // RemoteTerminal::pump detects the resulting offset gap and
-                // resynchronizes via AttachTerminal.
-                continue;
+                // A quiet prompt (or exit) might never send another chunk to
+                // expose the gap. Reserve one queue slot and advance its offset
+                // until the socket takes it, without retaining the payloads.
+                if subscriber
+                    .terminal_gaps
+                    .insert(event.session_id, offset)
+                    .is_some()
+                {
+                    continue;
+                }
+                marker = ServerMessage::Event(SequencedEvent {
+                    event: WireEvent::new(
+                        "terminalOutput",
+                        serde_json::json!({"data": "", "offset": offset}),
+                    ),
+                    ..*event
+                });
+                message = &marker;
             }
             if subscriber.messages.len() >= MAX_QUEUED_MESSAGES_PER_SUBSCRIBER
                 || subscriber.messages.try_send(message.clone()).is_err()
             {
-                if is_ephemeral_terminal_output {
-                    continue;
-                }
                 overwhelmed.push((subscriber_id, subscriber.kicked.clone()));
             }
         }
@@ -1141,8 +1167,9 @@ fn handle_connection(
         const MAX_OUTGOING_BATCH: usize = 32;
         let mut sent = 0;
         while sent < MAX_OUTGOING_BATCH
-            && let Ok(message) = outgoing_rx.try_recv()
+            && let Ok(mut message) = outgoing_rx.try_recv()
         {
+            hub.resolve_terminal_gap(subscriber_id, &mut message);
             if write_json(&mut socket, &message).is_err() {
                 break 'connection;
             }

@@ -326,6 +326,44 @@ fn subscriber_that_cannot_keep_up_is_kicked_and_removed() {
 }
 
 #[test]
+fn congested_terminal_reports_dropped_tail_before_exit() {
+    let hub = Arc::new(Hub::default());
+    let id = Uuid::new_v4();
+    let (outgoing, events) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
+    for _ in 0..MAX_QUEUED_MESSAGES_PER_SUBSCRIBER / 2 {
+        outgoing
+            .send(ServerMessage::ProjectsChanged { revision: 1 })
+            .unwrap();
+    }
+    let (subscriber, kicked) = Subscriber::new(outgoing);
+    let subscriber_id = hub.subscribe(&[], subscriber);
+    hub.begin_runtime(id, id);
+    let sink = hub.event_sink(id, id);
+    for offset in 1..=100 {
+        sink.send_ephemeral(WireEvent::new(
+            "terminalOutput",
+            json!({"data": "YQ==", "offset": offset}),
+        ))
+        .unwrap();
+    }
+    sink.send_ephemeral(WireEvent::new("terminalExited", serde_json::Value::Null))
+        .unwrap();
+    let mut messages = events
+        .try_iter()
+        .skip(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER / 2);
+    let mut marker = messages.next().unwrap();
+    hub.resolve_terminal_gap(subscriber_id, &mut marker);
+    assert!(
+        matches!(&marker, ServerMessage::Event(e) if e.event.kind == "terminalOutput" && e.event.payload["data"] == "" && e.event.payload["offset"] == 100)
+    );
+    assert!(
+        matches!(messages.next(), Some(ServerMessage::Event(e)) if e.event.kind == "terminalExited")
+    );
+    assert!(messages.next().is_none());
+    assert!(kicked.try_recv().is_err());
+}
+
+#[test]
 fn attach_re_registers_runtime_so_ephemeral_output_resumes() {
     let hub = Arc::new(Hub::default());
     let session_id = Uuid::new_v4();
