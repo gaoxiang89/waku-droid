@@ -322,3 +322,91 @@ mobile/
 - **多一跳延迟**：链路为 `手机 → 公网入口 → 电脑网关 → SSH/WSL → remote`，CLI 对话交互延迟完全可接受。
 - **严格聚焦 CLI 对话**：手机端不做文件浏览/编辑与 Git 面板，一方面体验更专注，另一方面网关零 `WorkspaceOperation` 暴露，安全边界与开发量显著收窄。
 - **Android 优先、iOS 预留**：核心协议与状态机全部沉淀在 `waku-mobile-core`（Rust + UniFFI），后续扩展 iOS 只需补 SwiftUI + SwiftTerm 视图层，无需重写任何网络、重连与协议逻辑。
+---
+
+## 10. 公网接入落地与隧道方案（2026-01 实测）
+
+### 10.1 当前采用的拓扑
+
+公网入口在 VPS 上，网关只在桌面电脑上监听回环；家宽无公网 IPv4（移动 CGNAT），因此由桌面主动向 VPS 建立出站隧道：
+
+```mermaid
+flowchart LR
+  P["手机<br/>waku-mobile-core (rustls)<br/>只认 https:// / wss://"]
+  V["VPS 66.253.42.228<br/>Caddy :443（Let's Encrypt）<br/>narel.webai.xin"]
+  T["出站隧道<br/>（桌面主动建立）"]
+  D["家里 Windows 桌面<br/>narel-gateway 127.0.0.1:17420<br/>+ 本机/WSL/SSH remote daemon"]
+
+  P -->|"HTTPS /api/pair + WSS /ws"| V
+  V -->|"隧道转发到 127.0.0.1:17420"| T
+  T --> D
+```
+
+- 域名：`narel.webai.xin` A 记录 → `66.253.42.228`（Cloudflare DNS，仅 DNS 不代理，Caddy 自行签 Let's Encrypt 证书）。
+- Caddy 站点块：`reverse_proxy 127.0.0.1:17420 { flush_interval -1 }`，Caddy 自动附加 `X-Forwarded-For`。
+- 桌面端 Settings 目标配置项（UI 尚未实现）：开启远程网关（固定 `127.0.0.1:17420`）、Public URL 填 `https://narel.webai.xin`、Trusted Proxy Header 填 `X-Forwarded-For`、开启阻止休眠；网关配置里没有写死任何域名，`publicUrl` 由每个用户自行配置。
+
+### 10.2 加密层次
+
+| 段 | 加密 | 说明 |
+| --- | --- | --- |
+| 手机 ↔ VPS | TLS 1.2/1.3（Let's Encrypt，系统 CA 信任） | 设备令牌 256-bit 只在 `Hello` 帧 body，不放 URL、不写日志；证书校验已实测通过 |
+| VPS 内部 | 回环明文 | Caddy → `127.0.0.1:17420` → 隧道守护进程，仅本机内部 |
+| 桌面 ↔ VPS | 隧道自身加密（SSH / frp TLS+QUIC / WireGuard） | 出站建立，VPS 上 17420 只绑回环，公网只暴露 443 |
+| 桌面内部 | 回环/IPC | gateway ↔ daemon |
+
+TLS 终止在自己控制的 VPS，不经过 Cloudflare/Tailscale 等第三方边缘；VPS 或桌面被拿到 root 才可能读到明文。
+
+### 10.3 隧道方案对比与选择
+
+| 方案 | 传输 | 成熟度 / 体积 | 自动重连 | 评价 |
+| --- | --- | --- | --- | --- |
+| `ssh -N -R`（当前联调用） | SSH over TCP | 系统自带，零安装 | 无（需 autossh / 计划任务） | 最省事；但 WSS(TCP) 套在 SSH(TCP) 上有 TCP-over-TCP 丢包放大，手动保活 |
+| **frp（frps + frpc，QUIC 模式）** | QUIC / KCP（UDP） | 成熟、国内常用；单二进制约 15 MB | 自带 | **推荐主隧道**：避开 TCP-over-TCP，自带重连与健康检查，配置约 10 行 |
+| Tailscale 私有组网 | WireGuard（UDP） | 成熟；桌面已装，VPS 需加装 | 自带、后台服务常驻 | 零配置备选；控制面/DERP 在境外，国内偶发抖动（本机 netcheck 最近 DERP 为洛杉矶 184ms） |
+| rathole | TCP | 单二进制约 2 MB | 自带 | 极简，但只有 TCP，不解决丢包放大 |
+
+不选择 Tailscale Funnel 作为主力：依赖境外边缘且 `ts.net` 在国内易受干扰；手机若改为加入 tailnet 走 `100.x` 则必须安装 Tailscale App，与 V2rayNg 争抢 Android 唯一的 VpnService 槽位，不可行。手机只做普通 HTTPS/WSS 出站，与 V2rayNg 不冲突。
+
+**推荐组合（不引入客户端选择）**：
+
+- 手机端永远只连一个固定入口 `https://narel.webai.xin`，不在 App 内做多隧道选择。
+- 主隧道：frp QUIC，VPS 上暴露 `127.0.0.1:17420`。
+- 备用隧道：`ssh -R` 绑定 VPS `127.0.0.1:17421`；Caddy 配多上游自动故障转移：
+
+```caddyfile
+narel.webai.xin {
+    reverse_proxy 127.0.0.1:17420 127.0.0.1:17421 {
+        lb_policy first
+        lb_try_duration 5s
+        fail_duration 30s
+        flush_interval -1
+    }
+}
+```
+
+主隧道拨号失败时 Caddy 在 5 秒内切到备用并标记失败上游 30 秒，客户端无感知。三条隧道同时常驻收益有限且增加攻击面与排障成本，Tailscale 仅作临时应急。
+
+### 10.4 稳定性实测与限制
+
+- 桌面 → VPS `ping`（10 包）：**0% 丢包，min 166ms / avg 212ms / max 541ms**，抖动较大；链路为广东移动 → 纽约住宅 DSL（Speakeasy，PTR `dsl253-042-228.nyc1.dsl.speakeasy.net`）。
+- VPS 规格：961 MB 内存（可用约 509 MB）、load 0.04、实测 uptime 9h23m（近期重启过）。跑文本终端流量（几 KB/s）足够，但在线率受住宅 DSL 供电/线路影响。
+- 心跳：网关 20s ping / 75s 无入站断开；SSH `ServerAliveInterval=30 × 3`；20s 心跳可顶住常见 NAT 超时，空闲不掉线。
+- 手机切 Wi-Fi/4G 会断链，依赖 `waku-mobile-core` 的指数退避重连（协议已定义，客户端未实现）。
+- 换隧道只解决丢包放大与自动重连；要降低延迟、提高在线率需换云 VPS（香港/日本/新加坡或国内备案域名；国内地域 80/443 需 ICP 备案，可用高位端口 + DNS-01 证书）。
+
+### 10.5 已落地与未落地
+
+已落地（未提交改动）：
+
+- `crates/waku-gateway`：独立 tokio/axum 网关，默认 `127.0.0.1:17420`；配对窗口（默认关、5 分钟一次性、全局 5 次失败熔断）、令牌只存 SHA-256、拒 `Origin`、并发上限 32/64、Hello 5s 超时、20s/75s 心跳、只读档位、主机白名单、附件 20 MiB 与 200 MiB/小时配额、35ms 合帧二进制帧、队列满 `TerminalResyncRequired`、吊销即踢线、`gateway.json` 原子写入与 `0600`、审计日志；9 个集成测试通过。
+- `narel-gateway` 独立开发二进制（复用或拉起本机 daemon），仅用于开发与公网冒烟。
+- VPS：Caddy 的 `narel.webai.xin` 站点与证书、DNS 记录已配置并验证。
+- 端到端冒烟已通过：公网 HTTPS 配对 → WSS `Hello`（full、4 项能力）→ `ListHosts`（local、项目 `waku-droid`）→ `OpenTerminal` → `AttachTerminal` 快照 → `WriteTerminal` 回显收到二进制终端帧 → `CloseTerminal`。测完已清空测试设备并关闭配对窗口。当前独立网关与 SSH 隧道均已停止，公网返回 502。
+
+未落地：
+
+- 桌面进程内置网关（接入 `HostRegistry` 多主机目录、按设置启停、随桌面生命周期）、Settings → Remote Gateway 页面（开关、Public URL、Trusted Proxy Header、阻止休眠、配对二维码/secret、设备列表与吊销、主机白名单/只读档位）。
+- frp 主隧道部署与 Caddy 多上游故障转移配置。
+- `waku-mobile-core` 与 Android 客户端。
+- 隧道自启动/保活（目前为手工 `ssh -R`，断线后公网返回 502）。
