@@ -492,8 +492,7 @@ pub(super) struct RightPanelFileEditor {
     pub(super) read_epoch: u64,
     /// Line and optional column to select and scroll into view once ready.
     pub(super) pending_goto: Option<(usize, Option<usize>)>,
-    /// Set after a save fails with `TEXT_FILE_CONFLICT_ERROR`.
-    pub(super) overwrite_on_next_save: bool,
+    conflict: Option<right_panel::conflict::SaveConflict>,
 }
 
 /// The identity panels hang off: a directory on a host. Every project opens
@@ -508,6 +507,7 @@ pub(super) struct PanelScope {
 pub(super) struct RightPanelWorkspaceState {
     pub(super) visible: bool,
     pub(super) surfaces: Vec<RightPanelSurface>,
+    pub(super) pinned_files: HashSet<String>,
     pub(super) active_surface: Option<usize>,
     pub(super) tabs_scroll_handle: ScrollHandle,
     pub(super) pending_tab_reveal: Option<usize>,
@@ -528,6 +528,7 @@ impl RightPanelWorkspaceState {
         Self {
             visible,
             surfaces: Vec::new(),
+            pinned_files: HashSet::new(),
             active_surface: None,
             tabs_scroll_handle: ScrollHandle::new(),
             pending_tab_reveal: None,
@@ -696,6 +697,7 @@ pub struct Waku {
     pub(super) panel_resize_drag: Option<PanelResizeDrag>,
     pub(super) right_panel_workspace_states: HashMap<PanelScope, RightPanelWorkspaceState>,
     pub(super) bottom_panel_workspace_states: HashMap<PanelScope, BottomPanelWorkspaceState>,
+    pub(super) right_panel_pinned_files: HashSet<String>,
     pub(super) right_panel_surfaces: Vec<RightPanelSurface>,
     pub(super) right_panel_active_surface: Option<usize>,
     pub(super) right_panel_tabs_scroll_handle: ScrollHandle,
@@ -1836,6 +1838,7 @@ impl Waku {
                 panel_resize_drag: None,
                 right_panel_workspace_states: HashMap::new(),
                 bottom_panel_workspace_states: HashMap::new(),
+                right_panel_pinned_files: HashSet::new(),
                 right_panel_surfaces: Vec::new(),
                 right_panel_active_surface: None,
                 right_panel_tabs_scroll_handle: ScrollHandle::new(),

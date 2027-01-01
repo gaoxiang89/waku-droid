@@ -64,6 +64,21 @@ impl PdfDocumentCache {
         self.ready.notify_all();
     }
 
+    fn refresh_if_changed(&self, loader: impl Fn() -> Result<Arc<[u8]>, String>) -> bool {
+        let generation = self.inner.lock().generation;
+        let previous = self.get_or_load_with(&loader);
+        let current = loader();
+        if previous == current {
+            return false;
+        }
+        let mut guard = self.inner.lock();
+        if guard.generation != generation {
+            return false;
+        }
+        guard.state = PdfLoadState::Ready(current);
+        true
+    }
+
     fn get_or_load(
         &self,
         workspace: &waku_client::WorkspaceClient,
@@ -113,16 +128,71 @@ enum PreviewContent {
     Pdf(PdfDocumentCache),
 }
 
+#[derive(Clone, Default)]
+struct ServedAssets {
+    files: std::collections::HashMap<String, Option<u64>>,
+    overflow: bool,
+}
+
+impl ServedAssets {
+    fn record(&mut self, path: String, fingerprint: Option<u64>) {
+        if self.files.len() >= 128 && !self.files.contains_key(&path) {
+            // A large dynamic site falls back to the original unconditional reload.
+            self.overflow = true;
+            return;
+        }
+        self.files.insert(path, fingerprint);
+    }
+
+    fn changed(&self, mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> bool {
+        self.overflow
+            || self.files.iter().any(|(path, old)| {
+                read(path)
+                    .as_deref()
+                    .map(workspace_watch::preview_fingerprint)
+                    != *old
+            })
+    }
+}
+
 pub struct HtmlPreviewSource {
     preview_id: Uuid,
     workspace: waku_client::WorkspaceClient,
     root: PathBuf,
     /// Workspace-relative path with `/` separators.
     main_relative: String,
+    assets: Mutex<ServedAssets>,
     content: PreviewContent,
 }
 
 impl HtmlPreviewSource {
+    fn resources_changed(&self) -> bool {
+        match &self.content {
+            PreviewContent::Html(_) => {
+                let assets = self.assets.lock().clone();
+                assets.changed(|path| {
+                    markdown_images::read_workspace_bytes(
+                        &self.workspace,
+                        &self.root,
+                        path,
+                        MAX_ASSET_BYTES,
+                    )
+                    .ok()
+                })
+            }
+            PreviewContent::Pdf(cache) => cache.refresh_if_changed(|| {
+                markdown_images::read_workspace_bytes(
+                    &self.workspace,
+                    &self.root,
+                    &self.main_relative,
+                    MAX_PDF_BYTES,
+                )
+                .map(Arc::<[u8]>::from)
+                .map_err(|error| error.to_string())
+            }),
+        }
+    }
+
     fn prefetch_pdf(&self) {
         if let PreviewContent::Pdf(cache) = &self.content {
             let _ = cache.get_or_load(&self.workspace, &self.root, &self.main_relative);
@@ -134,6 +204,13 @@ pub struct HtmlFilePreview {
     pub(super) view: Entity<crate::browser::BrowserView>,
     pub(super) source: Arc<HtmlPreviewSource>,
     pub(super) entry_url: String,
+    check: Option<gpui::Task<()>>,
+}
+
+impl HtmlFilePreview {
+    pub(super) fn checking(&self) -> bool {
+        self.check.as_ref().is_some_and(|t| !t.is_ready())
+    }
 }
 
 pub(super) fn is_html_file(path: &str) -> bool {
@@ -173,6 +250,46 @@ fn make_provider(source: Arc<HtmlPreviewSource>) -> WebResourceProvider {
 }
 
 impl Waku {
+    pub(super) fn check_html_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(preview) = self
+            .right_panel_file_editors
+            .get_mut(path)
+            .filter(|editor| editor.show_html_preview || editor.split_preview)
+            .and_then(|editor| editor.html_preview.as_mut())
+        else {
+            return;
+        };
+        let source = preview.source.clone();
+        let path = path.to_owned();
+        preview.check = Some(cx.spawn(async move |weak, cx| {
+            let worker = source.clone();
+            let changed = cx
+                .background_executor()
+                .spawn(async move { worker.resources_changed() })
+                .await;
+            weak.update(cx, |this, cx| {
+                let Some(editor) = this.right_panel_file_editors.get_mut(&path) else {
+                    return;
+                };
+                let Some(preview) = editor
+                    .html_preview
+                    .as_mut()
+                    .filter(|p| Arc::ptr_eq(&source, &p.source))
+                else {
+                    return;
+                };
+                if changed && (editor.show_html_preview || editor.split_preview) {
+                    if matches!(source.content, PreviewContent::Pdf(_)) {
+                        preview.view.update(cx, |view, cx| view.reload_page(cx));
+                    } else {
+                        this.sync_html_preview_document(&path, cx);
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
     pub(super) fn toggle_html_preview(&mut self, relative_path: &str, cx: &mut Context<Self>) {
         let mut reload = false;
         if let Some(editor) = self.right_panel_file_editors.get_mut(relative_path) {
@@ -193,14 +310,16 @@ impl Waku {
         relative_path: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.right_panel_file_editors.get(relative_path) else {
+        let Some(editor) = self.right_panel_file_editors.get_mut(relative_path) else {
             return;
         };
-        let Some(preview) = editor.html_preview.as_ref() else {
+        let Some(preview) = editor.html_preview.as_mut() else {
             return;
         };
+        preview.check = None;
         match &preview.source.content {
             PreviewContent::Html(html) => {
+                *preview.source.assets.lock() = ServedAssets::default();
                 let content = editor.state.read(cx).content().to_owned();
                 *html.write() = content;
             }
@@ -324,6 +443,7 @@ impl Waku {
                 preview_id,
                 workspace: waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone()),
                 root,
+                assets: Mutex::default(),
                 main_relative: relative_path.replace('\\', "/"),
                 content,
             });
@@ -356,6 +476,7 @@ impl Waku {
                 editor.html_preview = Some(HtmlFilePreview {
                     view: view.clone(),
                     source,
+                    check: None,
                     entry_url: url,
                 });
             }
@@ -400,12 +521,21 @@ fn serve(source: &HtmlPreviewSource, uri: &str) -> WebResource {
             if matches!(source.content, PreviewContent::Pdf(_)) {
                 return plain_text_error(404, b"Asset not found");
             }
-            match markdown_images::read_workspace_bytes(
+            let result = markdown_images::read_workspace_bytes(
                 &source.workspace,
                 &source.root,
                 &relative_path,
                 MAX_ASSET_BYTES,
-            ) {
+            );
+            let fingerprint = result
+                .as_deref()
+                .ok()
+                .map(workspace_watch::preview_fingerprint);
+            source
+                .assets
+                .lock()
+                .record(relative_path.clone(), fingerprint);
+            match result {
                 Ok(bytes) => WebResource {
                     status: 200,
                     content_type: mime_for_path(&relative_path),
@@ -546,6 +676,35 @@ fn mime_for_path(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_watch_only_reloads_for_changed_or_newly_available_assets() {
+        let mut assets = ServedAssets::default();
+        assert!(!assets.changed(|_| panic!("no assets requested")));
+        assets.record(
+            "app.css".into(),
+            Some(workspace_watch::preview_fingerprint(b"old")),
+        );
+        assets.record("missing.png".into(), None);
+        assert!(!assets.changed(|path| (path == "app.css").then(|| b"old".to_vec())));
+        assert!(assets.changed(|path| (path == "app.css").then(|| b"new".to_vec())));
+        assert!(assets.changed(|_| None));
+        assert!(assets.changed(|_| Some(b"old".to_vec())));
+    }
+
+    #[test]
+    fn pdf_watch_preserves_unchanged_page_and_caches_replacement() {
+        let cache = PdfDocumentCache::new();
+        cache
+            .get_or_load_with(|| Ok(Arc::from(&b"old"[..])))
+            .unwrap();
+        assert!(!cache.refresh_if_changed(|| Ok(Arc::from(&b"old"[..]))));
+        assert!(cache.refresh_if_changed(|| Ok(Arc::from(&b"new"[..]))));
+        assert_eq!(
+            &*cache.get_or_load_with(|| panic!("already cached")).unwrap(),
+            b"new"
+        );
+    }
 
     #[test]
     fn preview_urls_round_trip_encoded_file_names() {

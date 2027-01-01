@@ -104,6 +104,11 @@ impl Waku {
             })
             .unwrap_or_else(|| RightPanelWorkspaceState::empty(false));
         self.replace_active_right_panel_state(right);
+        self.right_panel_diff_filter.update(cx, |filter, cx| {
+            if !filter.content().is_empty() {
+                filter.set_content("", cx);
+            }
+        });
         let bottom = scope
             .as_ref()
             .map(|scope| {

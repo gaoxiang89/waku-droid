@@ -16,9 +16,8 @@ pub(super) fn supports(path: &str) -> bool {
 }
 
 pub(super) fn is_delimited_table(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
-        ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv")
-    })
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
 }
 
 fn delimiter_for_path(path: &str) -> u8 {
@@ -44,10 +43,8 @@ pub(crate) struct CachedPreview {
     key: Rc<Key>,
     state: State,
     index: usize,
-    /// When reloading an already-open workbook (e.g., from workspace watch),
-    /// remember which sheet index was active so the user does not jump back to
-    /// sheet 0.
-    preferred_index: usize,
+    fingerprint: Option<u64>,
+    task: gpui::Task<()>,
 }
 
 pub(crate) struct CsvPreview {
@@ -65,7 +62,7 @@ pub(super) struct TableSearchHighlights {
 }
 
 enum State {
-    Loading(gpui::Task<()>),
+    Loading,
     Failed(String),
     Word {
         view: Rc<RefCell<MarkdownView>>,
@@ -140,6 +137,25 @@ pub(super) fn search_sheet_cells(
     (coords, limited)
 }
 
+fn parse_changed(
+    bytes: &[u8],
+    workbook: bool,
+    previous: Option<u64>,
+) -> anyhow::Result<Option<(Content, u64)>> {
+    let fingerprint = workspace_watch::preview_fingerprint(bytes);
+    if previous == Some(fingerprint) {
+        return Ok(None);
+    }
+    Ok(Some((parse::parse(bytes, workbook)?, fingerprint)))
+}
+
+#[test]
+fn unchanged_office_bytes_skip_parsing_but_same_size_edits_do_not() {
+    let fingerprint = Some(workspace_watch::preview_fingerprint(b"bad"));
+    assert!(matches!(parse_changed(b"bad", true, fingerprint), Ok(None)));
+    assert!(parse_changed(b"new", true, fingerprint).is_err());
+}
+
 impl CachedPreview {
     fn ready(data: Content, preferred_index: usize) -> (State, usize) {
         match data {
@@ -204,8 +220,12 @@ enum Action {
 
 impl Waku {
     pub(super) fn discard_office_preview_entry(entry: CachedPreview, cx: &mut Context<Self>) {
+        Self::discard_office_state(entry.state, cx);
+    }
+
+    fn discard_office_state(state: State, cx: &mut Context<Self>) {
         // Releasing a large sparse grid can free hundreds of thousands of strings.
-        if let State::Excel { sheets, .. } = entry.state {
+        if let State::Excel { sheets, .. } = state {
             cx.background_executor()
                 .spawn(async move { drop(sheets) })
                 .detach();
@@ -303,25 +323,24 @@ impl Waku {
         grid.scroll.scroll_to_item(grid.row, ScrollStrategy::Center);
     }
 
-    pub(super) fn reload_office_preview(&mut self, relative_path: &str, cx: &mut Context<Self>) {
-        let matches = self
-            .office_previews
-            .get(relative_path)
-            .is_some_and(|p| !matches!(p.state, State::Loading(_)));
-        if !matches {
-            return;
-        }
-        let preferred_index = self.office_previews.get(relative_path).map_or(0, |p| p.index);
-        self.start_office_preview_load(relative_path.to_owned(), preferred_index, cx);
-        cx.notify();
+    pub(super) fn office_preview_loading(&self, path: &str) -> bool {
+        self.office_previews
+            .get(path)
+            .is_none_or(|p| !p.task.is_ready())
     }
 
-    fn start_office_preview_load(
-        &mut self,
-        path: String,
-        preferred_index: usize,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn check_office_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.start_office_preview_load(path.to_owned(), true, cx);
+    }
+
+    pub(super) fn reload_office_preview(&mut self, relative_path: &str, cx: &mut Context<Self>) {
+        if !self.office_preview_loading(relative_path) {
+            self.start_office_preview_load(relative_path.to_owned(), false, cx);
+            cx.notify();
+        }
+    }
+
+    fn start_office_preview_load(&mut self, path: String, watch: bool, cx: &mut Context<Self>) {
         let Some(root) = self.selected_workspace_path() else {
             return;
         };
@@ -333,8 +352,11 @@ impl Waku {
             root: root.to_owned(),
             path: path.clone(),
         });
+        let previous = self.office_previews.get(&path).filter(|p| p.key == key);
+        let index = previous.map_or(0, |p| p.index);
+        let keep_view = watch && previous.is_some();
+        let fingerprint = previous.filter(|_| watch).and_then(|p| p.fingerprint);
         let token = key.clone();
-        self.remove_office_preview(&path, cx);
         let workspace = self.workspace_client();
         let task_path = path.clone();
         let task = cx.spawn(async move |weak, cx| {
@@ -345,7 +367,11 @@ impl Waku {
                 .spawn(async move {
                     let bytes =
                         markdown_images::read_workspace_bytes(&workspace, &root, &path, 24 << 20)?;
-                    parse::parse(&bytes, path.to_ascii_lowercase().ends_with(".xlsx"))
+                    parse_changed(
+                        &bytes,
+                        path.to_ascii_lowercase().ends_with(".xlsx"),
+                        fingerprint,
+                    )
                 })
                 .await;
             weak.update(cx, move |this, cx| {
@@ -356,32 +382,51 @@ impl Waku {
                 else {
                     return;
                 };
-                match result {
-                    Ok(data) => {
-                        let (state, index) = CachedPreview::ready(data, p.preferred_index);
-                        p.state = state;
-                        p.index = index;
+                let (state, index, fingerprint) = match result {
+                    Ok(None) => return,
+                    Ok(Some((data, fingerprint))) => {
+                        let (state, index) = CachedPreview::ready(data, p.index);
+                        (state, index, Some(fingerprint))
                     }
-                    Err(e) => p.state = State::Failed(format!("{e:#}")),
+                    Err(e) => (State::Failed(format!("{e:#}")), p.index, None),
+                };
+                p.index = index;
+                p.fingerprint = fingerprint;
+                Self::discard_office_state(std::mem::replace(&mut p.state, state), cx);
+                if keep_view
+                    && this.visible_right_panel_file_path().as_deref() == Some(task_path.as_str())
+                {
+                    this.file_preview_selection = TranscriptSelection::default();
                 }
                 this.refresh_file_search_for_edit(&task_path, cx);
                 cx.notify();
             })
             .ok();
         });
+        if keep_view && let Some(p) = self.office_previews.get_mut(&path) {
+            p.key = key;
+            p.task = task;
+            return;
+        }
+        self.remove_office_preview(&path, cx);
         self.office_previews.insert(
             path,
             CachedPreview {
                 key,
-                index: 0,
-                preferred_index,
-                state: State::Loading(task),
+                index,
+                fingerprint: None,
+                task,
+                state: State::Loading,
             },
         );
         self.file_preview_selection = TranscriptSelection::default();
     }
 
-    fn grid_for_target_mut(&mut self, target: GridTarget, path: &str) -> Option<(&Sheet, &mut Grid)> {
+    fn grid_for_target_mut(
+        &mut self,
+        target: GridTarget,
+        path: &str,
+    ) -> Option<(&Sheet, &mut Grid)> {
         match target {
             GridTarget::Office => {
                 let preview = self.office_previews.get_mut(path)?;
@@ -392,7 +437,11 @@ impl Waku {
                 Some((sheets.get(index)?.as_ref(), grid))
             }
             GridTarget::Csv => {
-                let csv = self.right_panel_file_editors.get_mut(path)?.csv_preview.as_mut()?;
+                let csv = self
+                    .right_panel_file_editors
+                    .get_mut(path)?
+                    .csv_preview
+                    .as_mut()?;
                 Some((csv.sheet.as_ref(), &mut csv.grid))
             }
         }
@@ -426,10 +475,11 @@ impl Waku {
     fn office_action(&mut self, action: Action, cx: &mut Context<Self>) {
         match action {
             Action::Refresh(path) => {
-                let preferred_index = self.office_previews.get(&path).map_or(0, |p| p.index);
-                self.start_office_preview_load(path, preferred_index, cx);
+                self.start_office_preview_load(path, false, cx);
             }
-            Action::Previous(path) => self.select_excel_sheet(&path, |i, _| i.saturating_sub(1), cx),
+            Action::Previous(path) => {
+                self.select_excel_sheet(&path, |i, _| i.saturating_sub(1), cx)
+            }
             Action::Next(path) => self.select_excel_sheet(&path, |i, len| (i + 1).min(len - 1), cx),
             Action::SelectSheet(path, target_index) => {
                 self.select_excel_sheet(&path, |_, len| target_index.min(len - 1), cx)
@@ -616,7 +666,7 @@ impl Waku {
                 && p.key.path == path
                 && p.key.root == root
         }) {
-            self.start_office_preview_load(path.clone(), 0, cx);
+            self.start_office_preview_load(path.clone(), false, cx);
         }
         self.sync_file_search_target(&path, cx);
         let find_bar = self.render_file_search_bar(width, false, window, cx);
@@ -669,7 +719,7 @@ impl Waku {
             )
             .children(find_bar);
         match &preview.state {
-            State::Loading(_task) => {
+            State::Loading => {
                 return pane.child(
                     div()
                         .p(px(16.))
@@ -1020,9 +1070,7 @@ impl Waku {
                                 .when(is_search_match && !is_active_match, |d| {
                                     d.bg(theme.accent.opacity(0.18))
                                 })
-                                .when(is_active_match, |d| {
-                                    d.bg(theme.accent.opacity(0.36))
-                                })
+                                .when(is_active_match, |d| d.bg(theme.accent.opacity(0.36)))
                                 .when(selected == (r, col), |d| {
                                     d.when(!is_active_match && !is_search_match, |d| {
                                         d.bg(theme.overlay_strong)
@@ -1079,7 +1127,8 @@ impl Waku {
                             cx.stop_propagation();
                             return;
                         }
-                        let Some((sheet, grid)) = this.grid_for_target_mut(target, &key_path) else {
+                        let Some((sheet, grid)) = this.grid_for_target_mut(target, &key_path)
+                        else {
                             return;
                         };
                         let rows = sheet.rows;

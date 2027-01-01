@@ -10,9 +10,12 @@ use waku_protocol::lexical_path;
 use super::*;
 use crate::ui::ActivationExt as _;
 
+pub(super) mod conflict;
 mod download;
 mod drag_out;
+mod reference;
 mod review_discard;
+mod review_state;
 
 pub(in crate::app) use drag_out::DragOutCandidate;
 pub(super) use review_discard::ReviewDiscard;
@@ -1025,7 +1028,7 @@ pub(super) fn render_diff_code_row(
     let flat = review_diff_flat_text(line, theme);
     let selectable = md::render::selectable_flat_text(
         &flat,
-        crate::md::selection::TextKey::new(diff_row_selection_key(key_prefix, line, index), 0),
+        crate::md::selection::TextKey::new(diff_row_selection_key(key_prefix, line, index), index),
         selection.clone(),
         theme.code_wash,
         theme.selection,
@@ -1488,8 +1491,12 @@ fn svg_preview(source: &str) -> Arc<gpui::Image> {
 /// half-typed tags keep showing the previous valid render instead of flashing
 /// an error frame.
 fn is_valid_svg_xml(source: &str) -> bool {
-    roxmltree::Document::parse(source)
-        .is_ok_and(|doc| doc.root_element().tag_name().name().eq_ignore_ascii_case("svg"))
+    roxmltree::Document::parse(source).is_ok_and(|doc| {
+        doc.root_element()
+            .tag_name()
+            .name()
+            .eq_ignore_ascii_case("svg")
+    })
 }
 
 fn encoding_label(encoding: waku_client::workspace::TextFileEncoding) -> &'static str {
@@ -3930,6 +3937,7 @@ impl Waku {
         RightPanelWorkspaceState {
             visible: self.right_panel_visible,
             surfaces: std::mem::take(&mut self.right_panel_surfaces),
+            pinned_files: std::mem::take(&mut self.right_panel_pinned_files),
             active_surface: self.right_panel_active_surface.take(),
             tabs_scroll_handle: std::mem::replace(
                 &mut self.right_panel_tabs_scroll_handle,
@@ -3956,6 +3964,7 @@ impl Waku {
         self.right_panel_tree_refresh.reset();
         self.workspace_watch.reset();
         self.right_panel_visible = state.visible;
+        self.right_panel_pinned_files = state.pinned_files;
         self.right_panel_surfaces = state.surfaces;
         self.right_panel_active_surface = state.active_surface;
         self.right_panel_tabs_scroll_handle = state.tabs_scroll_handle;
@@ -4176,7 +4185,9 @@ impl Waku {
                     self.set_right_panel_visible(true, cx);
                     return;
                 }
-                if self.right_panel_file_is_dirty(&current_path) {
+                if self.right_panel_file_is_dirty(&current_path)
+                    || self.right_panel_pinned_files.contains(&current_path)
+                {
                     self.open_right_panel_surface(RightPanelSurface::File(relative_path), cx);
                     return;
                 }
@@ -4224,6 +4235,8 @@ impl Waku {
             }
         }
         let retained: HashSet<String> = retained.into_iter().map(str::to_owned).collect();
+        self.right_panel_pinned_files
+            .retain(|path| retained.contains(path));
         self.right_panel_file_editors
             .retain(|path, _| retained.contains(path));
         let stale_office: Vec<String> = self
@@ -4253,7 +4266,9 @@ impl Waku {
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
             self.right_panel_browsers.remove(&browser_id);
         }
-        self.right_panel_surfaces.remove(index);
+        if let RightPanelSurface::File(path) = self.right_panel_surfaces.remove(index) {
+            self.right_panel_pinned_files.remove(&path);
+        }
         self.prune_unused_right_panel_file_editors(cx);
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
             None
@@ -5102,6 +5117,56 @@ impl Waku {
             let tab_focus = self.transcript_control_focus(format!("right-panel-tab-{index}"), cx);
             let close_focus =
                 self.transcript_control_focus(format!("close-right-panel-tab-{index}"), cx);
+            let pin = if let RightPanelSurface::File(path) = &surface {
+                let pinned = self.right_panel_pinned_files.contains(path);
+                let focus = self.transcript_control_focus(format!("pin-file-tab-{index}"), cx);
+                let path = path.clone();
+                Some(
+                    div()
+                        .id(("pin-file-tab", index))
+                        .track_focus(&focus)
+                        .tab_index(0)
+                        .size(px(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .focus_visible(|style| style.border_1().border_color(theme.accent))
+                        .hover(|style| style.bg(theme.overlay_strong))
+                        .child(icon(
+                            "icons/pin.svg",
+                            12.,
+                            if pinned {
+                                theme.accent
+                            } else {
+                                theme.text_tertiary
+                            },
+                        ))
+                        .when(pinned, |d| {
+                            d.bg(theme.overlay_strong)
+                                .border_b_1()
+                                .border_color(theme.accent)
+                        })
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if pinned {
+                                tr!("files.unpin_tab")
+                            } else {
+                                tr!("files.pin_tab")
+                            })
+                            .build(window, cx)
+                        })
+                        .on_activation(cx, move |this, _, cx| {
+                            cx.stop_propagation();
+                            if !this.right_panel_pinned_files.remove(&path) {
+                                this.right_panel_pinned_files.insert(path.clone());
+                            }
+                            cx.notify();
+                        }),
+                )
+            } else {
+                None
+            };
             let surface_count = self.right_panel_surfaces.len();
             tabs = tabs.child(
                 div()
@@ -5147,6 +5212,7 @@ impl Waku {
                             })
                             .child(label),
                     )
+                    .children(pin)
                     .when(dirty, |element| {
                         element.child(
                             div()
@@ -5216,8 +5282,14 @@ impl Waku {
                                 }
                             }),
                     )
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |event, _, cx| {
                         let _ = activate_weak.update(cx, |this, cx| {
+                            if event.click_count() == 2
+                                && let Some(RightPanelSurface::File(path)) =
+                                    this.right_panel_surfaces.get(index)
+                            {
+                                this.right_panel_pinned_files.insert(path.clone());
+                            }
                             this.right_panel_active_surface = Some(index);
                             this.reveal_right_panel_tab(index);
                             this.request_active_terminal_focus();
@@ -5955,7 +6027,7 @@ impl Waku {
                                 cx.stop_propagation();
                             }
                         }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                             if is_dir {
                                 if !this.right_panel_expanded_paths.remove(&click_absolute_path) {
                                     this.right_panel_expanded_paths
@@ -5965,6 +6037,11 @@ impl Waku {
                                 cx.notify();
                             } else {
                                 this.open_right_panel_file(click_relative_path.clone(), cx);
+                                if event.click_count() == 2 {
+                                    this.right_panel_pinned_files
+                                        .insert(click_relative_path.clone());
+                                    cx.notify();
+                                }
                             }
                         }))
                         .when(cfg!(windows), |element| {
@@ -6061,6 +6138,9 @@ impl Waku {
                         let upload_parent_dir = parent_for_create.clone();
                         let create_depth = if is_dir { entry_depth + 1 } else { entry_depth };
                         let expand_dir = is_dir.then(|| menu_absolute_path.clone());
+                        let reference_owner = waku.clone();
+                        let reference_path =
+                            reference::Source::File(menu_relative_path.clone(), false);
                         let mut items = Vec::new();
                         {
                             let parent = parent_for_create.clone();
@@ -6101,6 +6181,11 @@ impl Waku {
                             );
                         }
                         items.push(MenuItem::Separator);
+                        items.push(MenuItem::submenu_with_value(
+                            tr!("files.reference"),
+                            "",
+                            move |cx| Self::reference_items(&reference_owner, &reference_path, cx),
+                        ));
                         {
                             let rel = menu_relative_path.clone();
                             items.push(
@@ -6766,10 +6851,12 @@ impl Waku {
             .find(|segment| !segment.is_empty())
             .unwrap_or(relative_path)
             .to_owned();
-        let local_path = (!self.selected_daemon().is_remote()).then(|| {
-            self.selected_workspace_path()
-                .map(|root| root.join(relative_path))
-        }).flatten();
+        let local_path = (!self.selected_daemon().is_remote())
+            .then(|| {
+                self.selected_workspace_path()
+                    .map(|root| root.join(relative_path))
+            })
+            .flatten();
         let preview_head_button = too_large.then(|| {
             let path = relative_path.to_owned();
             let focus = self.transcript_control_focus("file-error-preview-head", cx);
@@ -7009,10 +7096,8 @@ impl Waku {
                                         length: LARGE_FILE_PREVIEW_BYTES,
                                     },
                                 )?;
-                                let waku_client::WorkspaceResult::FileChunk {
-                                    bytes,
-                                    total_bytes,
-                                } = resp
+                                let waku_client::WorkspaceResult::FileChunk { bytes, total_bytes } =
+                                    resp
                                 else {
                                     anyhow::bail!("the daemon returned an invalid file response");
                                 };
@@ -7043,10 +7128,8 @@ impl Waku {
                                         length: LARGE_FILE_PREVIEW_BYTES,
                                     },
                                 )?;
-                                let waku_client::WorkspaceResult::FileChunk {
-                                    bytes,
-                                    total_bytes,
-                                } = resp
+                                let waku_client::WorkspaceResult::FileChunk { bytes, total_bytes } =
+                                    resp
                                 else {
                                     anyhow::bail!("the daemon returned an invalid file response");
                                 };
@@ -7237,8 +7320,7 @@ impl Waku {
                 let html = div();
                 html
             } else if is_svg {
-                let img = image
-                    .unwrap_or_else(|| svg_preview(editor_state.read(cx).content()));
+                let img = image.unwrap_or_else(|| svg_preview(editor_state.read(cx).content()));
                 let viewer = self.ensure_inline_image_viewer(&relative_path, img, true, cx);
                 div().flex_1().min_h_0().min_w_0().child(viewer)
             } else if is_table {
@@ -7275,7 +7357,14 @@ impl Waku {
                         .border_color(theme.border)
                         .child(left_editor),
                 )
-                .child(div().flex_1().min_h_0().min_w_0().flex().child(right_preview))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .child(right_preview),
+                )
         } else if html_preview_active {
             #[cfg(target_os = "windows")]
             let html = self.render_file_html_preview_body(
@@ -7605,6 +7694,33 @@ impl Waku {
                 .child(encoding_label(encoding))
         });
 
+        let conflict_banner = self
+            .right_panel_file_editors
+            .get(&relative_path)
+            .filter(|e| e.conflict.is_some())
+            .map(|_| {
+                let path = relative_path.clone();
+                let focus = self.transcript_control_focus("review-save-conflict", cx);
+                div()
+                    .id("review-save-conflict")
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .text_size(sp(12.))
+                    .bg(theme.warning.opacity(0.1))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .focus_visible(|s| s.border_1().border_color(theme.accent))
+                    .hover(|s| s.bg(theme.warning.opacity(0.2)))
+                    .child(tr!("files.review_conflict"))
+                    .on_activation(cx, move |this, window, cx| {
+                        this.review_save_conflict(path.clone(), window, cx)
+                    })
+            });
+        let reference =
+            self.reference_menu(reference::Source::File(relative_path.clone(), !preview), cx);
         let editor = div()
             .flex_1()
             .min_h_0()
@@ -7624,6 +7740,14 @@ impl Waku {
                     .child(file_icon(file_icon_for_path(&relative_path), 13.0))
                     .child(
                         div()
+                            .id("workspace-file-drag")
+                            .when_some(self.selected_workspace_path(), |el, root| {
+                                let drag = crate::terminal::WorkspaceFileDrag {
+                                    daemon: self.selected_daemon().clone(),
+                                    path: join_workspace_path(root, &relative_path),
+                                };
+                                el.on_drag(drag, |file, _, _, cx| cx.new(|_| file.clone()))
+                            })
                             .min_w_0()
                             .flex_1()
                             .truncate()
@@ -7631,6 +7755,7 @@ impl Waku {
                             .text_color(theme.text_secondary)
                             .child(relative_path.clone()),
                     )
+                    .child(reference)
                     .children(encoding_badge)
                     .children(html_back)
                     .children(html_home)
@@ -7639,6 +7764,7 @@ impl Waku {
                     .children(html_refresh)
                     .children(html_devtools),
             )
+            .children(conflict_banner)
             .child(body);
 
         div().flex_1().min_h_0().min_w_0().flex().child(editor)
@@ -7703,45 +7829,51 @@ impl Waku {
                 reading: false,
                 read_epoch: 0,
                 pending_goto,
-                overwrite_on_next_save: false,
+                conflict: None,
             },
         );
 
-        // Dirty tracking follows content edits. Observing raw notifies would
-        // also fire for caret blinks and selection drags, cloning the whole
-        // file's text for each one.
-        let subscribed_path = relative_path.to_owned();
         cx.subscribe(
             &state,
             move |this: &mut Self, state, event: &InputEvent, cx| {
-                if !matches!(event, InputEvent::Edited) {
+                if !matches!(event, InputEvent::Edited | InputEvent::Focus) {
                     return;
                 }
-                let value = state.read(cx).content().to_owned();
-                let mut debounce_live: Option<u64> = None;
-                if let Some(editor) = this
+                // Renames move the editor without replacing its input. The old
+                // path may already belong to a different file or workspace.
+                let editor_id = state.entity_id();
+                let Some((subscribed_path, editor)) = this
                     .right_panel_file_editors
-                    .get_mut(subscribed_path.as_str())
-                {
-                    let dirty = editor.writable && value != editor.disk_content;
-                    if editor.dirty != dirty {
-                        editor.dirty = dirty;
+                    .iter_mut()
+                    .find(|(_, editor)| editor.state.entity_id() == editor_id)
+                else {
+                    return;
+                };
+                if matches!(event, InputEvent::Focus) {
+                    let path = subscribed_path.clone();
+                    this.reload_right_panel_file_if_clean(&path, cx);
+                    return;
+                }
+                let value = state.read(cx).content();
+                let mut debounce_live: Option<u64> = None;
+                let dirty = editor.writable && value != editor.disk_content;
+                if editor.dirty != dirty {
+                    editor.dirty = dirty;
+                    cx.notify();
+                }
+                if editor.split_preview {
+                    let is_svg = markdown_images::image_format_for_name(subscribed_path)
+                        == Some(gpui::ImageFormat::Svg);
+                    #[cfg(target_os = "windows")]
+                    let is_html = html_preview::is_html_file(subscribed_path);
+                    #[cfg(not(target_os = "windows"))]
+                    let is_html = false;
+                    if is_svg || is_html {
+                        editor.live_preview_epoch = editor.live_preview_epoch.wrapping_add(1);
+                        debounce_live = Some(editor.live_preview_epoch);
+                    } else {
+                        // Markdown and CSV split previews read content_shared on render.
                         cx.notify();
-                    }
-                    if editor.split_preview {
-                        let is_svg = markdown_images::image_format_for_name(&subscribed_path)
-                            == Some(gpui::ImageFormat::Svg);
-                        #[cfg(target_os = "windows")]
-                        let is_html = html_preview::is_html_file(&subscribed_path);
-                        #[cfg(not(target_os = "windows"))]
-                        let is_html = false;
-                        if is_svg || is_html {
-                            editor.live_preview_epoch = editor.live_preview_epoch.wrapping_add(1);
-                            debounce_live = Some(editor.live_preview_epoch);
-                        } else {
-                            // Markdown and CSV split previews read content_shared on render.
-                            cx.notify();
-                        }
                     }
                 }
                 if let Some(epoch) = debounce_live {
@@ -7756,6 +7888,7 @@ impl Waku {
                             #[cfg(target_os = "windows")]
                             let mut sync_html = false;
                             if let Some(editor) = this.right_panel_file_editors.get_mut(&path)
+                                && editor.state.entity_id() == editor_id
                                 && editor.split_preview
                                 && editor.live_preview_epoch == epoch
                             {
@@ -7789,17 +7922,10 @@ impl Waku {
                 }
                 // Any content change — typing, a replace, a reload from disk —
                 // moves the text out from under an open find's match list.
-                this.refresh_file_search_for_edit(subscribed_path.as_str(), cx);
+                let path = subscribed_path.clone();
+                this.refresh_file_search_for_edit(&path, cx);
             },
         )
-        .detach();
-
-        let focused_path = relative_path.to_owned();
-        cx.subscribe(&state, move |this: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Focus) {
-                this.reload_right_panel_file_if_clean(focused_path.as_str(), cx);
-            }
-        })
         .detach();
 
         self.read_right_panel_file_into_editor(relative_path.to_owned(), cx);
@@ -7945,7 +8071,7 @@ impl Waku {
                 editor.encoding = encoding;
                 editor.writable = writable;
                 editor.dirty = false;
-                editor.overwrite_on_next_save = false;
+                editor.conflict = None;
                 let pending_goto = editor.pending_goto;
                 let state = editor.state.clone();
                 #[cfg(target_os = "windows")]
@@ -8495,16 +8621,10 @@ impl Waku {
     pub(super) fn save_right_panel_file_action(
         &mut self,
         _: &SaveFile,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(relative_path) = self.visible_right_panel_file_path() else {
-            return;
-        };
-        let Some(project_path) = self
-            .selected_workspace_path()
-            .map(std::path::Path::to_path_buf)
-        else {
             return;
         };
         let Some(editor) = self.right_panel_file_editors.get(&relative_path) else {
@@ -8520,22 +8640,32 @@ impl Waku {
             return;
         }
 
-        let content = editor.state.read(cx).content().to_owned();
-        let encoding = editor.encoding;
-        let expected_fingerprint = if editor.overwrite_on_next_save {
-            None
-        } else {
-            Some(waku_client::workspace::text_fingerprint(
-                &editor.disk_content,
-            ))
-        };
-        let epoch = if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
-            editor.reading = false;
-            editor.read_epoch += 1;
-            editor.read_epoch
-        } else {
+        if editor.conflict.is_some() {
+            self.review_save_conflict(relative_path, window, cx);
+            return;
+        }
+        let expected = waku_client::workspace::text_fingerprint(&editor.disk_content);
+        self.save_file_checked(relative_path, expected, cx);
+    }
+
+    fn save_file_checked(
+        &mut self,
+        relative_path: String,
+        expected: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project_path) = self.selected_workspace_path().map(Path::to_path_buf) else {
             return;
         };
+        let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) else {
+            return;
+        };
+        let editor_id = editor.state.entity_id();
+        let content = editor.state.read(cx).content().to_owned();
+        let encoding = editor.encoding;
+        editor.reading = false;
+        editor.read_epoch += 1;
+        let epoch = editor.read_epoch;
         let workspace = waku_client::WorkspaceClient::for_daemon(self.selected_daemon().clone());
         cx.spawn(async move |waku, cx| {
             let result = cx
@@ -8546,14 +8676,27 @@ impl Waku {
                     let content = content.clone();
                     async move {
                         match workspace.request(waku_client::WorkspaceOperation::WriteTextFile {
-                            root: project_path,
-                            relative_path: PathBuf::from(relative_path),
+                            root: project_path.clone(),
+                            relative_path: PathBuf::from(&relative_path),
                             content,
-                            expected_fingerprint,
+                            expected_fingerprint: Some(expected),
                             encoding,
-                        })? {
-                            waku_client::WorkspaceResult::Ack => Ok(()),
-                            _ => anyhow::bail!("the daemon returned an invalid file response"),
+                        }) {
+                            Ok(waku_client::WorkspaceResult::Ack) => Ok(None),
+                            Ok(_) => anyhow::bail!("the daemon returned an invalid file response"),
+                            Err(error)
+                                if error
+                                    .to_string()
+                                    .contains(waku_client::workspace::TEXT_FILE_CONFLICT_ERROR) =>
+                            {
+                                conflict::SaveConflict::read(
+                                    &workspace,
+                                    project_path,
+                                    relative_path.into(),
+                                )
+                                .map(Some)
+                            }
+                            Err(error) => Err(error),
                         }
                     }
                 })
@@ -8565,8 +8708,17 @@ impl Waku {
                 {
                     return;
                 }
+                if waku
+                    .right_panel_file_editors
+                    .get(&relative_path)
+                    .is_none_or(|editor| {
+                        editor.state.entity_id() != editor_id || editor.read_epoch != epoch
+                    })
+                {
+                    return;
+                }
                 match result {
-                    Ok(()) => {
+                    Ok(None) => {
                         #[cfg(target_os = "windows")]
                         let mut sync_html = false;
                         if let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path)
@@ -8575,7 +8727,7 @@ impl Waku {
                             let current = editor.state.read(cx).content();
                             editor.disk_content = content.clone();
                             editor.dirty = current != content;
-                            editor.overwrite_on_next_save = false;
+                            editor.conflict = None;
                             #[cfg(target_os = "windows")]
                             {
                                 sync_html = (editor.show_html_preview || editor.split_preview)
@@ -8587,23 +8739,19 @@ impl Waku {
                             waku.sync_html_preview_document(&relative_path, cx);
                         }
                     }
-                    Err(error) => {
-                        let message = error.to_string();
-                        if message.contains(waku_client::workspace::TEXT_FILE_CONFLICT_ERROR) {
-                            if let Some(editor) =
-                                waku.right_panel_file_editors.get_mut(&relative_path)
-                                && editor.read_epoch == epoch
-                            {
-                                editor.overwrite_on_next_save = true;
-                            }
-                            waku.show_toast(tr!("files.save_conflict", path = relative_path));
-                        } else {
-                            waku.show_toast(tr!(
-                                "files.could_not_save",
-                                path = relative_path,
-                                error = message
-                            ));
+                    Ok(Some(conflict)) => {
+                        if let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path)
+                        {
+                            editor.conflict = Some(conflict);
                         }
+                        waku.show_toast(tr!("files.save_conflict", path = relative_path));
+                    }
+                    Err(error) => {
+                        waku.show_toast(tr!(
+                            "files.could_not_save",
+                            path = relative_path,
+                            error = error.to_string()
+                        ));
                     }
                 }
                 cx.notify();
@@ -8923,6 +9071,9 @@ impl Waku {
             if let RightPanelSurface::File(path) = surface
                 && let Some(retargeted) = retarget(path, from_relative, to_relative)
             {
+                if self.right_panel_pinned_files.remove(path) {
+                    self.right_panel_pinned_files.insert(retargeted.clone());
+                }
                 *path = retargeted;
             }
         }
@@ -9795,6 +9946,7 @@ impl Waku {
                 )
             })
             .child(div().flex_1())
+            .child(self.reference_menu(reference::Source::Review, cx))
             .child(refresh)
             .into_any_element()
     }
@@ -9816,6 +9968,7 @@ impl Waku {
         let sticky_header = self.render_right_panel_diff_sticky_header(&snapshot, cx);
         let entity = cx.entity().downgrade();
         let selection = self.right_panel_diff_selection.clone();
+        let owner = entity.clone();
         let menu = self.menu_handle("review-diff-context", cx);
         let focus = self.transcript_control_focus("right-panel-diff", cx);
         context_menu(
@@ -9850,7 +10003,17 @@ impl Waku {
                 )),
             "review-diff-context",
             &menu,
-            move |_| review_diff_selection_menu_items(&selection),
+            move |cx| {
+                let mut items = review_diff_selection_menu_items(&selection);
+                if !items.is_empty() {
+                    items.extend(Self::reference_items(
+                        &owner,
+                        &reference::Source::Review,
+                        cx,
+                    ));
+                }
+                items
+            },
         )
     }
 
@@ -10217,6 +10380,24 @@ impl Waku {
         let Some(expansion) = expansion else {
             return;
         };
+        let inserted = expansion.replacement_count.saturating_sub(1);
+        if inserted > 0
+            && let Some(snapshot) = self.right_panel_diff_snapshot.as_ref()
+        {
+            let selection = &self.right_panel_diff_selection;
+            let mut spans = selection.selection.borrow().spans().to_vec();
+            for span in &mut spans {
+                if span.key.index > line_index {
+                    let index = span.key.index + inserted;
+                    span.key = md::selection::TextKey::new(
+                        diff_row_selection_key("review-diff", &snapshot.lines[index], index),
+                        index,
+                    );
+                }
+            }
+            selection.clear();
+            selection.selection.borrow_mut().set_spans(spans);
+        }
         self.right_panel_diff_list_state
             .splice(line_index..line_index + 1, expansion.replacement_count);
         cx.notify();
@@ -10826,19 +11007,7 @@ impl Waku {
         let Some(generation) = self.right_panel_diff_refresh.begin((scope, source)) else {
             return;
         };
-        let had_snapshot = self.right_panel_diff_snapshot.is_some();
-        let previous_directories = self
-            .right_panel_diff_snapshot
-            .as_ref()
-            .map_or_else(HashSet::new, |snapshot| {
-                review_diff_directory_paths(&snapshot.files)
-            });
-        let selected_path = self.right_panel_diff_selected_file.and_then(|index| {
-            self.right_panel_diff_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.files.get(index))
-                .map(|file| file.path.clone())
-        });
+        let previous = self.right_panel_diff_snapshot.clone();
         self.right_panel_diff_error = None;
         cx.notify();
 
@@ -10856,7 +11025,12 @@ impl Waku {
                             },
                         )? {
                             waku_client::WorkspaceResult::ReviewDiff { data } => {
-                                Ok(crate::review_diff::parse_review(source, data))
+                                let snapshot = crate::review_diff::parse_review(source, data);
+                                // Identical results must not reset scrolling or erase selected text.
+                                Ok(previous
+                                    .as_ref()
+                                    .is_none_or(|old| !old.same_review(&snapshot))
+                                    .then_some(snapshot))
                             }
                             _ => anyhow::bail!("the daemon returned an invalid diff response"),
                         }
@@ -10876,29 +11050,8 @@ impl Waku {
                 }
 
                 match result {
-                    Ok(snapshot) => {
-                        waku.right_panel_diff_selection.clear();
-                        let directories = review_diff_directory_paths(&snapshot.files);
-                        if had_snapshot {
-                            waku.right_panel_diff_expanded_paths
-                                .retain(|path| directories.contains(path));
-                            waku.right_panel_diff_expanded_paths
-                                .extend(directories.difference(&previous_directories).cloned());
-                        } else {
-                            waku.right_panel_diff_expanded_paths = directories;
-                        }
-                        waku.right_panel_diff_selected_file = selected_path
-                            .as_deref()
-                            .and_then(|path| {
-                                snapshot.files.iter().position(|file| file.path == path)
-                            })
-                            .or_else(|| (!snapshot.files.is_empty()).then_some(0));
-                        let line_count = snapshot.lines.len();
-                        waku.right_panel_diff_snapshot = Some(Arc::new(snapshot));
-                        waku.right_panel_diff_error = None;
-                        waku.right_panel_diff_list_state.reset(line_count);
-                        waku.sync_right_panel_diff_tree_rows(cx);
-                    }
+                    Ok(Some(snapshot)) => waku.apply_review_refresh(snapshot, cx),
+                    Ok(None) => {}
                     Err(error) => {
                         let message = error.to_string();
                         if waku.right_panel_diff_snapshot.is_some() {

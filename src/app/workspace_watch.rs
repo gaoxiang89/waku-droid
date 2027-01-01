@@ -36,6 +36,10 @@ impl WorkspaceWatch {
         }
     }
 
+    fn take_content_when_idle(&mut self, busy: bool) -> bool {
+        !busy && std::mem::take(&mut self.content_pending)
+    }
+
     pub fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.previous = None;
@@ -45,6 +49,13 @@ impl WorkspaceWatch {
         self.last_review = None;
         self.warned = false;
     }
+}
+
+pub(super) fn preview_fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(bytes);
+    hash.finish()
 }
 
 fn review_tracks_worktree(source: ReviewDiffSource) -> bool {
@@ -209,25 +220,18 @@ impl Waku {
             && let Some(path) = self.visible_right_panel_file_path()
         {
             if office::supports(&path) {
-                self.workspace_watch.content_pending = false;
-                self.reload_office_preview(&path, cx);
-            } else if self
-                .right_panel_file_editors
-                .get(&path)
-                .is_some_and(|editor| !editor.reading)
-            {
-                self.workspace_watch.content_pending = false;
-                self.reload_right_panel_file_if_clean(&path, cx);
+                let busy = self.office_preview_loading(&path);
+                if self.workspace_watch.take_content_when_idle(busy) {
+                    self.check_office_preview(&path, cx);
+                }
+            } else if let Some(editor) = self.right_panel_file_editors.get(&path) {
+                let busy = editor.reading;
                 #[cfg(target_os = "windows")]
-                if self
-                    .right_panel_file_editors
-                    .get(&path)
-                    .is_some_and(|editor| {
-                        (editor.show_html_preview || editor.split_preview)
-                            && editor.html_preview.is_some()
-                    })
-                {
-                    self.refresh_html_preview(&path, cx);
+                let busy = busy || editor.html_preview.as_ref().is_some_and(|p| p.checking());
+                if self.workspace_watch.take_content_when_idle(busy) {
+                    self.reload_right_panel_file_if_clean(&path, cx);
+                    #[cfg(target_os = "windows")]
+                    self.check_html_preview(&path, cx);
                 }
             }
         }
@@ -278,6 +282,16 @@ fn parent_relative_directory(relative_file_path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn office_changes_during_load_are_consumed_once_when_idle() {
+        let mut watch = WorkspaceWatch::new(true);
+        watch.content_pending = true;
+        assert!(!watch.take_content_when_idle(true));
+        assert!(!watch.take_content_when_idle(true));
+        assert!(watch.take_content_when_idle(false));
+        assert!(!watch.take_content_when_idle(false));
+    }
 
     #[test]
     fn review_only_refreshes_for_changes_in_its_source() {

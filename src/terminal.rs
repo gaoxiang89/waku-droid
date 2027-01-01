@@ -615,14 +615,12 @@ enum PtyInput {
 }
 
 impl PtyInput {
-    fn input(&self, bytes: Cow<'static, [u8]>) {
+    fn input(&self, bytes: Cow<'static, [u8]>) -> bool {
         match self {
-            Self::Local(sender) => {
-                let _ = sender.send(Msg::Input(bytes));
-            }
+            Self::Local(sender) => sender.send(Msg::Input(bytes)).is_ok(),
             Self::Remote(remote) => remote.write(bytes.into_owned()),
             #[cfg(test)]
-            Self::Test(sender) => sender.send(bytes.into_owned()).unwrap(),
+            Self::Test(sender) => sender.send(bytes.into_owned()).is_ok(),
         }
     }
 
@@ -679,6 +677,9 @@ struct RemoteTerminal {
     fallback_cwd: Option<PathBuf>,
     current_cwd: Mutex<PathBuf>,
     reply_colors: TerminalReplyColors,
+    // The supervisor may already have a new connection before AttachTerminal
+    // has restored this PTY and its input modes.
+    attached: Mutex<Option<waku_client::DaemonClient>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -690,15 +691,31 @@ impl RemoteTerminal {
         // a newly attached view's subscription, and detached PTY output must
         // not accumulate in the client's generic pending-event journal.
     }
-    fn write(&self, data: Vec<u8>) {
-        if data.is_empty() || self.closed.load(Ordering::Acquire) {
-            return;
+
+    fn input_client(&self) -> Option<waku_client::DaemonClient> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
         }
-        let _ = self.daemon.client().notify(
-            self.session_id,
-            self.runtime_id,
-            waku_client::Command::WriteTerminal { data },
-        );
+        self.attached
+            .try_lock()?
+            .as_ref()
+            .filter(|client| !client.is_disconnected())
+            .cloned()
+    }
+
+    fn write(&self, data: Vec<u8>) -> bool {
+        self.input_client()
+            .is_some_and(|client| self.write_on(&client, data))
+    }
+
+    fn write_on(&self, client: &waku_client::DaemonClient, data: Vec<u8>) -> bool {
+        client
+            .notify(
+                self.session_id,
+                self.runtime_id,
+                waku_client::Command::WriteTerminal { data },
+            )
+            .is_ok()
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -814,6 +831,7 @@ impl RemoteTerminal {
             fallback_cwd,
             current_cwd: Mutex::new(working_directory.to_path_buf()),
             reply_colors,
+            attached: Mutex::new(None),
             closed,
         });
         let mut client = remote.daemon.client();
@@ -839,6 +857,9 @@ impl RemoteTerminal {
                     shown_cwd.display()
                 )
             });
+        }
+        if create {
+            *remote.attached.lock() = Some(client.clone());
         }
         if sender_slot.set(PtyInput::Remote(remote.clone())).is_err() {
             let _ = client.notify(
@@ -885,11 +906,13 @@ impl RemoteTerminal {
         let mut respawned = false;
         let mut reconnected = false;
         let exited = |ui_events: &Sender<TerminalUiEvent>| {
+            self.attached.lock().take();
             let _ = ui_events.send(TerminalUiEvent::Exited);
             dirty.mark_redraw();
             let _ = wake.try_send(());
         };
         let failed = |ui_events: &Sender<TerminalUiEvent>, message: String| {
+            self.attached.lock().take();
             let _ = ui_events.send(TerminalUiEvent::Failed(message));
             dirty.mark_redraw();
             let _ = wake.try_send(());
@@ -972,7 +995,7 @@ impl RemoteTerminal {
                         offset = snapshot.offset;
                         needs_snapshot = false;
                         reconnected = false;
-                        let _ = wake.try_send(());
+
                         if snapshot.exited {
                             if initial_attach && !respawned {
                                 respawned = true;
@@ -1012,6 +1035,8 @@ impl RemoteTerminal {
                             return;
                         }
                         respawned = false;
+                        *self.attached.lock() = Some(client.clone());
+                        let _ = wake.try_send(());
                     }
                     Err(error) if client.is_disconnected() => {
                         let Some(replacement) = self.await_replacement(&client) else {
@@ -1111,6 +1136,8 @@ impl RemoteTerminal {
                         }
                         let start = end.saturating_sub(bytes.len() as u64);
                         if start > offset {
+                            self.attached.lock().take();
+                            let _ = wake.try_send(());
                             needs_snapshot = true;
                             continue;
                         }
@@ -1158,6 +1185,8 @@ impl RemoteTerminal {
                 // "no longer available" and respawn in place.
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    self.attached.lock().take();
+                    let _ = wake.try_send(());
                     if self.closed.load(Ordering::Acquire) {
                         return;
                     }
@@ -2653,6 +2682,33 @@ impl EventEmitter<TerminalCommandStatusChanged> for TerminalView {}
 
 impl EventEmitter<TerminalAttention> for TerminalView {}
 
+#[derive(Clone)]
+pub(crate) struct WorkspaceFileDrag {
+    pub daemon: waku_client::DaemonSupervisor,
+    pub path: PathBuf,
+}
+
+impl Render for WorkspaceFileDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current(cx);
+        div()
+            .bg(theme.surface)
+            .rounded(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .text_color(theme.text)
+            .text_size(sp(12.))
+            .child(
+                self.path
+                    .to_string_lossy()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+    }
+}
+
 /// A file path link clicked in the terminal; the app opens workspace files
 /// in its Files panel and reveals anything else in the system file manager.
 /// `local_terminal` pins which filesystem semantics produced the path.
@@ -2670,6 +2726,12 @@ pub struct TerminalFocused;
 
 impl EventEmitter<TerminalFocused> for TerminalView {}
 
+#[derive(Clone, Copy)]
+enum PasteKind {
+    Clipboard,
+    Reference,
+}
+
 pub struct TerminalView {
     pub(crate) persistent_id: uuid::Uuid,
     session: Option<TerminalSession>,
@@ -2682,6 +2744,8 @@ pub struct TerminalView {
     title: String,
     custom_title: bool,
     exited: bool,
+    terminating: bool,
+    pending_paste: Option<(String, PasteKind)>,
     reconnecting: bool,
     scroll_accumulator: f32,
     panel_width: f32,
@@ -2946,8 +3010,12 @@ impl Drop for TerminalView {
 
 impl TerminalView {
     pub(crate) fn terminate(&mut self, cx: &mut Context<Self>) {
-        self.remote_closed.store(true, Ordering::Release);
+        if self.terminating || self.exited {
+            return;
+        }
         if let TerminalLauncher::Daemon(daemon) = &self.launcher {
+            self.terminating = true;
+            cx.notify();
             let daemon = daemon.clone();
             let id = self.persistent_id;
             cx.spawn(async move |this, cx| {
@@ -2960,26 +3028,29 @@ impl TerminalView {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(_) => {
-                            if let Some(session) = &this.session {
-                                session.sender.shutdown();
-                            }
-                            this.exited = true;
-                        }
-                        Err(error) => cx.emit(TerminalNotice(error.to_string())),
-                    }
-                    cx.notify();
+                    this.finish_termination(result.map(|_| ()), cx);
                 });
             })
             .detach();
         } else {
-            if let Some(session) = &self.session {
-                session.sender.shutdown();
-            }
-            self.exited = true;
-            cx.notify();
+            self.finish_termination(Ok(()), cx);
         }
+    }
+
+    fn finish_termination(&mut self, result: Result<()>, cx: &mut Context<Self>) {
+        self.terminating = false;
+        match result {
+            Ok(()) => {
+                self.remote_closed.store(true, Ordering::Release);
+                if let Some(session) = &self.session {
+                    session.sender.shutdown();
+                }
+                self.exited = true;
+                self.reconnecting = false;
+            }
+            Err(error) => cx.emit(TerminalNotice(error.to_string())),
+        }
+        cx.notify();
     }
 
     pub(crate) fn close_daemon_session(&self) {
@@ -2997,6 +3068,9 @@ impl TerminalView {
     }
 
     pub(crate) fn restart(&mut self, cx: &mut Context<Self>) {
+        if self.terminating {
+            return;
+        }
         self.remote_closed.store(true, Ordering::Release);
         if let Some(session) = self.session.take() {
             session.sender.shutdown();
@@ -3163,6 +3237,8 @@ impl TerminalView {
             custom_title: false,
             working_directory,
             exited: false,
+            terminating: false,
+            pending_paste: None,
             reconnecting: false,
             scroll_accumulator: 0.0,
             panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
@@ -3219,6 +3295,8 @@ impl TerminalView {
             custom_title: false,
             working_directory: PathBuf::new(),
             exited: false,
+            terminating: false,
+            pending_paste: None,
             reconnecting: false,
             scroll_accumulator: 0.0,
             panel_width: 320.0,
@@ -3337,9 +3415,13 @@ impl TerminalView {
         let Some(session) = &self.session else {
             return false;
         };
-        let reconnecting =
-            matches!(&self.launcher, TerminalLauncher::Daemon(daemon) if daemon.is_disconnected());
+        let reconnecting = !self.exited
+            && matches!(&session.sender, PtyInput::Remote(remote) if remote.input_client().is_none());
         let mut changed = session.take_dirty() || reconnecting != self.reconnecting;
+        if reconnecting && !self.reconnecting {
+            self.win32_pressed_keys.clear();
+            self.kitty_reported_keys.clear();
+        }
         self.reconnecting = reconnecting;
         for _ in 0..100 {
             let Some(event) = self
@@ -3437,6 +3519,7 @@ impl TerminalView {
                 }
             }
         }
+        self.reconnecting &= !self.exited;
         self.refresh_search_for_grid(cx);
         changed
     }
@@ -3542,9 +3625,12 @@ impl TerminalView {
             return;
         }
 
-        let Some(session) = &self.session else {
+        if self.pending_paste.is_some() && keystroke.key == "f10" && keystroke.modifiers.shift {
+            self.context_menu.open_context_menu(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
             return;
-        };
+        }
         if terminal_paste_shortcut_for(ClipboardPlatform::CURRENT, keystroke) {
             self.paste_from_clipboard(cx);
             window.prevent_default();
@@ -3552,6 +3638,9 @@ impl TerminalView {
             return;
         }
 
+        let Some(session) = &self.session else {
+            return;
+        };
         let mode = session.mode();
         if !mode.contains(TermMode::ALT_SCREEN)
             && !keystroke.modifiers.alt
@@ -3586,10 +3675,10 @@ impl TerminalView {
             && self.win32_input
             && let Some(bytes) = win32_input_key_bytes(keystroke, None)
         {
-            self.win32_pressed_keys
-                .insert(keystroke.key.to_ascii_lowercase(), keystroke.clone());
-            session.prepare_for_user_input();
-            session.write(bytes);
+            if self.write_user_input(bytes, cx) {
+                self.win32_pressed_keys
+                    .insert(keystroke.key.to_ascii_lowercase(), keystroke.clone());
+            }
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -3597,16 +3686,15 @@ impl TerminalView {
         if let Some(bytes) =
             kitty_key_bytes(keystroke, event.is_held, key_encoding_mode(mode, conpty))
         {
-            self.kitty_reported_keys.insert(keystroke.key.clone());
-            session.prepare_for_user_input();
-            session.write(bytes);
+            if self.write_user_input(bytes, cx) {
+                self.kitty_reported_keys.insert(keystroke.key.clone());
+            }
             window.prevent_default();
             cx.stop_propagation();
             return;
         }
         if let Some(bytes) = terminal_key_bytes(keystroke, mode) {
-            session.prepare_for_user_input();
-            session.write(bytes);
+            self.write_user_input(bytes, cx);
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -4309,23 +4397,89 @@ impl TerminalView {
         }
     }
 
+    fn write_user_input(&self, bytes: Vec<u8>, cx: &mut Context<Self>) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if self.reconnecting || self.exited {
+            return false;
+        }
+        session.prepare_for_user_input();
+        if !session.sender.input(bytes.into()) {
+            cx.emit(TerminalNotice(tr!("terminal.input_not_sent")));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn insert_reference(&mut self, text: String, cx: &mut Context<Self>) {
+        self.paste_text(text, PasteKind::Reference, cx);
+    }
+
+    fn retry_paste(&mut self, cx: &mut Context<Self>) {
+        if let Some((text, kind)) = self.pending_paste.take() {
+            self.paste_text(text, kind, cx);
+        }
+    }
+
+    fn input_ready(&self) -> bool {
+        !self.reconnecting && !self.exited && self.session.as_ref().is_some_and(|session| {
+            !matches!(&session.sender, PtyInput::Remote(remote) if remote.input_client().is_none())
+        })
+    }
+
     fn paste(&mut self, text: String, cx: &mut Context<Self>) {
-        if text.is_empty() || self.exited {
+        self.paste_text(text, PasteKind::Clipboard, cx);
+    }
+
+    fn paste_text(&mut self, text: String, kind: PasteKind, cx: &mut Context<Self>) {
+        if text.is_empty() {
             return;
         }
-        self.pause_cursor_blink(cx);
-        let Some(session) = &self.session else {
-            return;
-        };
         if text.len() > MAX_TERMINAL_PASTE_BYTES {
             cx.emit(TerminalNotice(tr!("terminal.paste_too_large")));
             return;
         }
-        session.prepare_for_user_input();
-        let payload = bracketed_paste(text, session.mode());
-        for chunk in utf8_byte_chunks(&payload, TERMINAL_PASTE_CHUNK_BYTES) {
-            session.write(chunk.to_vec());
+        let session = self
+            .session
+            .as_ref()
+            .filter(|_| !self.exited && !self.reconnecting);
+        // Pin all chunks to the same attachment whose paste mode we read.
+        let target = session.and_then(|session| match &session.sender {
+            PtyInput::Remote(remote) => remote
+                .input_client()
+                .map(|client| (session, Some((remote, client)))),
+            _ => Some((session, None)),
+        });
+        let Some((session, remote)) = target else {
+            self.pending_paste = Some((text, kind));
+            cx.emit(TerminalNotice(tr!("terminal.paste_pending")));
+            return;
+        };
+        let mode = session.mode();
+        if matches!(kind, PasteKind::Reference)
+            && text.chars().any(|ch| {
+                ch.is_control() && !(ch == '\n' && mode.contains(TermMode::BRACKETED_PASTE))
+            })
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.emit(TerminalNotice(tr!("terminal.reference_copied")));
+            return;
         }
+        session.prepare_for_user_input();
+        let payload = bracketed_paste(&text, mode);
+        for chunk in utf8_byte_chunks(&payload, TERMINAL_PASTE_CHUNK_BYTES) {
+            let sent = match &remote {
+                Some((remote, client)) => remote.write_on(client, chunk.to_vec()),
+                None => session.sender.input(chunk.to_vec().into()),
+            };
+            if !sent {
+                self.pending_paste = Some((text, kind));
+                cx.emit(TerminalNotice(tr!("terminal.paste_pending")));
+                return;
+            }
+        }
+        self.pause_cursor_blink(cx);
         cx.notify();
     }
 
@@ -4334,7 +4488,8 @@ impl TerminalView {
     }
 
     fn paste_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() || self.session.is_none() || self.exited {
+        if paths.is_empty() || !self.input_ready() {
+            cx.emit(TerminalNotice(tr!("terminal.input_not_sent")));
             return;
         }
         if self.launcher.is_local() {
@@ -4371,9 +4526,6 @@ impl TerminalView {
     }
 
     pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.session.is_none() || self.exited {
-            return;
-        }
         let Some(clipboard) = cx.read_from_clipboard() else {
             return;
         };
@@ -4389,6 +4541,10 @@ impl TerminalView {
                 self.paste_paths(paths, cx);
             }
             TerminalPasteContent::Image { format, bytes } => {
+                if !self.input_ready() {
+                    cx.emit(TerminalNotice(tr!("terminal.input_not_sent")));
+                    return;
+                }
                 self.pause_cursor_blink(cx);
                 let launcher = self.launcher.clone();
                 cx.spawn(async move |this, cx| {
@@ -4569,11 +4725,8 @@ impl EntityInputHandler for TerminalView {
     ) {
         self.composition = None;
         self.pause_cursor_blink(cx);
-        if !text.is_empty()
-            && let Some(session) = &self.session
-        {
-            session.prepare_for_user_input();
-            session.write(text.as_bytes().to_vec());
+        if !text.is_empty() {
+            self.write_user_input(text.as_bytes().to_vec(), cx);
         }
         window.invalidate_character_coordinates();
         cx.notify();
@@ -4933,6 +5086,15 @@ impl Render for TerminalView {
                     })
                     .disabled(!has_session),
                 ];
+                if view.pending_paste.is_some() {
+                    let retry_terminal = context_terminal.clone();
+                    items.push(
+                        MenuItem::new(tr!("terminal.retry_paste"), move |_, cx| {
+                            retry_terminal.update(cx, |terminal, cx| terminal.retry_paste(cx));
+                        })
+                        .disabled(!view.input_ready()),
+                    );
+                }
                 if bottom_panel_tabs || can_split {
                     let split_right_terminal = context_terminal.clone();
                     let split_down_terminal = context_terminal.clone();
@@ -4970,9 +5132,12 @@ impl Render for TerminalView {
                         },
                     ));
                 }
-                items.push(MenuItem::new(tr!("terminal.end_session"), move |_, cx| {
-                    end_terminal.update(cx, |terminal, cx| terminal.terminate(cx));
-                }));
+                items.push(
+                    MenuItem::new(tr!("terminal.end_session"), move |_, cx| {
+                        end_terminal.update(cx, |terminal, cx| terminal.terminate(cx));
+                    })
+                    .disabled(view.terminating || view.exited),
+                );
                 items
             },
         );
@@ -5113,10 +5278,28 @@ impl Render for TerminalView {
                         .px(px(8.0))
                         .text_size(sp(12.0))
                         .text_color(theme.text_secondary)
-                        .child(tr!("terminal.reconnecting")),
+                        .child(tr!("terminal.reconnecting_input_paused")),
                 )
             })
             .child(grid)
+            .drag_over::<WorkspaceFileDrag>(move |style, _, _, _| {
+                style.bg(theme.accent.opacity(0.08))
+            })
+            .on_drop(cx.listener(|this, file: &WorkspaceFileDrag, window, cx| {
+                // This path already lives on the host. Sending it through the OS
+                // file-drop upload path would try to read it on the desktop.
+                if let TerminalLauncher::Daemon(target) = &this.launcher
+                    && target.client().same_connection(&file.daemon.client())
+                {
+                    window.focus(&this.focus_handle, cx);
+                    this.insert_reference(
+                        shell_quote_path_for_target(&file.path, this.is_windows_target()),
+                        cx,
+                    );
+                } else {
+                    cx.emit(TerminalNotice(tr!("files.reference_target_gone")));
+                }
+            }))
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
                 style.bg(theme.accent.opacity(0.08))
             })
@@ -5671,7 +5854,7 @@ fn mouse_report_with_state(
     Some(report)
 }
 
-fn bracketed_paste(text: String, mode: TermMode) -> Vec<u8> {
+fn bracketed_paste(text: &str, mode: TermMode) -> Vec<u8> {
     if mode.contains(TermMode::BRACKETED_PASTE) {
         // Normalize CRLF and strip ESC, C1 CSI, and bracketed-paste closing
         // markers so clipboard content cannot leave trailing CR or break out of
@@ -6950,6 +7133,8 @@ mod tests {
                 title: String::new(),
                 custom_title: false,
                 exited: false,
+                terminating: false,
+                pending_paste: None,
                 reconnecting: false,
                 scroll_accumulator: 0.0,
                 panel_width: 320.0,
@@ -7173,6 +7358,8 @@ mod tests {
                 title: String::new(),
                 custom_title: false,
                 exited: false,
+                terminating: false,
+                pending_paste: None,
                 reconnecting: false,
                 scroll_accumulator: 0.0,
                 panel_width: 320.0,
@@ -7699,6 +7886,77 @@ mod tests {
         let found = view.search.as_ref()?.current.clone()?;
         let term = view.session.as_ref()?.term.lock();
         Some(term.bounds_to_string(*found.start(), *found.end()))
+    }
+
+    #[gpui::test]
+    fn reconnect_rejects_input_and_requires_manual_paste_retry(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let (view, written) = test_view_with_session(cx, 30, 4);
+            view.update(cx, |view, cx| {
+                view.reconnecting = true;
+                view.replace_text_in_range(None, "typed", window, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("unsent".to_string()));
+                view.paste_from_clipboard(cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("new".to_string()));
+                view.poll(cx);
+                assert!(!view.reconnecting);
+                assert!(written.is_empty());
+                view.retry_paste(cx);
+                view.retry_paste(cx);
+                assert_eq!(written.try_recv().unwrap(), b"unsent");
+                assert!(written.is_empty());
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().as_deref(),
+                    Some("new")
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn failed_termination_keeps_session_writable(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            let (view, written) = test_view_with_session(cx, 30, 4);
+            view.update(cx, |view, cx| {
+                view.terminating = true;
+                view.terminate(cx);
+                assert!(!view.exited);
+                view.finish_termination(Err(anyhow::anyhow!("close failed")), cx);
+                assert!(!view.terminating);
+                assert!(!view.remote_closed.load(Ordering::Acquire));
+                view.paste("still live".into(), cx);
+                assert_eq!(written.try_recv().unwrap(), b"still live");
+                view.terminate(cx);
+                assert!(view.exited);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn reference_insertion_never_submits_or_injects_controls(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            let (view, written) = test_view_with_session(cx, 30, 4);
+            view.update(cx, |view, cx| {
+                view.insert_reference("src/main.rs:42".into(), cx);
+                assert_eq!(written.try_recv().unwrap(), b"src/main.rs:42");
+                view.insert_reference("one\ntwo".into(), cx);
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().as_deref(),
+                    Some("one\ntwo")
+                );
+                assert!(written.is_empty());
+                feed_view(view, b"\x1b[?2004h");
+                view.insert_reference("one\ntwo".into(), cx);
+                assert_eq!(written.try_recv().unwrap(), b"\x1b[200~one\ntwo\x1b[201~");
+                for text in ["\x1b[201~", "\u{009b}201~", "\x03", "\r", "\t"] {
+                    view.insert_reference(text.into(), cx);
+                    assert!(written.is_empty());
+                }
+            });
+        });
     }
 
     #[gpui::test]
@@ -8667,10 +8925,10 @@ mod tests {
     #[test]
     fn wraps_bracketed_paste_only_when_requested() {
         assert_eq!(
-            bracketed_paste("hello".into(), TermMode::BRACKETED_PASTE),
+            bracketed_paste("hello", TermMode::BRACKETED_PASTE),
             b"\x1b[200~hello\x1b[201~"
         );
-        assert_eq!(bracketed_paste("hello".into(), TermMode::empty()), b"hello");
+        assert_eq!(bracketed_paste("hello", TermMode::empty()), b"hello");
     }
 
     #[test]
@@ -9138,13 +9396,13 @@ mod tests {
     fn bracketed_paste_strips_injected_escape_sequences() {
         assert_eq!(
             bracketed_paste(
-                "safe\r\n\x1b[201~; rm -rf /\x1b[200~\u{009b}31m".into(),
+                "safe\r\n\x1b[201~; rm -rf /\x1b[200~\u{009b}31m",
                 TermMode::BRACKETED_PASTE
             ),
             b"\x1b[200~safe\n; rm -rf /[200~31m\x1b[201~"
         );
         assert_eq!(
-            bracketed_paste("one\r\ntwo\nthree".into(), TermMode::empty()),
+            bracketed_paste("one\r\ntwo\nthree", TermMode::empty()),
             b"one\rtwo\rthree"
         );
     }
@@ -9219,6 +9477,8 @@ mod tests {
                 title: String::new(),
                 custom_title: false,
                 exited: false,
+                terminating: false,
+                pending_paste: None,
                 reconnecting: false,
                 scroll_accumulator: 0.0,
                 panel_width: 320.0,
@@ -9360,6 +9620,8 @@ mod tests {
                 title: String::new(),
                 custom_title: false,
                 exited: false,
+                terminating: false,
+                pending_paste: None,
                 reconnecting: false,
                 scroll_accumulator: 0.0,
                 panel_width: 320.0,
@@ -10330,6 +10592,7 @@ mod tests {
         let open_colors_srv = recorded_open_colors.clone();
         let attach_colors_srv = recorded_attach_colors.clone();
         let set_colors_srv = recorded_set_colors.clone();
+        let (allow_attach, attach_gate) = crossbeam_channel::bounded::<()>(1);
         let writes_srv = recorded_writes.clone();
         let server = std::thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
@@ -10341,6 +10604,7 @@ mod tests {
                         let attach_colors_srv = attach_colors_srv.clone();
                         let set_colors_srv = set_colors_srv.clone();
                         let writes_srv = writes_srv.clone();
+                        let attach_gate = attach_gate.clone();
                         let stop_conn = stop_server.clone();
                         workers.push(std::thread::spawn(move || {
                             let _ = stream.set_nonblocking(false);
@@ -10374,6 +10638,7 @@ mod tests {
                                             }
                                             waku_client::Command::AttachTerminal { colors, .. } => {
                                                 attach_colors_srv.lock().push(colors);
+                                                attach_gate.recv_timeout(Duration::from_secs(10)).unwrap();
                                                 waku_protocol::ResponseOutcome::Ok {
                                                     payload: waku_protocol::ResponsePayload::TerminalOutput {
                                                         snapshot: waku_protocol::TerminalOutput {
@@ -10537,6 +10802,15 @@ mod tests {
                 "AttachTerminal was not sent after reconnect"
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!remote.write(b"not attached".to_vec()));
+        allow_attach.send(()).unwrap();
+        while remote.input_client().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "attachment did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
             recorded_attach_colors.lock().as_slice(),

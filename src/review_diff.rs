@@ -131,6 +131,27 @@ pub struct GapExpansion {
 }
 
 impl Snapshot {
+    /// Expanding context changes visible row indices but not the Git review.
+    pub(crate) fn same_review(&self, other: &Self) -> bool {
+        fn unfolded(snapshot: &Snapshot) -> impl Iterator<Item = &Line> {
+            snapshot.lines.iter().flat_map(|row| match &row.kind {
+                LineKind::Gap(gap) if gap.is_expandable() => gap.hidden.as_slice(),
+                _ => std::slice::from_ref(row),
+            })
+        }
+        self.source == other.source
+            && self.discard_range == other.discard_range
+            && self.truncated == other.truncated
+            && self.files.len() == other.files.len()
+            && self.files.iter().zip(&other.files).all(|(a, b)| {
+                a.path == b.path
+                    && a.status == b.status
+                    && a.additions == b.additions
+                    && a.deletions == b.deletions
+            })
+            && unfolded(self).eq(unfolded(other))
+    }
+
     /// Return the file header at or before `line_index` and the header after
     /// it. Header indices are cached when the snapshot is parsed so a scroll
     /// frame only performs a binary search rather than scanning the diff.
@@ -1026,6 +1047,7 @@ index 1111111..2222222 100644
             &patch,
             true,
         );
+        let collapsed = snapshot.clone();
         let second_header = snapshot.files[1].diff_line.unwrap();
         assert_eq!(
             snapshot.file_headers_around(0),
@@ -1045,6 +1067,9 @@ index 1111111..2222222 100644
             .expand_gap(gap_index, ExpansionDirection::All)
             .unwrap();
         let shifted_second_header = second_header + expansion.replacement_count - 1;
+        assert!(snapshot.same_review(&collapsed));
+        snapshot.lines[shifted_second_header + 1].content.push('!');
+        assert!(!snapshot.same_review(&collapsed));
         assert_eq!(snapshot.files[1].diff_line, Some(shifted_second_header));
         assert_eq!(
             snapshot.file_headers_around(shifted_second_header - 1),

@@ -803,7 +803,43 @@ files.could_not_save_read_only:
 files.could_not_save:
   en: "Could not save %{path}: %{error}"
 files.save_conflict:
-  en: "%{path} changed on disk since it was opened. Save again to overwrite it."
+  en: "%{path} changed on disk. Review the changes before saving."
+files.review_conflict:
+  en: "File changed on disk · Compare and resolve…"
+files.conflict_detail:
+  en: "First difference at line %{line}\nYour edit: %{mine}\nOn disk: %{disk}\n\nReload discards your edits. Overwrite replaces the version shown."
+files.keep_editing:
+  en: "Keep editing"
+files.discard_reload:
+  en: "Discard edits and reload"
+files.confirm_overwrite:
+  en: "Overwrite disk version"
+files.pin_tab:
+  en: "Pin preview"
+files.unpin_tab:
+  en: "Unpin preview"
+files.reference:
+  en: "Reference"
+files.copy_reference:
+  en: "Copy reference"
+files.reference_copied:
+  en: "Reference copied"
+files.reference_to:
+  en: "Insert into %{target}"
+files.reference_target_gone:
+  en: "The target terminal is no longer available in this workspace."
+files.reference_side:
+  en: "Side"
+terminal.reconnecting_input_paused:
+  en: "Reconnecting. Input paused."
+terminal.input_not_sent:
+  en: "Input was not sent. Try again after reconnecting."
+terminal.paste_pending:
+  en: "Paste incomplete. Retry from the terminal menu after reconnecting."
+terminal.retry_paste:
+  en: "Retry last paste"
+terminal.reference_copied:
+  en: "Cannot insert safely. Reference copied to the clipboard."
 files.download:
   en: Download…
 files.download_to:

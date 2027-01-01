@@ -327,6 +327,7 @@ impl Waku {
                     }
                 }))
         } else {
+            let attention_count = self.project_attention_count(project_id, cx);
             let menu_handle = self.menu_handle(
                 SharedString::from(format!("sidebar-project-menu-{project_id}")),
                 cx,
@@ -413,6 +414,23 @@ impl Waku {
                         })
                         .child(SharedString::from(project_title.clone())),
                 )
+                .when(attention_count > 0, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "project-attention-{project_id}"
+                            )))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .text_size(sp(12.0))
+                            .text_color(theme.text)
+                            .child(icon("icons/terminal-square.svg", 12.0, theme.warning))
+                            .child(attention_count.to_string())
+                            .tooltip(Tooltip::text(tr_cow!("terminal.needs_attention"))),
+                    )
+                })
                 .child(menu)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_project(project_id, cx);
