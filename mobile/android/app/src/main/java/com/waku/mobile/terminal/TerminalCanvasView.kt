@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.res.ResourcesCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.termux.terminal.KeyHandler
 import com.termux.terminal.TerminalEmulator
 import com.termux.view.TerminalRenderer
@@ -199,20 +200,26 @@ internal class DirectPtyInputSinkView(
 internal class RemoteTerminalCanvas(context: Context) : View(context) {
     private val monoTypeface: Typeface = loadTerminalTypeface(context)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = monoTypeface }
+    private val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = monoTypeface }
     private val horizontalPadPx = dpToPx(context, 8f)
     private val topPadPx = dpToPx(context, 4f)
     private var renderer: TerminalRenderer? = null
     private var emulator: TerminalEmulator? = null
     private var lastRevision = -1L
-    private var lastGrid: Triple<Int, Int, Boolean>? = null
+    private var lastColumns = 0
+    private var lastRows = 0
+    private var lastAlternate = false
     private var cellWidth = 1f
     private var lineHeight = 1
     private var inset = 0
     private var xOffset = 0f
+    private var panned = false
     private var manualRowsBack: Float? = null
     private var lastReportedScrolledBack = false
     private var fit = false
     private var fontSp = 0
+    private var baseFontPx = 0
+    private var renderedPx = 0
     private var accumulatedScale = 1f
     private var selectionStart: Point? = null
     private var selectionEnd: Point? = null
@@ -255,7 +262,12 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             if (scale.isInProgress || e2.pointerCount > 1) return true
             if (abs(dx) > abs(dy)) {
-                xOffset = (xOffset + dx).coerceIn(0f, maxX())
+                val next = (xOffset + dx).coerceIn(0f, maxX())
+                if (next != xOffset) {
+                    xOffset = next
+                    panned = true
+                    notifyScrollState()
+                }
                 invalidate()
             } else {
                 scrollRows(e2, dy / lineHeight)
@@ -275,11 +287,15 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
 
     fun scrollToBottom() {
         manualRowsBack = null
-        notifyScrollState(false)
+        panned = false
+        xOffset = 0f
+        emulator?.let { followCursor(it) }
+        notifyScrollState()
         invalidate()
     }
 
-    private fun notifyScrollState(scrolledBack: Boolean) {
+    private fun notifyScrollState() {
+        val scrolledBack = panned || manualRowsBack != null
         if (lastReportedScrolledBack != scrolledBack) {
             lastReportedScrolledBack = scrolledBack
             onScrolledBackChanged(scrolledBack)
@@ -308,8 +324,8 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
             }
         } else {
             val next = (rowsBack(term) - delta).coerceIn(0f, (overflow + term.screen.activeTranscriptRows).toFloat())
-            manualRowsBack = next.takeUnless { it == 0f && term.cursorRow == term.mRows - 1 }
-            notifyScrollState((manualRowsBack ?: 0f) > 1.5f)
+            manualRowsBack = next.takeUnless { it == 0f && defaultRowsBack(term) == 0 }
+            notifyScrollState()
             invalidate()
         }
     }
@@ -390,45 +406,107 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
 
     private fun reversed(a: Point, b: Point) = a.y > b.y || (a.y == b.y && a.x > b.x)
     private fun contentWidth() = (width - 2 * horizontalPadPx).coerceAtLeast(1)
-    private fun maxX() = if (fit) 0f else ((emulator?.mColumns ?: 0) * cellWidth - contentWidth()).coerceAtLeast(0f)
+    // Until the host acknowledges a fit request, the desktop grid can still be wider.
+    private fun maxX() = ((emulator?.mColumns ?: 0) * cellWidth - contentWidth()).coerceAtLeast(0f)
     private fun overflowRows(term: TerminalEmulator) =
         (term.mRows - ((height - topPadPx - inset) / lineHeight).coerceAtLeast(1)).coerceAtLeast(0)
 
-    // A fresh desktop shell can have many blank rows below its prompt.
-    private fun rowsBack(term: TerminalEmulator): Float = manualRowsBack
-        ?: (term.mRows - 1 - term.cursorRow).coerceIn(0, overflowRows(term)).toFloat()
+    // Keep the prompt and up to two lines of TUI footer above the keyboard.
+    private fun defaultRowsBack(term: TerminalEmulator): Int {
+        val overflow = overflowRows(term)
+        val below = minOf(2, (term.mRows - overflow) / 4)
+        return (term.mRows - 1 - term.cursorRow - below).coerceIn(0, overflow)
+    }
+
+    private fun rowsBack(term: TerminalEmulator) = manualRowsBack ?: defaultRowsBack(term).toFloat()
+
+    private fun followCursor(term: TerminalEmulator) {
+        val limit = maxX()
+        xOffset = xOffset.coerceAtMost(limit)
+        if (limit == 0f) panned = false
+        if (limit == 0f || panned || manualRowsBack != null || selectionStart != null ||
+            !term.shouldCursorBeVisible()
+        ) return
+        val left = term.cursorCol * cellWidth
+        val right = left + cellWidth
+        val margin = minOf(cellWidth * 2, contentWidth() / 4f)
+        xOffset = when {
+            left < xOffset -> (left - margin).coerceAtLeast(0f)
+            right > xOffset + contentWidth() -> (right - contentWidth() + margin).coerceAtMost(limit)
+            else -> xOffset
+        }
+    }
 
     private fun topRow(term: TerminalEmulator) =
         (overflowRows(term) - rowsBack(term).toInt()).coerceAtLeast(-term.screen.activeTranscriptRows)
 
+    internal fun currentRenderedFontPx(): Int = renderedPx
+
+    private fun computeEffectiveFontPx(basePx: Int, mobileFit: Boolean, cols: Int): Int {
+        if (mobileFit || cols <= 0 || width <= 2 * horizontalPadPx) return basePx
+        val availWidth = contentWidth().toFloat()
+        measurePaint.textSize = basePx.toFloat()
+        val baseCellWidth = measurePaint.measureText("X").coerceAtLeast(1f)
+        val naturalWidth = cols * baseCellWidth
+        if (naturalWidth >= availWidth) return basePx
+
+        // In FOLLOW_DESKTOP mode, when a narrow desktop split pane leaves unused right margin,
+        // natively scale the font up (capped at 1.45x / MAX_FONT_SIZE_SP) so text fills the width crisply.
+        val maxPx = minOf(
+            spToPx(context, AppPreferences.MAX_FONT_SIZE_SP),
+            (basePx * 1.45f).toInt().coerceAtLeast(basePx),
+        )
+        var candidate = (basePx * (availWidth / naturalWidth)).toInt().coerceIn(basePx, maxPx)
+        while (candidate > basePx) {
+            measurePaint.textSize = candidate.toFloat()
+            if (cols * measurePaint.measureText("X") <= availWidth) break
+            candidate--
+        }
+        return candidate
+    }
+
+    private fun applyFontMetrics(sp: Int, targetPx: Int, mobileFit: Boolean) {
+        fontSp = sp
+        renderedPx = targetPx
+        paint.textSize = targetPx.toFloat()
+        cellWidth = paint.measureText("X").coerceAtLeast(1f)
+        lineHeight = ceil(paint.fontSpacing).toInt().coerceAtLeast(1)
+        inset = lineHeight + ceil(paint.ascent()).toInt()
+        renderer = TerminalRenderer(targetPx, monoTypeface)
+        fit = mobileFit
+    }
+
     fun update(term: TerminalEmulator, revision: Long, sp: Int, mobileFit: Boolean) {
-        val px = spToPx(context, sp)
-        val metricsChanged = fontSp != sp || paint.textSize != px.toFloat() || fit != mobileFit
+        // Streaming revisions don't change font metrics. Width changes are handled in onSizeChanged.
+        val basePx = spToPx(context, sp)
+        val targetPx = if (basePx != baseFontPx || mobileFit != fit || lastColumns != term.mColumns) {
+            baseFontPx = basePx
+            computeEffectiveFontPx(basePx, mobileFit, term.mColumns)
+        } else renderedPx
+        val metricsChanged = fontSp != sp || renderedPx != targetPx || fit != mobileFit
         if (metricsChanged) {
-            fontSp = sp
-            paint.textSize = px.toFloat()
-            cellWidth = paint.measureText("X").coerceAtLeast(1f)
-            lineHeight = ceil(paint.fontSpacing).toInt().coerceAtLeast(1)
-            inset = lineHeight + ceil(paint.ascent()).toInt()
-            renderer = TerminalRenderer(px, monoTypeface)
-            fit = mobileFit
+            applyFontMetrics(sp, targetPx, mobileFit)
             reportGrid()
         }
-        val grid = Triple(term.mColumns, term.mRows, term.isAlternateBufferActive)
-        val sameGrid = emulator === term && lastGrid == grid
-        if (emulator !== term) {
+        val sameGrid = emulator === term && lastColumns == term.mColumns &&
+            lastRows == term.mRows && lastAlternate == term.isAlternateBufferActive
+        if (!sameGrid) {
             emulator = term
+            lastColumns = term.mColumns
+            lastRows = term.mRows
+            lastAlternate = term.isAlternateBufferActive
             xOffset = 0f
+            panned = false
             manualRowsBack = null
-            notifyScrollState(false)
         }
-        lastGrid = grid
         if (!sameGrid || metricsChanged) endSelection()
         if (lastRevision != revision) {
             lastRevision = revision
             if (sameGrid) followContent(term, term.scrollCounter)
             term.clearScrollCounter()
         }
+        followCursor(term)
+        notifyScrollState()
         invalidate()
     }
 
@@ -440,7 +518,6 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
         // alternate screen has no history for a scrolled row to move into.
         if (back != null && back > 0f && !term.isAlternateBufferActive) {
             manualRowsBack = (back + scrolled).coerceAtMost((overflowRows(term) + history).toFloat())
-            notifyScrollState((manualRowsBack ?: 0f) > 1.5f)
         }
         val start = selectionStart ?: return
         val end = selectionEnd ?: return
@@ -454,7 +531,20 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
         clearSelection()
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = reportGrid()
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        val term = emulator
+        if (term != null && w != oldw && !fit) {
+            val targetPx = computeEffectiveFontPx(baseFontPx, false, term.mColumns)
+            if (targetPx != renderedPx) {
+                applyFontMetrics(fontSp, targetPx, false)
+                endSelection()
+                invalidate()
+            }
+        }
+        term?.let { followCursor(it) }
+        notifyScrollState()
+        reportGrid()
+    }
 
     private fun reportGrid() {
         if (fit && width > 2 * horizontalPadPx && height > topPadPx + inset) {
@@ -468,7 +558,6 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(RemoteTerminalBridge.TERMINAL_BG_ARGB)
         val term = emulator ?: return
-        xOffset = xOffset.coerceIn(0f, maxX())
         val top = topRow(term)
         canvas.save()
         canvas.translate(horizontalPadPx - xOffset, topPadPx - top.coerceAtLeast(0) * lineHeight.toFloat())
@@ -518,21 +607,22 @@ private class RemoteTerminalContainer(context: Context) : FrameLayout(context) {
 @Composable
 fun TerminalCanvasView(
     bridge: RemoteTerminalBridge,
-    revision: Long,
     baseFontSizeSp: Int,
     displayMode: TerminalDisplayMode,
     inputMode: TerminalInputMode,
     canWrite: Boolean,
     ctrlLatched: Boolean,
     altLatched: Boolean,
-    jumpToBottomToken: Int = 0,
     onConsumeLatchedModifiers: () -> Unit,
     onSendRawBytes: (ByteArray) -> Unit,
     onMobileFitGridChanged: (cols: Int, rows: Int) -> Unit,
     onFontSizeScaled: (Int) -> Unit,
-    onScrolledBackChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
+    jumpToBottomToken: Int = 0,
+    onScrolledBackChanged: (Boolean) -> Unit = {},
 ) {
+    // Subscribe in the view update so streaming output doesn't recompose the input dock.
+    val revision = bridge.revision.collectAsStateWithLifecycle()
     AndroidView(
         modifier = modifier,
         factory = { context -> RemoteTerminalContainer(context) },
@@ -564,7 +654,7 @@ fun TerminalCanvasView(
                 onGrid = onMobileFitGridChanged
                 onScaleFont = onFontSizeScaled
                 this.onScrolledBackChanged = onScrolledBackChanged
-                update(bridge.emulator, revision, baseFontSizeSp, displayMode == TerminalDisplayMode.MOBILE_FIT)
+                update(bridge.emulator, revision.value, baseFontSizeSp, displayMode == TerminalDisplayMode.MOBILE_FIT)
             }
         },
     )

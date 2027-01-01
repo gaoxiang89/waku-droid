@@ -131,7 +131,7 @@ internal class KittyKeyboardSanitizer {
 class RemoteTerminalBridge(
     initialCols: Int = DEFAULT_COLS,
     initialRows: Int = DEFAULT_ROWS,
-    private val onEmulatorReplyBytes: (ByteArray) -> Unit = {},
+    private val onMouseBytes: (ByteArray) -> Unit = {},
     private val onCopyToClipboard: (String) -> Unit = {},
 ) {
     private val sanitizer = KittyKeyboardSanitizer()
@@ -194,11 +194,15 @@ class RemoteTerminalBridge(
         }
     }
 
+    // The daemon's shadow terminal already answers device, mode and color queries.
+    // Termux also routes user mouse events through write(), so silence only the
+    // synchronous replies generated while consuming remote output (including replay).
+    private var parsingOutput = false
     private val terminalOutput = object : TerminalOutput() {
         override fun write(data: ByteArray, offset: Int, count: Int) {
-            if (count <= 0) return
+            if (parsingOutput || count <= 0) return
             val slice = data.copyOfRange(offset, (offset + count).coerceAtMost(data.size))
-            onEmulatorReplyBytes(slice)
+            onMouseBytes(slice)
         }
 
         override fun titleChanged(oldTitle: String?, newTitle: String?) = Unit
@@ -245,20 +249,25 @@ class RemoteTerminalBridge(
         } else if (emulator.mColumns != safeCols || emulator.mRows != safeRows) {
             emulator.resize(safeCols, safeRows)
         }
-        if (data.isNotEmpty()) {
-            val cleaned = sanitizer.filter(data)
-            if (cleaned.isNotEmpty()) emulator.append(cleaned, cleaned.size)
-        }
+        consumeOutput(data)
         syncDerivedState()
     }
 
     @MainThread
     fun appendOutput(data: ByteArray) {
-        if (data.isEmpty()) return
+        if (consumeOutput(data)) syncDerivedState()
+    }
+
+    private fun consumeOutput(data: ByteArray): Boolean {
         val cleaned = sanitizer.filter(data)
-        if (cleaned.isEmpty()) return
-        emulator.append(cleaned, cleaned.size)
-        syncDerivedState()
+        if (cleaned.isEmpty()) return false
+        parsingOutput = true
+        try {
+            emulator.append(cleaned, cleaned.size)
+        } finally {
+            parsingOutput = false
+        }
+        return true
     }
 
     @MainThread
@@ -312,7 +321,7 @@ class RemoteTerminalBridge(
             0xFFBB9AF7.toInt(), // 5 magenta
             0xFF7DCFFF.toInt(), // 6 cyan
             0xFFC0CAF5.toInt(), // 7 white
-            0xFF4F5B72.toInt(), // 8 bright black
+            0xFF8794AC.toInt(), // 8 bright black (secondary CLI text)
             0xFFFF899D.toInt(), // 9 bright red
             0xFFB9F27C.toInt(), // 10 bright green
             0xFFFFC777.toInt(), // 11 bright yellow

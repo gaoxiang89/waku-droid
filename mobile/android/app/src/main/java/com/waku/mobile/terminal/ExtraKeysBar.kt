@@ -1,15 +1,22 @@
 package com.waku.mobile.terminal
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -27,17 +34,33 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.waku.mobile.data.QuickActionMacro
@@ -60,7 +83,7 @@ internal fun arrowLeftBytes(cursorAppMode: Boolean): ByteArray =
 
 /**
  * Compact borderless quick-action strip shown above the unified Chat Composer.
- * Tuned for AI coding agents: 1-tap Enter / Allow / Reject / Mode toggle / Swipe D-Pad / Esc (^C) / Slash / Macros.
+ * Keeps slash, confirmation, navigation, interrupt, and raw Enter within thumb reach.
  */
 @Composable
 fun ComposerQuickActionsBar(
@@ -72,35 +95,34 @@ fun ComposerQuickActionsBar(
     onToggleSlashPalette: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val scrollState = rememberScrollState()
     Row(
         modifier = modifier
             .fillMaxWidth()
             .background(WakuStatusColors.TerminalChrome)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .horizontalScrollFade(scrollState, WakuStatusColors.TerminalChrome)
+            .horizontalScroll(scrollState)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TonalKeyCap(
-            label = "↵",
+            label = "/",
             enabled = enabled,
             tone = KeyTone.ACCENT,
-            minWidthDp = 36,
-            onTap = { onSendRaw(byteArrayOf('\r'.code.toByte())) },
+            onTap = onToggleSlashPalette,
         )
         TonalKeyCap(
-            label = "y",
-            secondaryHint = "允许",
+            label = "y↵",
+            secondaryHint = "yes↵",
             enabled = enabled,
             tone = KeyTone.POSITIVE,
-            minWidthDp = 38,
             onTap = { onSendRaw("y\r".toByteArray(StandardCharsets.UTF_8)) },
             onSwipeUp = { onSendRaw("yes\r".toByteArray(StandardCharsets.UTF_8)) },
         )
         TonalKeyCap(
-            label = "n",
+            label = "n↵",
             enabled = enabled,
-            minWidthDp = 34,
             onTap = { onSendRaw("n\r".toByteArray(StandardCharsets.UTF_8)) },
         )
         TonalKeyCap(
@@ -112,10 +134,8 @@ fun ComposerQuickActionsBar(
         )
         TonalKeyCap(
             label = "Esc",
-            secondaryHint = "^C",
             enabled = enabled,
             onTap = { onSendRaw(byteArrayOf(0x1B)) },
-            onSwipeUp = { onSendRaw(byteArrayOf(0x03)) },
         )
         ThumbDpadCap(
             enabled = enabled,
@@ -129,11 +149,10 @@ fun ComposerQuickActionsBar(
             onTap = { onSendRaw(byteArrayOf(0x03)) },
         )
         TonalKeyCap(
-            label = "/",
+            label = "↵",
             enabled = enabled,
             tone = KeyTone.ACCENT,
-            minWidthDp = 34,
-            onTap = onToggleSlashPalette,
+            onTap = { onSendRaw(byteArrayOf('\r'.code.toByte())) },
         )
         customMacros.forEach { macro ->
             TonalKeyCap(
@@ -172,23 +191,23 @@ fun DirectPtyExtraKeysBar(
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val scrollState = rememberScrollState()
         Row(
             modifier = Modifier
                 .weight(1f)
-                .horizontalScroll(rememberScrollState()),
+                .horizontalScrollFade(scrollState, WakuStatusColors.TerminalChrome)
+                .horizontalScroll(scrollState),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TonalKeyCap(
                 label = "Esc",
-                secondaryHint = "^C",
                 enabled = enabled,
                 onTap = { onSendRaw(byteArrayOf(0x1B)) },
-                onSwipeUp = { onSendRaw(byteArrayOf(0x03)) },
             )
             TonalKeyCap(
                 label = "Tab",
-                secondaryHint = "⇧",
+                secondaryHint = "⇧Tab",
                 enabled = enabled,
                 onTap = { onSendRaw(byteArrayOf('\t'.code.toByte())) },
                 onSwipeUp = { onSendRaw("\u001B[Z".toByteArray(StandardCharsets.UTF_8)) },
@@ -222,7 +241,7 @@ fun DirectPtyExtraKeysBar(
             )
             TonalIconKeyCap(
                 icon = Icons.Rounded.ContentPaste,
-                contentDescription = "Paste",
+                contentDescription = "粘贴",
                 enabled = enabled,
                 onTap = onPasteClipboard,
             )
@@ -230,7 +249,6 @@ fun DirectPtyExtraKeysBar(
                 label = "↵",
                 enabled = enabled,
                 tone = KeyTone.ACCENT,
-                minWidthDp = 36,
                 onTap = { onSendRaw(byteArrayOf('\r'.code.toByte())) },
             )
         }
@@ -238,7 +256,7 @@ fun DirectPtyExtraKeysBar(
         // Pinned 1-tap switch back to Chat Composer (no separate footer row needed)
         TonalIconKeyCap(
             icon = Icons.Outlined.ChatBubbleOutline,
-            contentDescription = "Switch to Chat Composer",
+            contentDescription = "切换到消息输入框",
             enabled = true,
             tone = KeyTone.ACCENT,
             onTap = onSwitchToComposer,
@@ -261,7 +279,6 @@ private fun TonalKeyCap(
     secondaryHint: String? = null,
     active: Boolean = false,
     tone: KeyTone = KeyTone.DEFAULT,
-    minWidthDp: Int = 40,
     onTap: () -> Unit,
     onSwipeUp: (() -> Unit)? = null,
 ) {
@@ -269,7 +286,10 @@ private fun TonalKeyCap(
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 22.dp.toPx() }
     var swipeTriggered by remember { mutableStateOf(false) }
-    var isPressed by remember { mutableStateOf(false) }
+    val latestSwipe by rememberUpdatedState(onSwipeUp)
+    val interactions = remember { MutableInteractionSource() }
+    val isPressed by interactions.collectIsPressedAsState()
+    val focused by interactions.collectIsFocusedAsState()
 
     val targetContainer = when {
         !enabled -> WakuStatusColors.TerminalChromeElevated.copy(alpha = 0.45f)
@@ -294,31 +314,27 @@ private fun TonalKeyCap(
         else -> WakuStatusColors.TerminalForeground
     }
 
-    Box(
+    Column(
         modifier = Modifier
-            .height(34.dp)
-            .widthIn(min = minWidthDp.dp)
+            .heightIn(min = 42.dp)
+            .widthIn(min = 44.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(containerColor)
-            .pointerInput(enabled, onTap, onSwipeUp) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        tryAwaitRelease()
-                        isPressed = false
-                    },
-                    onTap = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onTap()
-                    },
-                )
-            }
+            .then(if (focused) Modifier.border(2.dp, contentColor, RoundedCornerShape(8.dp)) else Modifier)
             .then(
                 if (enabled && onSwipeUp != null) {
-                    Modifier.pointerInput(onSwipeUp) {
+                    Modifier.semantics {
+                        customActions = listOf(CustomAccessibilityAction("上滑发送 $secondaryHint") {
+                            onSwipeUp()
+                            true
+                        })
+                    }.onPreviewKeyEvent {
+                        if (it.key != Key.Enter || !it.isShiftPressed) return@onPreviewKeyEvent false
+                        if (it.type == KeyEventType.KeyUp) onSwipeUp()
+                        true
+                    }.pointerInput(swipeThresholdPx) {
                         var totalDy = 0f
-                        detectDragGestures(
+                        detectVerticalDragGestures(
                             onDragStart = {
                                 totalDy = 0f
                                 swipeTriggered = false
@@ -326,17 +342,15 @@ private fun TonalKeyCap(
                             onDragEnd = {
                                 if (swipeTriggered) {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onSwipeUp()
+                                    latestSwipe?.invoke()
                                 }
                                 swipeTriggered = false
                             },
                             onDragCancel = { swipeTriggered = false },
-                            onDrag = { change, dragAmount ->
+                            onVerticalDrag = { change, dragAmount ->
                                 change.consume()
-                                totalDy += dragAmount.y
-                                if (totalDy <= -swipeThresholdPx) {
-                                    swipeTriggered = true
-                                }
+                                totalDy += dragAmount
+                                swipeTriggered = totalDy <= -swipeThresholdPx
                             },
                         )
                     }
@@ -344,29 +358,38 @@ private fun TonalKeyCap(
                     Modifier
                 },
             )
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
+            .clickable(
+                interactionSource = interactions,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onTap()
+            }
+            .padding(horizontal = 7.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
+        if (secondaryHint != null && !active) {
+            Text(
+                text = "↑$secondaryHint",
+                color = contentColor.copy(alpha = 0.78f),
+                fontFamily = WakuMonoFontFamily,
+                fontSize = 9.sp,
+                lineHeight = 11.sp,
+                maxLines = 1,
+            )
+        }
         Text(
             text = label,
             color = contentColor,
             fontFamily = WakuMonoFontFamily,
-            fontSize = 12.sp,
+            fontSize = 13.sp,
+            lineHeight = 16.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
         )
-        if (secondaryHint != null && !active) {
-            Text(
-                text = secondaryHint,
-                color = contentColor.copy(alpha = 0.45f),
-                fontFamily = WakuMonoFontFamily,
-                fontSize = 7.sp,
-                lineHeight = 8.sp,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 2.dp),
-            )
-        }
     }
 }
 
@@ -397,7 +420,7 @@ private fun TonalIconKeyCap(
         enabled = enabled,
         shape = RoundedCornerShape(8.dp),
         color = containerColor,
-        modifier = Modifier.size(width = 36.dp, height = 34.dp),
+        modifier = Modifier.size(width = 44.dp, height = 42.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -425,6 +448,9 @@ private fun ThumbDpadCap(
     val density = LocalDensity.current
     val stepPx = with(density) { 18.dp.toPx() }
     var activeDir by remember { mutableStateOf<String?>(null) }
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusedAsState()
+    val send by rememberUpdatedState(onSendRaw)
 
     val bg by animateColorAsState(
         targetValue = when {
@@ -442,18 +468,30 @@ private fun ThumbDpadCap(
 
     Box(
         modifier = Modifier
-            .height(34.dp)
-            .widthIn(min = 42.dp)
+            .heightIn(min = 42.dp)
+            .widthIn(min = 44.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
-            .pointerInput(enabled, cursorAppMode) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onTap = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSendRaw(arrowUpBytes(cursorAppMode))
-                    },
-                )
+            .then(if (focused) Modifier.border(2.dp, fg, RoundedCornerShape(8.dp)) else Modifier)
+            .onPreviewKeyEvent {
+                if (!enabled || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                send(when (it.key) {
+                    Key.DirectionUp -> arrowUpBytes(cursorAppMode)
+                    Key.DirectionDown -> arrowDownBytes(cursorAppMode)
+                    Key.DirectionLeft -> arrowLeftBytes(cursorAppMode)
+                    Key.DirectionRight -> arrowRightBytes(cursorAppMode)
+                    else -> return@onPreviewKeyEvent false
+                })
+                true
+            }
+            .clickable(
+                interactionSource = interactions,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                send(arrowUpBytes(cursorAppMode))
             }
             .pointerInput(enabled, cursorAppMode) {
                 if (!enabled) return@pointerInput
@@ -474,20 +512,20 @@ private fun ThumbDpadCap(
                             if (abs(accX) > abs(accY)) {
                                 if (accX > 0) {
                                     activeDir = "→"
-                                    onSendRaw(arrowRightBytes(cursorAppMode))
+                                    send(arrowRightBytes(cursorAppMode))
                                 } else {
                                     activeDir = "←"
-                                    onSendRaw(arrowLeftBytes(cursorAppMode))
+                                    send(arrowLeftBytes(cursorAppMode))
                                 }
                                 accX = 0f
                                 accY = 0f
                             } else {
                                 if (accY > 0) {
                                     activeDir = "↓"
-                                    onSendRaw(arrowDownBytes(cursorAppMode))
+                                    send(arrowDownBytes(cursorAppMode))
                                 } else {
                                     activeDir = "↑"
-                                    onSendRaw(arrowUpBytes(cursorAppMode))
+                                    send(arrowUpBytes(cursorAppMode))
                                 }
                                 accX = 0f
                                 accY = 0f
@@ -511,10 +549,28 @@ private fun ThumbDpadCap(
         } else {
             Icon(
                 imageVector = Icons.Rounded.OpenWith,
-                contentDescription = "Arrow pad (tap Up, drag any direction)",
+                contentDescription = "方向键，点按向上，滑动选择方向",
                 tint = fg,
                 modifier = Modifier.size(16.dp),
             )
         }
+    }
+}
+
+private fun Modifier.horizontalScrollFade(
+    scrollState: ScrollState,
+    edgeColor: Color,
+    fadeWidthDp: Dp = 20.dp,
+): Modifier = drawWithCache {
+    val fadePx = fadeWidthDp.toPx().coerceAtMost(size.width / 3f)
+    val edgeSize = Size(fadePx, size.height)
+    val right = Offset(size.width - fadePx, 0f)
+    val leftFade = Brush.horizontalGradient(listOf(edgeColor, Color.Transparent), 0f, fadePx)
+    val rightFade = Brush.horizontalGradient(listOf(Color.Transparent, edgeColor), right.x, size.width)
+    onDrawWithContent {
+        drawContent()
+        if (fadePx <= 0f) return@onDrawWithContent
+        if (scrollState.canScrollBackward) drawRect(leftFade, Offset.Zero, edgeSize)
+        if (scrollState.canScrollForward) drawRect(rightFade, right, edgeSize)
     }
 }

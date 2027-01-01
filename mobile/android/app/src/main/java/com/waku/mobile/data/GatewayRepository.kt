@@ -49,6 +49,7 @@ data class ActiveTerminalState(
     val controlledBy: MobileResizeController = MobileResizeController.UNCONTROLLED,
     val displayMode: TerminalDisplayMode = TerminalDisplayMode.FOLLOW_DESKTOP,
     val beforeFit: Pair<Int, Int>? = null,
+    val automaticFit: Boolean = false,
     val inputMode: TerminalInputMode = TerminalInputMode.COMPOSER,
     val attaching: Boolean = true,
     val uploadingAttachment: Boolean = false,
@@ -58,10 +59,31 @@ data class ActiveTerminalState(
     fun matches(host: String, session: String, runtime: String) =
         hostId == host && sessionId == session && runtimeId == runtime
 
-    fun withDisplayMode(mode: TerminalDisplayMode) = copy(
+    fun withDisplayMode(mode: TerminalDisplayMode, automatic: Boolean = false) = copy(
         displayMode = mode,
         beforeFit = if (mode == TerminalDisplayMode.MOBILE_FIT) beforeFit ?: (cols to rows) else null,
+        automaticFit = mode == TerminalDisplayMode.MOBILE_FIT && automatic,
     )
+
+    fun withSnapshot(snapshot: MobileTerminalSnapshot, readOnly: Boolean): ActiveTerminalState {
+        val next = copy(
+            cols = snapshot.cols.toInt(),
+            rows = snapshot.rows.toInt(),
+            exited = snapshot.exited,
+            controlledBy = snapshot.controlledBy,
+            attaching = false,
+        )
+        return when {
+            // Choose a default only on first attach. Resuming must respect the user's mode.
+            attaching && !readOnly && !next.exited && next.controlledBy == MobileResizeController.UNCONTROLLED ->
+                next.withDisplayMode(TerminalDisplayMode.MOBILE_FIT, automatic = true)
+            displayMode == TerminalDisplayMode.MOBILE_FIT &&
+                (readOnly || next.exited || next.controlledBy == MobileResizeController.REMOTE_DESKTOP ||
+                    (automaticFit && next.controlledBy == MobileResizeController.DESKTOP)) ->
+                next.withDisplayMode(TerminalDisplayMode.FOLLOW_DESKTOP)
+            else -> next
+        }
+    }
 }
 
 data class AttentionNotificationEvent(
@@ -139,13 +161,14 @@ class GatewayRepository(
     val toastMessages: SharedFlow<String> = _toastMessages.asSharedFlow()
 
     val terminalBridge: RemoteTerminalBridge = RemoteTerminalBridge(
-        onEmulatorReplyBytes = { replyBytes ->
-            // Only forward emulator replies (e.g. DSR/DA) when online and writable
+        onMouseBytes = { bytes ->
             val active = _activeTerminal.value ?: return@RemoteTerminalBridge
             val current = client ?: return@RemoteTerminalBridge
-            if (!isReadOnlyDevice() && _connectionState.value is ConnectionState.Online && !active.exited) {
+            if (!isReadOnlyDevice() && _connectionState.value is ConnectionState.Online &&
+                !active.attaching && !active.exited
+            ) {
                 scope.launch(Dispatchers.Main.immediate) {
-                    terminalInput.write(current, active.hostId, active.sessionId, active.runtimeId, replyBytes)
+                    terminalInput.write(current, active.hostId, active.sessionId, active.runtimeId, bytes)
                 }
             }
         },
@@ -421,7 +444,7 @@ class GatewayRepository(
         if (mode != TerminalDisplayMode.MOBILE_FIT) {
             active.beforeFit?.let { (cols, rows) ->
                 scope.launch(Dispatchers.Main.immediate) {
-                    resizeActiveTerminal(cols, rows, takeover = false)
+                    resizeActiveTerminal(cols, rows, fit = false)
                 }
             }
         }
@@ -491,7 +514,7 @@ class GatewayRepository(
     suspend fun resizeActiveTerminal(
         cols: Int,
         rows: Int,
-        takeover: Boolean,
+        fit: Boolean,
     ): Result<Unit> {
         val active = _activeTerminal.value
             ?: return Result.failure(IllegalStateException("No active terminal"))
@@ -510,7 +533,7 @@ class GatewayRepository(
                 val latest = _activeTerminal.value
                 if (current !== client || latest?.matches(active.hostId, active.sessionId, active.runtimeId) != true ||
                     latest.exited || latest.controlledBy == MobileResizeController.REMOTE_DESKTOP ||
-                    takeover != (latest.displayMode == TerminalDisplayMode.MOBILE_FIT)
+                    fit != (latest.displayMode == TerminalDisplayMode.MOBILE_FIT)
                 ) return@withContext
                 // An Ack may mean the desktop retained control. Only the subsequent
                 // TerminalResized event describes the accepted dimensions.
@@ -518,9 +541,10 @@ class GatewayRepository(
                     active.hostId,
                     active.sessionId,
                     active.runtimeId,
-                    cols.coerceIn(2, if (takeover) RemoteTerminalBridge.MAX_COLS else 4000).toUShort(),
-                    rows.coerceIn(1, if (takeover) RemoteTerminalBridge.MAX_ROWS else 2000).toUShort(),
-                    takeover,
+                    cols.coerceIn(2, if (fit) RemoteTerminalBridge.MAX_COLS else 4000).toUShort(),
+                    rows.coerceIn(1, if (fit) RemoteTerminalBridge.MAX_ROWS else 2000).toUShort(),
+                    // A desktop may have started viewing since the snapshot.
+                    takeover = fit && !latest.automaticFit,
                 )
             }
         }.onFailure { err ->
@@ -716,12 +740,12 @@ class GatewayRepository(
             terminalBridge.resize(intCols, intRows)
             _activeTerminal.update { current ->
                 if (current != null && current.hostId == hostId && current.sessionId == sessionId) {
-                    current.copy(
-                        cols = intCols,
-                        rows = intRows,
-                        controlledBy = controlledBy,
-                        beforeFit = if (controlledBy == MobileResizeController.MOBILE) current.beforeFit else null,
-                    )
+                    val resized = current.copy(cols = intCols, rows = intRows, controlledBy = controlledBy)
+                    if (controlledBy != MobileResizeController.MOBILE &&
+                        current.displayMode == TerminalDisplayMode.MOBILE_FIT
+                    ) {
+                        resized.withDisplayMode(TerminalDisplayMode.FOLLOW_DESKTOP)
+                    } else resized
                 } else {
                     current
                 }
@@ -756,13 +780,7 @@ class GatewayRepository(
         val cols = snapshot.cols.toInt()
         val rows = snapshot.rows.toInt()
         terminalBridge.applySnapshot(snapshot.reset, cols, rows, snapshot.data)
-        _activeTerminal.value = active.copy(
-            cols = cols,
-            rows = rows,
-            exited = snapshot.exited,
-            controlledBy = snapshot.controlledBy,
-            attaching = false,
-        )
+        _activeTerminal.value = active.withSnapshot(snapshot, isReadOnlyDevice())
     }
 
     private fun upsertSessionSummary(session: MobileSessionSummary) {

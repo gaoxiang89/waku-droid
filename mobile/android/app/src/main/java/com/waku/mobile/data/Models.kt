@@ -15,9 +15,9 @@ enum class AppThemeMode(val storageValue: String, val displayLabel: String) {
 }
 
 enum class TerminalDisplayMode(val label: String, val shortLabel: String) {
-    FOLLOW_DESKTOP("Follow Desktop", "Desktop"),
-    MOBILE_FIT("Mobile Fit", "Fit"),
-    TEXT_READER("Text Reader", "Reader"),
+    FOLLOW_DESKTOP("跟随桌面", "桌面"),
+    MOBILE_FIT("适配手机", "适配"),
+    TEXT_READER("纯文本阅读", "文本"),
 }
 
 enum class TerminalInputMode(val label: String) {

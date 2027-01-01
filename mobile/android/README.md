@@ -12,8 +12,16 @@ Focused Android native client for remote CLI conversations (Claude Code, Codex, 
 ## Screens
 
 1. **CLI Conversations (`SessionsScreen`)**: Connection status bar, host filter pills (`All`, `Local`, `WSL`, `SSH`), pinned **Needs Attention** cards, flat `Host -> Project` session cards (`Tab 1 · 1/2` badges, status dots, last output preview, exit code chip), and `+` FAB to open a new CLI terminal in a registered project.
-2. **CLI Terminal (`TerminalScreen`)**: Sibling-pane switcher pills, three display modes (**Follow Desktop**, **Mobile Fit**, **Text Reader**), a sessionless terminal canvas with a reconnect banner, **Native Chat Composer** (CJK IME / voice input, bracketed paste, camera or gallery images, quick actions), **Direct PTY Keyboard Mode** + Extra Keys, and read-only device enforcement.
+2. **CLI Terminal (`TerminalScreen`)**: Tap the title to switch sessions or swipe it to move between sibling panes. Use the native composer for CJK input, voice input and attachments, or switch to the direct PTY keyboard. Swipe up on a marked key or press Shift+Enter while it has focus to send its alternate action.
 3. **Connections & Settings (`SettingsScreen`)**: Multi-PC gateway switcher, QR / manual pairing (`narel-pair://v1`), saved/connected host status with remote Reconnect, font size, theme, keep-screen-on, biometric unlock, background monitor service toggle, and custom quick-action macros.
+
+### Terminal display modes
+
+- **Mobile Fit (适配)** adjusts the remote grid after the keyboard, font size or window changes settle. A writable, running session starts in this mode if the gateway reports no size controller. Automatic fitting yields to the desktop. Choosing Fit explicitly can take over sizing unless a remote desktop has locked it.
+- **Follow Desktop (桌面)** keeps the desktop grid. Narrow panes use larger text and wide panes follow the cursor. Pan to inspect another part of the terminal, then tap **回到光标** to resume following.
+- **Text Reader (文本)** shows a selectable transcript with copy actions.
+
+The host daemon handles terminal device and color queries. Android renders the stream and suppresses Termux's automatic replies during both replay and live output. User mouse reports still travel through the terminal input queue.
 
 ## Prerequisites
 

@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -98,6 +99,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -174,19 +177,15 @@ fun TerminalScreen(
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
 
     val bridge = viewModel.terminalBridge
-    val terminalRevision by bridge.revision.collectAsStateWithLifecycle()
     val cursorAppMode by bridge.cursorKeysAppMode.collectAsStateWithLifecycle()
 
     var showMoreMenu by remember { mutableStateOf(false) }
     var showModeMenu by remember { mutableStateOf(false) }
     var showSessionSheet by remember { mutableStateOf(false) }
     var showCloseConfirmDialog by remember { mutableStateOf(false) }
-    var showSlashPalette by remember { mutableStateOf(false) }
     var zenMode by rememberSaveable { mutableStateOf(false) }
     var ctrlLatched by remember { mutableStateOf(false) }
     var altLatched by remember { mutableStateOf(false) }
-    var lastRequestedFitGrid by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var isScrolledBack by remember { mutableStateOf(false) }
     var jumpToBottomToken by remember { mutableIntStateOf(0) }
     var zoomHudVisible by remember { mutableStateOf(false) }
     var zoomHudTick by remember { mutableIntStateOf(0) }
@@ -211,7 +210,6 @@ fun TerminalScreen(
     val isHostConnected = hosts.any { it.id == hostId && it.state == MobileHostConnectionState.CONNECTED }
     LaunchedEffect(hostId, sessionId, runtimeId, isOnline, isHostConnected) {
         if (!isOnline || activeTerminal != null) return@LaunchedEffect
-        lastRequestedFitGrid = null
         viewModel.attachToSession(hostId, sessionId, runtimeId)
     }
 
@@ -240,12 +238,24 @@ fun TerminalScreen(
     val controlledBy = activeTerminal?.controlledBy ?: MobileResizeController.UNCONTROLLED
     val isRemoteDesktopLocked = controlledBy == MobileResizeController.REMOTE_DESKTOP
     val displayMode = activeTerminal?.displayMode ?: TerminalDisplayMode.FOLLOW_DESKTOP
+    var isScrolledBack by remember(hostId, sessionId, runtimeId, displayMode == TerminalDisplayMode.TEXT_READER) {
+        mutableStateOf(false)
+    }
     val inputMode = if (isReadOnly) {
         TerminalInputMode.COMPOSER
     } else {
         activeTerminal?.inputMode ?: TerminalInputMode.COMPOSER
     }
     val canWrite = !isReadOnly && isOnline && !isExited && activeTerminal?.attaching == false
+    val canFit = canWrite && !isRemoteDesktopLocked && displayMode == TerminalDisplayMode.MOBILE_FIT
+    var fitGrid by remember(hostId, sessionId, runtimeId, displayMode) { mutableStateOf<Pair<Int, Int>?>(null) }
+    LaunchedEffect(hostId, sessionId, runtimeId, canFit, fitGrid) {
+        val (cols, rows) = fitGrid ?: return@LaunchedEffect
+        if (!canFit || (activeTerminal?.cols == cols && activeTerminal.rows == rows)) return@LaunchedEffect
+        // IME animations, multiline drafts and pinch gestures produce intermediate grids.
+        delay(150)
+        viewModel.requestMobileFitResize(cols, rows)
+    }
 
     val hostName = hostSummary?.name ?: hostId
     val displayMeta = remember(currentSession) { resolveSessionDisplayMeta(currentSession) }
@@ -259,13 +269,13 @@ fun TerminalScreen(
 
     val draftKey = sessionKey(hostId, sessionId)
     val draftText = composerDrafts[draftKey].orEmpty()
+    fun isSlashQuery(text: String) = text.length <= 16 && text.startsWith("/") && text.none(Char::isWhitespace)
+    var showSlashPalette by remember(draftKey) { mutableStateOf(isSlashQuery(draftText)) }
     val canSubmit = canWrite && draftText.isNotBlank() && activeTerminal?.uploadingAttachment != true
     var showAttachmentMenu by remember { mutableStateOf(false) }
     var pendingPhoto by rememberSaveable(hostId, sessionId) { mutableStateOf<String?>(null) }
 
-    val slashVisible = inputMode == TerminalInputMode.COMPOSER &&
-        canWrite &&
-        (showSlashPalette || (draftText.startsWith("/") && !draftText.contains(' ') && draftText.length <= 16))
+    val slashVisible = inputMode == TerminalInputMode.COMPOSER && canWrite && showSlashPalette
 
     fun photoUri(file: File) = FileProvider.getUriForFile(context, "${context.packageName}.photos", file)
     val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
@@ -337,7 +347,7 @@ fun TerminalScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -358,16 +368,22 @@ fun TerminalScreen(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable { showSessionSheet = true }
+                            .semantics {
+                                if (siblingSessions.size > 1 && currentSiblingIndex >= 0) {
+                                    stateDescription = "分屏 ${currentSiblingIndex + 1}，共 ${siblingSessions.size} 个"
+                                }
+                            }
+                            .clickable(onClickLabel = "切换会话") { showSessionSheet = true }
                             .pointerInput(siblingSessions, currentSiblingIndex) {
                                 if (siblingSessions.size <= 1) return@pointerInput
+                                val threshold = 36.dp.toPx()
                                 var dragTotal = 0f
                                 detectHorizontalDragGestures(
                                     onDragStart = { dragTotal = 0f },
                                     onDragEnd = {
-                                        if (dragTotal < -48f) {
+                                        if (dragTotal < -threshold) {
                                             stepSiblingPane(1)
-                                        } else if (dragTotal > 48f) {
+                                        } else if (dragTotal > threshold) {
                                             stepSiblingPane(-1)
                                         }
                                     },
@@ -406,21 +422,26 @@ fun TerminalScreen(
                             }
                         }
 
-                        val paneText = if (siblingSessions.size > 1 && currentSiblingIndex >= 0) {
-                            " · ${currentSiblingIndex + 1}/${siblingSessions.size}"
-                        } else {
-                            ""
-                        }
                         val processPrefix = displayMeta.processLabel?.let { "$it · " }.orEmpty()
                         val dimsText = activeTerminal?.let { " · ${it.cols}×${it.rows}" }.orEmpty()
-                        Text(
-                            text = "$processPrefix$hostName$paneText$dimsText",
-                            color = WakuStatusColors.TerminalMuted,
-                            fontSize = 11.sp,
-                            lineHeight = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "$processPrefix$hostName",
+                                modifier = Modifier.weight(1f, fill = false),
+                                color = WakuStatusColors.TerminalMuted,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = dimsText,
+                                color = WakuStatusColors.TerminalMuted,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                maxLines = 1,
+                            )
+                        }
                     }
 
                     // Compact 1-tap Display Mode pill (replaces entire 48dp DisplayModeStrip!)
@@ -474,7 +495,7 @@ fun TerminalScreen(
                         ) {
                             TerminalDisplayMode.entries.forEach { mode ->
                                 val isMobileFit = mode == TerminalDisplayMode.MOBILE_FIT
-                                val enabled = !isMobileFit || (!isRemoteDesktopLocked && !isReadOnly)
+                                val enabled = !isMobileFit || (!isRemoteDesktopLocked && canWrite)
                                 val icon = when (mode) {
                                     TerminalDisplayMode.FOLLOW_DESKTOP -> Icons.Rounded.DesktopWindows
                                     TerminalDisplayMode.MOBILE_FIT ->
@@ -499,9 +520,13 @@ fun TerminalScreen(
                                     text = {
                                         Column {
                                             Text(mode.label, style = MaterialTheme.typography.bodyMedium)
-                                            if (isMobileFit && isRemoteDesktopLocked) {
+                                            if (isMobileFit) {
                                                 Text(
-                                                    "桌面端正在锁定尺寸",
+                                                    when {
+                                                        isRemoteDesktopLocked -> "桌面端已锁定尺寸"
+                                                        isReadOnly -> "只读设备无法调整尺寸"
+                                                        else -> "随屏幕和键盘调整终端行列"
+                                                    },
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
@@ -510,7 +535,6 @@ fun TerminalScreen(
                                     },
                                     onClick = {
                                         showModeMenu = false
-                                        lastRequestedFitGrid = null
                                         viewModel.setDisplayMode(mode)
                                     },
                                 )
@@ -616,7 +640,7 @@ fun TerminalScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 3.dp),
+                            .padding(top = 1.dp, bottom = 5.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -732,7 +756,6 @@ fun TerminalScreen(
             } else {
                 TerminalCanvasView(
                     bridge = bridge,
-                    revision = terminalRevision,
                     baseFontSizeSp = preferences.fontSizeSp,
                     displayMode = displayMode,
                     inputMode = inputMode,
@@ -747,16 +770,7 @@ fun TerminalScreen(
                     onSendRawBytes = { bytes ->
                         viewModel.sendRawBytes(hostId, sessionId, runtimeId, bytes)
                     },
-                    onMobileFitGridChanged = { fitCols, fitRows ->
-                        if (!isReadOnly &&
-                            !isRemoteDesktopLocked &&
-                            displayMode == TerminalDisplayMode.MOBILE_FIT &&
-                            lastRequestedFitGrid != (fitCols to fitRows)
-                        ) {
-                            lastRequestedFitGrid = fitCols to fitRows
-                            viewModel.requestMobileFitResize(fitCols, fitRows)
-                        }
-                    },
+                    onMobileFitGridChanged = { cols, rows -> fitGrid = cols to rows },
                     onFontSizeScaled = { nextSp ->
                         viewModel.setFontSizeSp(nextSp)
                         zoomHudTick++
@@ -874,7 +888,7 @@ fun TerminalScreen(
                             modifier = Modifier.size(15.dp),
                         )
                         Text(
-                            text = "回到底部",
+                            text = "回到光标",
                             color = WakuStatusColors.TerminalForeground,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -892,12 +906,14 @@ fun TerminalScreen(
                 // Contextual Slash Command quick strip
                 AnimatedVisibility(visible = slashVisible) {
                     SlashCommandStrip(
-                        query = if (draftText.startsWith("/")) draftText else "",
+                        query = if (isSlashQuery(draftText)) draftText else "",
                         customSlashMacros = preferences.customMacros.filter { it.payload.trim().startsWith("/") },
                         onSelectCommand = { cmd ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             showSlashPalette = false
-                            viewModel.updateComposerDraft(hostId, sessionId, "")
+                            // Keep an unrelated draft intact. A partial slash command becomes
+                            // the submitted draft so an offline failure leaves it available.
+                            if (isSlashQuery(draftText)) viewModel.updateComposerDraft(hostId, sessionId, cmd)
                             viewModel.sendComposerMessage(
                                 hostId = hostId,
                                 sessionId = sessionId,
@@ -942,7 +958,7 @@ fun TerminalScreen(
                             enabled = canWrite && activeTerminal?.uploadingAttachment != true,
                             shape = CircleShape,
                             color = WakuStatusColors.TerminalChromeElevated,
-                            modifier = Modifier.size(38.dp),
+                            modifier = Modifier.size(44.dp),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 if (activeTerminal?.uploadingAttachment == true) {
@@ -992,37 +1008,45 @@ fun TerminalScreen(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(20.dp))
+                            .clip(RoundedCornerShape(22.dp))
                             .background(WakuStatusColors.TerminalChromeElevated)
-                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            .padding(end = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(modifier = Modifier.weight(1f)) {
-                            if (draftText.isEmpty()) {
-                                Text(
-                                    text = if (isExited) "会话已退出" else "输入指令或 / 命令…",
-                                    color = WakuStatusColors.TerminalMuted.copy(alpha = 0.65f),
-                                    fontSize = 14.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            BasicTextField(
-                                value = draftText,
-                                onValueChange = { next ->
-                                    viewModel.updateComposerDraft(hostId, sessionId, next)
-                                },
-                                enabled = !isExited,
-                                maxLines = 4,
-                                textStyle = TextStyle(
-                                    color = WakuStatusColors.TerminalForeground,
-                                    fontSize = 14.sp,
-                                    lineHeight = 20.sp,
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                        BasicTextField(
+                            value = draftText,
+                            onValueChange = { next ->
+                                showSlashPalette = isSlashQuery(next)
+                                viewModel.updateComposerDraft(hostId, sessionId, next)
+                            },
+                            enabled = !isExited,
+                            maxLines = 4,
+                            textStyle = TextStyle(
+                                color = WakuStatusColors.TerminalForeground,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                            ),
+                            cursorBrush = SolidColor(Color(0xFF93B8FF)),
+                            modifier = Modifier.weight(1f),
+                            decorationBox = { field ->
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                                        .padding(start = 14.dp, top = 10.dp, bottom = 10.dp),
+                                    contentAlignment = Alignment.CenterStart,
+                                ) {
+                                    if (draftText.isEmpty()) {
+                                        Text(
+                                            text = if (isExited) "会话已退出" else "输入指令或 / 命令…",
+                                            color = WakuStatusColors.TerminalMuted,
+                                            fontSize = 14.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    field()
+                                }
+                            },
+                        )
 
                         // Compact inline Direct PTY toggle inside input pill
                         IconButton(
@@ -1032,13 +1056,13 @@ fun TerminalScreen(
                                 viewModel.setInputMode(TerminalInputMode.DIRECT_PTY)
                             },
                             enabled = canWrite,
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier.size(44.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Keyboard,
                                 contentDescription = "切换到直连键盘",
                                 tint = WakuStatusColors.TerminalMuted,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
@@ -1074,7 +1098,7 @@ fun TerminalScreen(
                             hasText -> MaterialTheme.colorScheme.primary
                             else -> Color(0xFF1E2D4A)
                         },
-                        modifier = Modifier.size(38.dp),
+                        modifier = Modifier.size(44.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(

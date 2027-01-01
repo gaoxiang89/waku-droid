@@ -36,6 +36,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import uniffi.waku_mobile_core.MobileResizeController
+import uniffi.waku_mobile_core.MobileTerminalSnapshot
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -72,6 +74,70 @@ class TerminalTest {
         assertTrue("initial prompt is visible", hasText())
         bridge.appendOutput("\u001b[40;1Hlast row".toByteArray())
         assertTrue("last row is visible", hasText())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "xxhdpi")
+    fun fitGridTracksTheKeyboardAndLeavesDesktopSizingAlone() {
+        val bridge = RemoteTerminalBridge()
+        val view = RemoteTerminalCanvas(ApplicationProvider.getApplicationContext())
+        val grids = mutableListOf<Pair<Int, Int>>()
+        view.onGrid = { cols, rows -> grids.add(cols to rows) }
+        view.layout(0, 0, 1080, 1797)
+        view.update(bridge.emulator, bridge.revision.value, 11, true)
+        val full = grids.single()
+        view.layout(0, 0, 1080, 956)
+        assertEquals(full.first, grids.last().first)
+        assertTrue(grids.last().second < full.second)
+        assertTrue(full.first < 80)
+        view.update(bridge.emulator, bridge.revision.value, 11, false)
+        view.layout(0, 0, 1080, 1797)
+        assertEquals(2, grids.size)
+        assertEquals(80, bridge.emulator.mColumns)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun wideDesktopFollowsTheCursorButRespectsManualPanning() {
+        val writes = mutableListOf<String>()
+        val bridge = RemoteTerminalBridge(onMouseBytes = { writes.add(it.decodeToString()) })
+        val view = RemoteTerminalCanvas(ApplicationProvider.getApplicationContext())
+        view.layout(0, 0, 240, 480)
+        view.canWrite = true
+        var paused = false
+        view.onScrolledBackChanged = { paused = it }
+        fun output(text: String) {
+            bridge.appendOutput(text.toByteArray())
+            view.update(bridge.emulator, bridge.revision.value, 14, false)
+        }
+        fun gesture(vararg actions: Pair<Int, Float>) {
+            val now = SystemClock.uptimeMillis()
+            actions.forEachIndexed { i, (action, x) ->
+                val event = MotionEvent.obtain(now, now + i * 20L, action, x, 12f, 0)
+                view.onTouchEvent(event)
+                event.recycle()
+            }
+        }
+        fun leftColumn(): Int {
+            writes.clear()
+            gesture(MotionEvent.ACTION_DOWN to 8f, MotionEvent.ACTION_UP to 8f)
+            return writes.first().split(';')[1].toInt()
+        }
+        output("\u001b[?1000h\u001b[?1006h\u001b[1;80H")
+        val right = leftColumn()
+        assertTrue(right > 1)
+        gesture(MotionEvent.ACTION_DOWN to 20f, MotionEvent.ACTION_MOVE to 190f, MotionEvent.ACTION_UP to 190f)
+        assertTrue(paused)
+        val panned = leftColumn()
+        assertTrue(panned < right)
+        output("\u001b[1;79H")
+        assertEquals(panned, leftColumn())
+        view.scrollToBottom()
+        assertFalse(paused)
+        assertTrue(leftColumn() > panned)
+        output("\r")
+        assertEquals(1, leftColumn())
     }
 
     @Test
@@ -177,6 +243,30 @@ class TerminalTest {
     }
 
     @Test
+    fun onlyUncontrolledWritableSessionsStartInFitAndResumePreservesChoice() {
+        val attaching = ActiveTerminalState("local", "session", "runtime")
+        val snapshot = MobileTerminalSnapshot(
+            "local", "session", "runtime", 0uL, true, 80u, 24u, false,
+            MobileResizeController.UNCONTROLLED, byteArrayOf(),
+        )
+        val fit = attaching.withSnapshot(snapshot, readOnly = false)
+        assertEquals(TerminalDisplayMode.MOBILE_FIT, fit.displayMode)
+        assertTrue(fit.automaticFit)
+        assertEquals(80 to 24, fit.beforeFit)
+        val desktop = TerminalDisplayMode.FOLLOW_DESKTOP
+        assertEquals(desktop, attaching.withSnapshot(snapshot, readOnly = true).displayMode)
+        assertEquals(desktop, attaching.withSnapshot(snapshot.copy(exited = true), false).displayMode)
+        for (owner in MobileResizeController.entries.filter { it != MobileResizeController.UNCONTROLLED }) {
+            assertEquals(desktop, attaching.withSnapshot(snapshot.copy(controlledBy = owner), false).displayMode)
+        }
+        val locked = snapshot.copy(controlledBy = MobileResizeController.REMOTE_DESKTOP)
+        assertEquals(desktop, fit.withSnapshot(locked, false).displayMode)
+        val reader = fit.withDisplayMode(TerminalDisplayMode.TEXT_READER)
+        assertEquals(TerminalDisplayMode.TEXT_READER, reader.withSnapshot(snapshot, false).displayMode)
+        assertEquals(desktop, fit.withDisplayMode(desktop).withSnapshot(snapshot, false).displayMode)
+    }
+
+    @Test
     fun fitPreservesTheOriginalGridAcrossRepeatedMeasurements() {
         val active = ActiveTerminalState("local", "session", "runtime", cols = 132, rows = 38)
         val fit = active.withDisplayMode(TerminalDisplayMode.MOBILE_FIT)
@@ -190,6 +280,22 @@ class TerminalTest {
         assertEquals(1, imageSampleSize(2048, 1200))
         assertEquals(2, imageSampleSize(2049, 1080))
         assertEquals(8, imageSampleSize(8000, 12000))
+    }
+
+    @Test
+    fun replayAndLiveDeviceQueriesNeverBecomeTerminalInput() {
+        val writes = mutableListOf<String>()
+        val bridge = RemoteTerminalBridge(onMouseBytes = { writes.add(it.decodeToString()) })
+        bridge.applySnapshot(true, 80, 24, "Codex\u001b[?2004h\u001b[?2004\$p\u001b[?9001\$p".toByteArray())
+        bridge.applySnapshot(false, 80, 24, "\u001b]10;?\u001b\\\u001b]11;".toByteArray())
+        bridge.appendOutput("?\u001b\\\u001b[6n\u001b[c 中文".toByteArray())
+        assertEquals("Codex 中文", bridge.emulator.screen.transcriptText)
+        assertEquals(emptyList<String>(), writes)
+
+        bridge.appendOutput("\u001b[?1000h\u001b[?1006h".toByteArray())
+        bridge.emulator.sendMouseEvent(0, 3, 4, true)
+        bridge.emulator.sendMouseEvent(0, 3, 4, false)
+        assertEquals(listOf("\u001b[<0;3;4M", "\u001b[<0;3;4m"), writes)
     }
 
     @Test
@@ -224,5 +330,29 @@ class TerminalTest {
             "> ls\nCargo.toml",
             extractLastBlock("> echo hi\nhi\n> ls\nCargo.toml\n\n"),
         )
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "xxhdpi")
+    fun narrowDesktopPaneUpscalesToFillViewportWithoutOverflowing() {
+        val bridge = RemoteTerminalBridge()
+        val view = RemoteTerminalCanvas(ApplicationProvider.getApplicationContext())
+        view.layout(0, 0, 1080, 1797)
+
+        // Wide desktop pane (80 cols) at 11sp exceeds 1080px and must stay at base size.
+        bridge.applySnapshot(true, 80, 24, "wide".toByteArray())
+        view.update(bridge.emulator, bridge.revision.value, 11, mobileFit = false)
+        val widePx = view.currentRenderedFontPx()
+
+        // Narrow desktop split pane (41 cols) in FOLLOW_DESKTOP should upscale crisply to use free width.
+        bridge.applySnapshot(true, 41, 24, "narrow".toByteArray())
+        view.update(bridge.emulator, bridge.revision.value, 11, mobileFit = false)
+        val narrowPx = view.currentRenderedFontPx()
+        assertTrue("expected narrow desktop pane ($narrowPx) > base ($widePx)", narrowPx > widePx)
+
+        // Switching to MOBILE_FIT must restore base font size so grid measurement uses the user's chosen sp.
+        view.update(bridge.emulator, bridge.revision.value, 11, mobileFit = true)
+        assertEquals(widePx, view.currentRenderedFontPx())
     }
 }

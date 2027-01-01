@@ -246,7 +246,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestMobileFitResize(cols: Int, rows: Int) {
         viewModelScope.launch {
-            repository.resizeActiveTerminal(cols = cols, rows = rows, takeover = true)
+            repository.resizeActiveTerminal(cols = cols, rows = rows, fit = true)
         }
     }
 
