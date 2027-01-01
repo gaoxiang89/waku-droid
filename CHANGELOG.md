@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.75]
+
+- Add an embedded remote gateway in Settings with QR code pairing and a native Android client to monitor and interact with live terminal sessions across local, WSL, and SSH hosts.
+- Preserve running terminal sessions across compatible Windows updates by staging the daemon and ConPTY in versioned directories, and share live host sessions without resizing the desktop terminal.
+- Link file previews to terminal panes: pin previews, insert file and diff references without auto-submitting, route notifications to the exact pane, preserve reading position across refreshes, and prompt before overwriting external edits.
+- Improve terminal responsiveness and output recovery by flushing unfinished synchronized updates, recovering missed output on congested streams, prioritizing input echoes, and reusing unchanged rows.
+
 ## [0.1.74]
 
 - Bundle ConPTY on Windows so terminal apps that use mouse reporting (such as Claude Code and other TUI tools) work correctly.
