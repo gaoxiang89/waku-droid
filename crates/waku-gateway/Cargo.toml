@@ -1,0 +1,48 @@
+[package]
+name = "waku-gateway"
+version = "0.1.74"
+edition = "2024"
+description = "Desktop-embedded asynchronous remote gateway for Waku mobile CLI clients"
+license = "GPL-3.0-only"
+
+# Standalone workspace marker so `cargo test --manifest-path crates/waku-gateway/Cargo.toml`
+# builds and tests cleanly before being added to the root workspace members.
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+crossbeam-channel = "0.5"
+dirs = "6.0"
+futures-util = "0.3"
+hex = "0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+parking_lot = "0.12"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+url = "2"
+uuid = { version = "1.18", features = ["v4", "serde"] }
+waku-client = { path = "../waku-client" }
+waku-gateway-protocol = { path = "../waku-gateway-protocol" }
+waku-protocol = { path = "../waku-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
