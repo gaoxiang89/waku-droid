@@ -44,6 +44,20 @@ Focused Android native client for remote CLI conversations (Claude Code, Codex, 
    gradle assembleRelease
    ```
 
+## GitHub Actions CI (`Android APK`)
+
+`.github/workflows/android.yml` builds the Android APK automatically on `main` pushes and PRs touching `mobile/android/**`, `crates/waku-mobile-core/**`, or `crates/waku-gateway-protocol/**`, and supports manual `workflow_dispatch` (`build_type`: `debug` or `release`).
+
+- **Debug builds** require no secrets and upload `narel-mobile-android-debug` (`*.apk`).
+- **Signed Release builds** (optional) use these repository secrets when `build_type=release`:
+  - `ANDROID_KEYSTORE_BASE64`: Base64-encoded JKS/PKCS12 keystore file
+  - `ANDROID_KEYSTORE_PASSWORD`: Keystore password
+  - `ANDROID_KEY_ALIAS`: Signing key alias
+  - `ANDROID_KEY_PASSWORD`: Signing key password
+  - If any of these secrets are unset on a `release` dispatch, CI builds an unsigned release APK and uploads it as `narel-mobile-android-release`.
+
+Local signed release builds can set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the environment before running `gradle assembleRelease`.
+
 ## Security Notes
 
 - `res/xml/network_security_config.xml` enforces `cleartextTrafficPermitted="false"`.

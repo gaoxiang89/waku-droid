@@ -15,19 +15,28 @@ cargo ndk `
     -t arm64-v8a `
     -t x86_64 `
     -o $JniLibsDir `
-    build --release
+    build --release --package waku-mobile-core
 
 $LibraryPath = Join-Path $JniLibsDir "arm64-v8a\libwaku_mobile_core.so"
 if (-not (Test-Path $LibraryPath)) {
     $LibraryPath = Join-Path $JniLibsDir "x86_64\libwaku_mobile_core.so"
 }
 if (-not (Test-Path $LibraryPath)) {
-    throw "Compiled libwaku_mobile_core.so not found in $JniLibsDir"
+    $Metadata = cargo metadata --manifest-path $CrateManifest --no-deps --format-version 1 | ConvertFrom-Json
+    $TargetDir = $Metadata.target_directory
+    $HostCandidate = Join-Path $TargetDir "release\waku_mobile_core.dll"
+    if (Test-Path $HostCandidate) {
+        $LibraryPath = $HostCandidate
+    }
+}
+if (-not (Test-Path $LibraryPath)) {
+    throw "Compiled waku_mobile_core library not found in $JniLibsDir"
 }
 
 Write-Host "==> Generating UniFFI Kotlin bindings..."
 cargo run `
     --manifest-path $CrateManifest `
+    --package waku-mobile-core `
     --features cli `
     --bin uniffi-bindgen -- `
     generate `

@@ -16,30 +16,43 @@ cargo ndk \
   -t arm64-v8a \
   -t x86_64 \
   -o "${JNI_LIBS_DIR}" \
-  build --release
+  build --release --package waku-mobile-core
 
 echo "==> Generating UniFFI Kotlin bindings..."
-HOST_LIB=""
+BINDGEN_LIB=""
 for candidate in \
   "${JNI_LIBS_DIR}/arm64-v8a/libwaku_mobile_core.so" \
   "${JNI_LIBS_DIR}/x86_64/libwaku_mobile_core.so"; do
   if [[ -f "${candidate}" ]]; then
-    HOST_LIB="${candidate}"
+    BINDGEN_LIB="${candidate}"
     break
   fi
 done
 
-if [[ -z "${HOST_LIB}" ]]; then
-  echo "Error: compiled libwaku_mobile_core.so not found in ${JNI_LIBS_DIR}" >&2
+if [[ -z "${BINDGEN_LIB}" ]]; then
+  TARGET_DIR="$(cargo metadata --manifest-path "${CRATE_MANIFEST}" --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+  for ext in so dylib dll; do
+    prefix="lib"
+    [[ "${ext}" == "dll" ]] && prefix=""
+    if [[ -f "${TARGET_DIR}/release/${prefix}waku_mobile_core.${ext}" ]]; then
+      BINDGEN_LIB="${TARGET_DIR}/release/${prefix}waku_mobile_core.${ext}"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${BINDGEN_LIB}" ]]; then
+  echo "Error: compiled waku_mobile_core library not found" >&2
   exit 1
 fi
 
 cargo run \
   --manifest-path "${CRATE_MANIFEST}" \
+  --package waku-mobile-core \
   --features cli \
   --bin uniffi-bindgen -- \
   generate \
-  --library "${HOST_LIB}" \
+  --library "${BINDGEN_LIB}" \
   --language kotlin \
   --out-dir "${KOTLIN_OUT_DIR}"
 

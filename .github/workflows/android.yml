@@ -1,0 +1,178 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Android APK build variant"
+        type: choice
+        default: debug
+        options:
+          - debug
+          - release
+  push:
+    branches:
+      - main
+    paths:
+      - "mobile/android/**"
+      - "crates/waku-mobile-core/**"
+      - "crates/waku-gateway-protocol/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "mobile/android/**"
+      - "crates/waku-mobile-core/**"
+      - "crates/waku-gateway-protocol/**"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust 1.97.0 with Android targets
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup default 1.97.0
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            crates/waku-mobile-core/target
+          key: ubuntu-android-rust-1.97.0-cargo-${{ hashFiles('Cargo.lock', 'crates/waku-mobile-core/Cargo.toml', 'crates/waku-gateway-protocol/Cargo.toml') }}
+          restore-keys: |
+            ubuntu-android-rust-1.97.0-cargo-
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK 35 and NDK are installed
+        run: |
+          set -euo pipefail
+          NDK_VERSION="27.2.12479018"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Run waku-mobile-core unit tests
+        run: cargo test --manifest-path crates/waku-mobile-core/Cargo.toml --package waku-mobile-core
+
+      - name: Build host cdylib and regenerate UniFFI Kotlin bindings
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path crates/waku-mobile-core/Cargo.toml --package waku-mobile-core --release
+          TARGET_DIR="$(cargo metadata --manifest-path crates/waku-mobile-core/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          HOST_LIB="${TARGET_DIR}/release/libwaku_mobile_core.so"
+          if [[ ! -f "${HOST_LIB}" ]]; then
+            echo "Expected host library not found at ${HOST_LIB}" >&2
+            exit 1
+          fi
+          mkdir -p mobile/android/app/src/main/java
+          cargo run \
+            --manifest-path crates/waku-mobile-core/Cargo.toml \
+            --package waku-mobile-core \
+            --features cli \
+            --bin uniffi-bindgen -- \
+            generate \
+            --library "${HOST_LIB}" \
+            --language kotlin \
+            --out-dir mobile/android/app/src/main/java
+
+      - name: Build Android native libraries with cargo-ndk
+        run: |
+          set -euo pipefail
+          mkdir -p mobile/android/app/src/main/jniLibs
+          cargo ndk \
+            --manifest-path crates/waku-mobile-core/Cargo.toml \
+            -t arm64-v8a \
+            -t x86_64 \
+            -o mobile/android/app/src/main/jniLibs \
+            build --release --package waku-mobile-core
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Decode optional release signing keystore
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/waku-mobile-release.keystore"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "Release signing keystore configured."
+          else
+            echo "::notice::Release signing secrets not configured; building an unsigned release APK."
+          fi
+
+      - name: Assemble Debug APK
+        if: ${{ inputs.build_type != 'release' }}
+        run: gradle -p mobile/android assembleDebug --no-daemon
+
+      - name: Assemble Release APK
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle -p mobile/android assembleRelease --no-daemon
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/waku-mobile-release.keystore"
+
+      - name: Upload Debug APK artifact
+        if: ${{ inputs.build_type != 'release' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: narel-mobile-android-debug
+          path: mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload Release APK artifact
+        if: ${{ inputs.build_type == 'release' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: narel-mobile-android-release
+          path: mobile/android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
