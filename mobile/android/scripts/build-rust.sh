@@ -18,11 +18,18 @@ cargo ndk \
   -o "${JNI_LIBS_DIR}" \
   build --release --package waku-mobile-core
 
-echo "==> Generating UniFFI Kotlin bindings..."
+echo "==> Building unstripped host cdylib for UniFFI metadata extraction..."
+cargo build \
+  --manifest-path "${CRATE_MANIFEST}" \
+  --package waku-mobile-core \
+  --lib
+
+TARGET_DIR="$(cargo metadata --manifest-path "${CRATE_MANIFEST}" --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 BINDGEN_LIB=""
 for candidate in \
-  "${JNI_LIBS_DIR}/arm64-v8a/libwaku_mobile_core.so" \
-  "${JNI_LIBS_DIR}/x86_64/libwaku_mobile_core.so"; do
+  "${TARGET_DIR}/debug/libwaku_mobile_core.so" \
+  "${TARGET_DIR}/debug/libwaku_mobile_core.dylib" \
+  "${TARGET_DIR}/debug/waku_mobile_core.dll"; do
   if [[ -f "${candidate}" ]]; then
     BINDGEN_LIB="${candidate}"
     break
@@ -30,22 +37,11 @@ for candidate in \
 done
 
 if [[ -z "${BINDGEN_LIB}" ]]; then
-  TARGET_DIR="$(cargo metadata --manifest-path "${CRATE_MANIFEST}" --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
-  for ext in so dylib dll; do
-    prefix="lib"
-    [[ "${ext}" == "dll" ]] && prefix=""
-    if [[ -f "${TARGET_DIR}/release/${prefix}waku_mobile_core.${ext}" ]]; then
-      BINDGEN_LIB="${TARGET_DIR}/release/${prefix}waku_mobile_core.${ext}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${BINDGEN_LIB}" ]]; then
-  echo "Error: compiled waku_mobile_core library not found" >&2
+  echo "Error: compiled unstripped host waku_mobile_core library not found under ${TARGET_DIR}/debug" >&2
   exit 1
 fi
 
+echo "==> Generating UniFFI Kotlin bindings from ${BINDGEN_LIB}..."
 cargo run \
   --manifest-path "${CRATE_MANIFEST}" \
   --package waku-mobile-core \

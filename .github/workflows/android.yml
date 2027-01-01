@@ -92,9 +92,11 @@ jobs:
       - name: Build host cdylib and regenerate UniFFI Kotlin bindings
         run: |
           set -euo pipefail
-          cargo build --manifest-path crates/waku-mobile-core/Cargo.toml --package waku-mobile-core --release
+          # Use dev profile (unstripped) so UniFFI metadata symbols are preserved
+          # even though workspace [profile.release] sets strip = true.
+          cargo build --manifest-path crates/waku-mobile-core/Cargo.toml --package waku-mobile-core --lib
           TARGET_DIR="$(cargo metadata --manifest-path crates/waku-mobile-core/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
-          HOST_LIB="${TARGET_DIR}/release/libwaku_mobile_core.so"
+          HOST_LIB="${TARGET_DIR}/debug/libwaku_mobile_core.so"
           if [[ ! -f "${HOST_LIB}" ]]; then
             echo "Expected host library not found at ${HOST_LIB}" >&2
             exit 1
