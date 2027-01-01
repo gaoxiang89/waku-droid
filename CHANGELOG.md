@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.77]
+
+- Add structured Antigravity (`agy acp`) and Codex (`codex app-server`) agent conversations in the Android client across local, WSL, and SSH hosts, with device-scoped transcript persistence, session resumption, interactive permission approvals, model and approval mode switching, native image and file attachments, and collapsible tool-call timelines.
+- Add slash command discovery and autocomplete in mobile agent chat, supporting provider commands, Codex skills, `/compact`, `/review`, and `/model`.
+- Include signed Android release APKs in release builds with consistent signing across updates.
+
 ## [0.1.76]
 
 - Redesign the Android client with an Obsidian theme, bundled JetBrains Mono typography, cleaner session and path formatting, and refreshed terminal, sessions, settings, and QR scanner screens.

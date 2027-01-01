@@ -39,8 +39,8 @@ android {
         applicationId = "com.waku.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.76"
+        versionCode = 4
+        versionName = "0.1.77"
 
         ndk {
             abiFilters += mobileAbis
