@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [Unreleased]
 
+## [0.1.76]
+
+- Redesign the Android client with an Obsidian theme, bundled JetBrains Mono typography, cleaner session and path formatting, and refreshed terminal, sessions, settings, and QR scanner screens.
+- Improve Android terminal viewing and readability: automatically fit uncontrolled writable sessions to the phone screen, natively scale narrow desktop split panes to fill mobile width, follow the cursor during output, brighten secondary ANSI text, and filter unsupported Kitty keyboard protocol sequences.
+- Refine the mobile quick-action keybar with uniform touch targets, horizontal scroll edge fading, keyboard and accessibility navigation, a dedicated Enter key, and scroll-to-bottom tracking, while preventing emulator device queries from echoing back as terminal input.
+
 ## [0.1.75]
 
 - Add an embedded remote gateway in Settings with QR code pairing and a native Android client to monitor and interact with live terminal sessions across local, WSL, and SSH hosts.
