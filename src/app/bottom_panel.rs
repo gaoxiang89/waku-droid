@@ -137,7 +137,7 @@ impl Waku {
                     .child(splits)
                     .into_any_element()
             }
-            None if !self.terminal_layouts.loaded && self.selected_workspace_path().is_some() => {
+            None if !self.terminal_layouts.ready() && self.selected_workspace_path().is_some() => {
                 div()
                     .flex_1()
                     .bg(Theme::current(cx).surface)
@@ -889,7 +889,7 @@ impl Waku {
     /// are never recreated or dropped here: they belong to the session they
     /// were opened in and die only when their tab closes.
     pub(super) fn ensure_bottom_panel_terminal(&mut self, cx: &mut Context<Self>) {
-        if !self.terminal_layouts.loaded {
+        if !self.terminal_layouts.ready() {
             return;
         }
         if !self.bottom_panel_terminal_groups.is_empty() {

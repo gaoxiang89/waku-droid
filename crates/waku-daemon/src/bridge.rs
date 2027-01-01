@@ -562,7 +562,7 @@ fn reusable_daemon_checked(
         );
         client.disconnect();
         match terminals_result? {
-            waku_protocol::ResponsePayload::Terminals { terminals }
+            waku_protocol::ResponsePayload::Terminals { terminals, .. }
                 if terminals.iter().any(|t| !t.exited) =>
             {
                 return Ok(Some(state));

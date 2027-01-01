@@ -133,6 +133,30 @@ impl EventSink {
         self.client_kind
     }
 
+    pub(crate) fn subscribe_terminal(&self) {
+        if let Some(id) = self.source_subscriber_id {
+            self.hub.register_terminal_subscriber(self.session_id, id);
+        }
+    }
+
+    pub(crate) fn mirrors_desktop(&self) -> bool {
+        if self.client_kind != ClientKind::RemoteDesktop {
+            return false;
+        }
+        let state = self.hub.state.lock();
+        state
+            .terminal_subscribers
+            .get(&self.session_id)
+            .is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    state
+                        .subscribers
+                        .get(id)
+                        .is_some_and(|peer| peer.client_kind == ClientKind::Desktop)
+                })
+            })
+    }
+
     pub fn send(&self, event: WireEvent) -> anyhow::Result<()> {
         self.hub.emit(self.session_id, self.runtime, event, true);
         Ok(())

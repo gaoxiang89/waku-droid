@@ -2,6 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
+/// Both the installed desktop and the portable archive keep the daemon and
+/// Microsoft's ConPTY files together, outside the next update's write set.
+pub fn windows_daemon_dir(install_dir: &Path) -> PathBuf {
+    install_dir.join("daemon").join(format!(
+        "{}-{}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH
+    ))
+}
+
 pub mod migration;
 
 /// Unix settings and connection catalog: `~/.waku` → `~/.narel`.

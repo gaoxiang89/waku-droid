@@ -74,9 +74,10 @@ UsePreviousAppDir=yes
 UsePreviousTasks=yes
 ; Broadcast WM_SETTINGCHANGE so new shells see PATH changes immediately.
 ChangesEnvironment=yes
-; Narel persists continuously to SQLite, so closing it is safe; a silent
-; update cannot stop to ask, and a locked narel.exe would fail the install.
+; Only the desktop and CLI need to release a file. An older runtime may
+; still own terminals, including when Setup was launched manually.
 CloseApplications=force
+CloseApplicationsFilter=narel.exe
 RestartApplications=no
 
 [Languages]
@@ -86,11 +87,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "{#StageDir}\narel.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Console-subsystem CLI binary; `{app}\bin` is what gets registered on PATH.
 Source: "{#StageDir}\bin\narel.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "{#StageDir}\narel-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\daemon\{#AppVersion}-{#Arch}\narel-daemon.exe"; DestDir: "{app}\daemon\{#AppVersion}-{#Arch}"; Flags: ignoreversion onlyifdoesntexist
 ; Microsoft's out-of-band ConPTY sidecar (same approach as Zed/Alacritty):
 ; the inbox Windows ConPTY drops child mouse-tracking modes (?1000/?1002/?1003/?1006).
-Source: "{#StageDir}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\daemon\{#AppVersion}-{#Arch}\conpty.dll"; DestDir: "{app}\daemon\{#AppVersion}-{#Arch}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#StageDir}\daemon\{#AppVersion}-{#Arch}\OpenConsole.exe"; DestDir: "{app}\daemon\{#AppVersion}-{#Arch}"; Flags: ignoreversion onlyifdoesntexist
 ; Linux daemons for WSL and SSH hosts. A local build may package without them.
 Source: "{#StageDir}\remote\*"; DestDir: "{app}\remote"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

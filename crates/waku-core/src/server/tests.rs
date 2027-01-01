@@ -394,7 +394,130 @@ fn terminal_test_shell(script: &str) -> alacritty_terminal::tty::Shell {
     alacritty_terminal::tty::Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()])
 }
 
-#[cfg(unix)]
+#[test]
+fn remote_desktop_attaches_to_live_local_terminal_without_replacing_it() {
+    let root = temp_dir("shared-terminal");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let backend = test_backend(&root);
+    #[cfg(unix)]
+    let backend = backend.with_terminal_shell(alacritty_terminal::tty::Shell::new(
+        "/bin/sh".into(),
+        vec![],
+    ));
+    let backend = Arc::new(backend);
+    let server_backend = backend.clone();
+    let shutdown = stop.clone();
+    let server = std::thread::spawn(move || {
+        serve(
+            listener,
+            "shared-test".into(),
+            server_backend,
+            shutdown,
+            ServerOptions::default(),
+        )
+        .unwrap()
+    });
+    let connect = |kind| {
+        DaemonClient::connect_with_identity(&address, "shared-test".into(), vec![], kind, None)
+            .unwrap()
+    };
+    let local = connect(ClientKind::Desktop);
+    let id = Uuid::new_v4();
+    let local_events = local.subscribe(id, id);
+    local
+        .request(
+            id,
+            id,
+            Command::OpenTerminal {
+                cwd: root.clone(),
+                cols: 100,
+                rows: 30,
+                colors: None,
+            },
+        )
+        .unwrap();
+    let pid = backend
+        .terminal_pid(id)
+        .expect("local shell should be running");
+    let layout = json!({"scope":{"host":"Local", "workspace":root}, "bottom":[{"root":{"Pane":{"id":id,"cwd":root}}}]});
+    std::fs::write(
+        root.join("terminal-layouts.json"),
+        serde_json::to_vec(&json!([
+            layout, {"scope":{"host":{"Connection":"unrelated"}}}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let write = |client: &DaemonClient, text: &str| {
+        client
+            .request(
+                id,
+                id,
+                Command::WriteTerminal {
+                    data: format!("echo {text}\r").into_bytes(),
+                },
+            )
+            .unwrap();
+    };
+    write(&local, "before-attach");
+    terminal_output_until(&local_events, b"before-attach");
+    let remote = connect(ClientKind::RemoteDesktop);
+    let ResponsePayload::Terminals {
+        terminals,
+        local_layouts,
+    } = remote
+        .request(Uuid::nil(), Uuid::nil(), Command::ListTerminals)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(local_layouts, vec![layout]);
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].session_id, id);
+    let remote_events = remote.subscribe(id, id);
+    let attach = |client: &DaemonClient| {
+        let ResponsePayload::TerminalOutput { snapshot } = client
+            .request(
+                id,
+                id,
+                Command::AttachTerminal {
+                    after: None,
+                    colors: None,
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        snapshot
+    };
+    assert!(String::from_utf8_lossy(&attach(&remote).data).contains("before-attach"));
+    remote
+        .request(id, id, Command::ResizeTerminal { cols: 50, rows: 10 })
+        .unwrap();
+    let screen = attach(&local);
+    assert_eq!((screen.cols, screen.rows), (100, 30));
+    write(&remote, "from-remote");
+    terminal_output_until(&remote_events, b"from-remote");
+    terminal_output_until(&local_events, b"from-remote");
+    write(&local, "from-local");
+    terminal_output_until(&remote_events, b"from-local");
+    local.disconnect();
+    write(&remote, "still-live");
+    terminal_output_until(&remote_events, b"still-live");
+    let reopened = connect(ClientKind::Desktop);
+    assert!(String::from_utf8_lossy(&attach(&reopened).data).contains("still-live"));
+    assert_eq!(backend.terminal_pid(id), Some(pid));
+    reopened.request(id, id, Command::CloseTerminal).unwrap();
+    remote.disconnect();
+    reopened.disconnect();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn terminal_output_until(events: &Receiver<SequencedEvent>, marker: &[u8]) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut output = Vec::new();
@@ -418,8 +541,7 @@ fn terminal_output_until(events: &Receiver<SequencedEvent>, marker: &[u8]) -> Ve
     }
     assert!(
         output.windows(marker.len()).any(|window| window == marker),
-        "daemon terminal did not return the shell marker; events={seen_events:?}, output={}",
-        String::from_utf8_lossy(&output)
+        "daemon terminal did not return the shell marker; events={seen_events:?}"
     );
     output
 }
@@ -571,7 +693,7 @@ fn terminal_survives_detach_and_reattaches_without_restarting_shell() {
         .request(Uuid::nil(), Uuid::nil(), Command::ListTerminals)
         .unwrap();
     assert!(
-        matches!(list, ResponsePayload::Terminals { terminals } if terminals.iter().any(|t| t.session_id == id))
+        matches!(list, ResponsePayload::Terminals { terminals, .. } if terminals.iter().any(|t| t.session_id == id))
     );
     second
         .request(

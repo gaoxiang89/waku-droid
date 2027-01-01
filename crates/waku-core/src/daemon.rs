@@ -32,6 +32,31 @@ fn ensure_shell_environment() {
     }
 }
 
+fn local_terminal_layouts(path: &Path) -> Vec<serde_json::Value> {
+    use std::io::Read;
+
+    // The desktop journal also contains this user's connections to other
+    // machines. Only this daemon's local workspaces belong on the wire.
+    const MAX_LAYOUT_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_LAYOUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_LAYOUT_BYTES
+    {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|layout| layout["scope"]["host"] == "Local")
+        .collect()
+}
+
 pub struct WakuBackend {
     terminals: Mutex<HashMap<Uuid, (Uuid, PathBuf, crate::terminal::DaemonTerminal)>>,
     #[cfg(all(test, unix))]
@@ -62,6 +87,11 @@ impl WakuBackend {
     pub(crate) fn with_terminal_shell(mut self, shell: alacritty_terminal::tty::Shell) -> Self {
         self.terminal_shell = Some(shell);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_pid(&self, id: Uuid) -> Option<u32> {
+        self.terminals.lock().get(&id)?.2.shell_pid()
     }
 
     fn terminal_scope_for_client(&self, client_kind: crate::ClientKind) -> (Option<PathBuf>, bool) {
@@ -229,7 +259,7 @@ impl Backend for WakuBackend {
                 Ok(ResponsePayload::Ack)
             }
             Command::ListTerminals => {
-                let terminals = self
+                let terminals: Vec<_> = self
                     .terminals
                     .lock()
                     .iter()
@@ -242,7 +272,19 @@ impl Backend for WakuBackend {
                         },
                     )
                     .collect();
-                Ok(ResponsePayload::Terminals { terminals })
+                let local_layouts = if events.client_kind() == crate::ClientKind::RemoteDesktop
+                    && terminals.iter().any(|terminal| !terminal.exited)
+                {
+                    local_terminal_layouts(
+                        &self.projects.path().with_file_name("terminal-layouts.json"),
+                    )
+                } else {
+                    Vec::new()
+                };
+                Ok(ResponsePayload::Terminals {
+                    terminals,
+                    local_layouts,
+                })
             }
             Command::AttachTerminal { after, colors } => {
                 let terminals = self.terminals.lock();
@@ -250,7 +292,12 @@ impl Backend for WakuBackend {
                     anyhow::anyhow!("terminal session is no longer available; start a new terminal")
                 })?;
                 anyhow::ensure!(*owner == runtime_id, "terminal runtime does not match");
-                if let Some(colors) = colors {
+                // Subscribe before snapshotting: bytes arriving between those
+                // operations are deduplicated by offset, never lost at a quiet prompt.
+                events.subscribe_terminal();
+                if let Some(colors) = colors
+                    && !events.mirrors_desktop()
+                {
                     terminal.set_colors(colors);
                 }
                 Ok(ResponsePayload::TerminalOutput {
@@ -286,7 +333,10 @@ impl Backend for WakuBackend {
                         "daemon terminal {terminal_id} belongs to runtime {active_runtime_id}, not {runtime_id}"
                     );
                 }
-                terminal.resize(cols, rows);
+                // A second screen must not reflow the owner's running TUI.
+                if !events.mirrors_desktop() {
+                    terminal.resize(cols, rows);
+                }
                 Ok(ResponsePayload::Ack)
             }
             Command::SetTerminalColors { colors } => {
@@ -300,7 +350,9 @@ impl Backend for WakuBackend {
                         "daemon terminal {terminal_id} belongs to runtime {active_runtime_id}, not {runtime_id}"
                     );
                 }
-                terminal.set_colors(colors);
+                if !events.mirrors_desktop() {
+                    terminal.set_colors(colors);
+                }
                 Ok(ResponsePayload::Ack)
             }
             Command::CloseTerminal => {

@@ -36,9 +36,16 @@ struct SavedWorkspace {
 pub(super) struct TerminalLayouts {
     saved: Vec<SavedWorkspace>,
     restored: HashSet<PanelScope>,
+    pending: Option<(PanelScope, Uuid)>,
     last_bytes: Vec<u8>,
     writer: Option<crossbeam_channel::Sender<(Vec<u8>, Option<crossbeam_channel::Sender<()>>)>>,
     pub(super) loaded: bool,
+}
+
+impl TerminalLayouts {
+    pub(super) fn ready(&self) -> bool {
+        self.loaded && self.pending.is_none()
+    }
 }
 
 fn layout_path() -> PathBuf {
@@ -68,6 +75,88 @@ fn cwd_within_workspace(cwd: &Path, workspace: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_layout_preserves_live_splits_active_tabs_and_host_ownership() {
+        let scope = PanelScope {
+            host: HostKey::Connection("work".into()),
+            workspace: "/repo".into(),
+        };
+        let [a, b, dead, right, right_tab] = [(); 5].map(|_| Uuid::new_v4());
+        let pane = |id| SavedPane::Pane {
+            id,
+            cwd: "/outside".into(),
+        };
+        let group = |id| SavedGroup {
+            root: pane(id),
+            active: Some(id),
+        };
+        let host = SavedWorkspace {
+            scope: PanelScope {
+                host: HostKey::Local,
+                workspace: "/repo".into(),
+            },
+            bottom: vec![
+                group(dead),
+                SavedGroup {
+                    root: SavedPane::Split {
+                        horizontal: true,
+                        children: vec![pane(a), pane(dead), pane(b)],
+                        flexes: vec![2., 1., 3.],
+                    },
+                    active: Some(b),
+                },
+                group(a),
+            ],
+            bottom_active: Some(1),
+            bottom_visible: true,
+            bottom_maximized: true,
+            right: vec![(right_tab, group(right))],
+            right_active: Some(right_tab),
+            right_visible: true,
+        };
+        let infos = [a, b, dead, right].map(|id| waku_protocol::TerminalInfo {
+            session_id: id,
+            runtime_id: id,
+            exited: id == dead,
+            cwd: "/repo".into(),
+        });
+        let remote = SavedWorkspace::remote(
+            &scope,
+            infos.to_vec(),
+            vec![serde_json::to_value(&host).unwrap()],
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(remote.scope, scope);
+        assert_eq!(remote.bottom.len(), 1);
+        assert_eq!(remote.bottom_active, Some(0));
+        assert!(remote.bottom_maximized);
+        assert_eq!(remote.bottom[0].active, Some(b));
+        assert!(
+            matches!(&remote.bottom[0].root, SavedPane::Split {children, flexes, ..}
+            if *children == vec![pane(a), pane(b)] && flexes == &[2., 3.])
+        );
+        assert_eq!(remote.right_active, Some(right_tab));
+        assert_eq!(remote.right[0].1.active, Some(right));
+        let mut legacy = infos.to_vec();
+        legacy[1].cwd = "/repo/nested".into();
+        let fallback =
+            SavedWorkspace::remote(&scope, legacy, vec![], None, &HashSet::from([right])).unwrap();
+        assert_eq!(fallback.bottom.len(), 1);
+        assert_eq!(fallback.bottom[0].active, Some(a));
+        assert!(
+            SavedWorkspace::remote(
+                &scope,
+                infos.to_vec(),
+                vec![serde_json::to_value(&host).unwrap()],
+                Some(remote),
+                &HashSet::from([a, b, right]),
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn layout_keeps_hosts_ids_and_split_weights() {
         let id = Uuid::new_v4();
@@ -180,6 +269,130 @@ mod tests {
 }
 
 impl SavedPane {
+    fn keep_live(&mut self, live: &mut HashSet<Uuid>) -> bool {
+        match self {
+            Self::Pane { id, .. } => live.remove(id),
+            Self::Split {
+                children, flexes, ..
+            } => {
+                let mut weights = std::mem::take(flexes).into_iter();
+                children.retain_mut(|child| {
+                    let weight = weights.next().unwrap();
+                    if !child.keep_live(live) {
+                        return false;
+                    }
+                    flexes.push(weight);
+                    true
+                });
+                if children.is_empty() {
+                    return false;
+                }
+                if children.len() == 1 {
+                    *self = children.remove(0);
+                }
+                true
+            }
+        }
+    }
+}
+
+impl SavedWorkspace {
+    fn valid(&self) -> bool {
+        self.bottom.iter().all(|g| g.root.valid(0))
+            && self.right.iter().all(|(_, g)| g.root.valid(0))
+    }
+
+    fn remote(
+        scope: &PanelScope,
+        terminals: Vec<waku_protocol::TerminalInfo>,
+        layouts: Vec<serde_json::Value>,
+        saved: Option<Self>,
+        occupied: &HashSet<Uuid>,
+    ) -> Option<Self> {
+        // With no surviving shells, retain this client's normal restart
+        // behaviour, not a different desktop's stale panes.
+        if !terminals.iter().any(|t| !t.exited) {
+            return saved;
+        }
+        let mut available = terminals
+            .into_iter()
+            .filter(|t| {
+                !t.exited && t.session_id == t.runtime_id && !occupied.contains(&t.session_id)
+            })
+            .collect::<Vec<_>>();
+        let mut live = available
+            .iter()
+            .map(|t| t.session_id)
+            .collect::<HashSet<_>>();
+        let host_layout = layouts
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<Self>(value).ok())
+            .find(|s| {
+                s.scope.host == HostKey::Local && s.scope.workspace == scope.workspace && s.valid()
+            });
+        let mut result = Self {
+            scope: scope.clone(),
+            bottom: Vec::new(),
+            bottom_active: None,
+            bottom_visible: true,
+            bottom_maximized: false,
+            right: Vec::new(),
+            right_active: None,
+            right_visible: false,
+        };
+        // Pane IDs are authoritative even after a shell has changed directory.
+        // Never respawn a dead pane from another desktop's saved layout.
+        for mut layout in host_layout.into_iter().chain(saved) {
+            let mut active = None;
+            for (index, mut group) in layout.bottom.into_iter().enumerate() {
+                if group.root.keep_live(&mut live) {
+                    if layout.bottom_active == Some(index) {
+                        active = Some(result.bottom.len());
+                    }
+                    result.bottom.push(group);
+                }
+            }
+            result.bottom_active = active.or((!result.bottom.is_empty()).then_some(0));
+            result.bottom_visible = layout.bottom_visible;
+            result.bottom_maximized = layout.bottom_maximized;
+            for (id, mut group) in layout.right.drain(..) {
+                if !result.right.iter().any(|(other, _)| *other == id)
+                    && group.root.keep_live(&mut live)
+                {
+                    result.right.push((id, group));
+                }
+            }
+            result.right_active = layout
+                .right_active
+                .filter(|id| result.right.iter().any(|(other, _)| other == id))
+                .or_else(|| result.right.first().map(|(id, _)| *id));
+            result.right_visible = layout.right_visible;
+            if !result.bottom.is_empty() || !result.right.is_empty() {
+                return Some(result);
+            }
+        }
+        // Older daemons and headless hosts only publish the original cwd.
+        // Nested workspaces may be open in their own tab, so automatic
+        // discovery is exact; the explicit restore command includes children.
+        available.sort_by_key(|t| t.session_id);
+        for terminal in available {
+            if terminal.cwd == scope.workspace && live.remove(&terminal.session_id) {
+                result.bottom.push(SavedGroup {
+                    root: SavedPane::Pane {
+                        id: terminal.session_id,
+                        cwd: terminal.cwd,
+                    },
+                    active: Some(terminal.session_id),
+                });
+            }
+        }
+        result.bottom_active = Some(0);
+        result.bottom_visible = true;
+        (!result.bottom.is_empty()).then_some(result)
+    }
+}
+
+impl SavedPane {
     fn capture(member: &SplitMember, cx: &App) -> Self {
         match member {
             SplitMember::Pane(pane) => {
@@ -263,16 +476,43 @@ impl SavedGroup {
 impl Waku {
     pub(super) fn detach_host_terminals(&mut self, host: &HostKey, cx: &App) {
         self.save_terminal_layouts(cx, None);
+        if self
+            .terminal_layouts
+            .pending
+            .as_ref()
+            .is_some_and(|(scope, _)| &scope.host == host)
+        {
+            self.terminal_layouts.pending = None;
+        }
         self.terminal_layouts
             .restored
             .retain(|scope| &scope.host != host);
     }
     pub(super) fn remove_workspace_terminal_layouts(&mut self, scope: &PanelScope) {
+        if self
+            .terminal_layouts
+            .pending
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == scope)
+        {
+            self.terminal_layouts.pending = None;
+        }
         self.terminal_layouts.restored.remove(scope);
         self.terminal_layouts
             .saved
             .retain(|saved| &saved.scope != scope);
     }
+    fn attached_terminal_ids(&self, cx: &App) -> HashSet<Uuid> {
+        self.bottom_panel_workspace_states
+            .values()
+            .flat_map(|state| state.groups.iter())
+            .chain(&self.bottom_panel_terminal_groups)
+            .chain(self.right_panel_terminal_groups.values())
+            .flat_map(SplitGroup::panes)
+            .map(|pane| pane.read(cx).persistent_id)
+            .collect()
+    }
+
     pub(super) fn restore_detached_terminals(&mut self, cx: &mut Context<Self>) {
         let Some(scope) = self.selected_panel_scope() else {
             return;
@@ -294,14 +534,8 @@ impl Waku {
                     return;
                 }
                 match result {
-                    Ok(waku_client::ResponsePayload::Terminals { terminals }) => {
-                        let mut known = this
-                            .bottom_panel_terminal_groups
-                            .iter()
-                            .chain(this.right_panel_terminal_groups.values())
-                            .flat_map(SplitGroup::panes)
-                            .map(|p| p.read(cx).persistent_id)
-                            .collect::<HashSet<_>>();
+                    Ok(waku_client::ResponsePayload::Terminals { terminals, .. }) => {
+                        let mut known = this.attached_terminal_ids(cx);
                         for terminal in terminals {
                             if !cwd_within_workspace(&terminal.cwd, &scope.workspace)
                                 || terminal.exited
@@ -367,10 +601,7 @@ impl Waku {
                     serde_json::from_slice::<Vec<SavedWorkspace>>(&bytes)
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|s| {
-                            s.bottom.iter().all(|g| g.root.valid(0))
-                                && s.right.iter().all(|(_, g)| g.root.valid(0))
-                        })
+                        .filter(SavedWorkspace::valid)
                         .collect()
                 })
                 .await;
@@ -394,24 +625,80 @@ impl Waku {
     }
 
     pub(super) fn restore_persistent_terminals(&mut self, cx: &mut Context<Self>) {
+        self.terminal_layouts.pending = None;
         if !self.terminal_layouts.loaded {
             return;
         }
         let Some(scope) = self.selected_panel_scope() else {
             return;
         };
-        if !self.terminal_layouts.restored.insert(scope.clone()) {
+        if self.terminal_layouts.restored.contains(&scope) {
             return;
         }
-        let Some(saved) = self
+        let saved = self
             .terminal_layouts
             .saved
             .iter()
             .find(|s| s.scope == scope)
-            .cloned()
-        else {
+            .cloned();
+        let Some(host) = self.hosts.get(&scope.host) else {
             return;
         };
+        if !host.daemon.is_remote() || !self.bottom_panel_terminal_groups.is_empty() {
+            self.terminal_layouts.restored.insert(scope);
+            if let Some(saved) = saved {
+                self.apply_terminal_layout(saved, cx);
+            }
+            return;
+        }
+
+        let daemon = host.daemon.clone();
+        let generation = Uuid::new_v4();
+        self.terminal_layouts.pending = Some((scope.clone(), generation));
+        let occupied = self.attached_terminal_ids(cx);
+        let target = scope.clone();
+        cx.spawn(async move |this, cx| {
+            let layout = cx
+                .background_executor()
+                .spawn(async move {
+                    match daemon.client().request(
+                        Uuid::nil(),
+                        Uuid::nil(),
+                        waku_client::Command::ListTerminals,
+                    ) {
+                        Ok(waku_client::ResponsePayload::Terminals {
+                            terminals,
+                            local_layouts,
+                        }) => SavedWorkspace::remote(
+                            &target,
+                            terminals,
+                            local_layouts,
+                            saved,
+                            &occupied,
+                        ),
+                        _ => saved,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.terminal_layouts.pending.as_ref().map(|(_, id)| *id) != Some(generation)
+                    || this.selected_panel_scope().as_ref() != Some(&scope)
+                {
+                    return;
+                }
+                this.terminal_layouts.pending = None;
+                this.terminal_layouts.restored.insert(scope);
+                if let Some(layout) = layout {
+                    this.apply_terminal_layout(layout, cx);
+                    this.bottom_panel_pending_terminal_focus = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_terminal_layout(&mut self, saved: SavedWorkspace, cx: &mut Context<Self>) {
         if self.bottom_panel_terminal_groups.is_empty() {
             self.bottom_panel_terminal_groups = saved
                 .bottom

@@ -1212,8 +1212,7 @@ mod windows {
             true
         }
 
-        /// Spawn the staged Inno Setup installer after `daemon.stop_local()` has
-        /// finished, so `CloseApplications=force` never races with daemon teardown.
+        /// Start Setup without shutting down the resident terminal host.
         pub fn launch_staged_installer(&self) -> bool {
             let installer = {
                 let mut pending = self

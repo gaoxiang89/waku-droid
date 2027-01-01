@@ -211,19 +211,21 @@ await $`cargo build --locked --release --package waku --bin narel --bin narel_cl
 
 const staging = await mkdtemp(join(tmpdir(), "narel-bundle-"));
 try {
-  // Both executables stay side by side: the app resolves the daemon next to
-  // itself, so the layout is what makes an extracted zip runnable in place.
+  // Setup and the portable archive use the same signed runtime files.
   const packageDirectory = join(staging, packageDirectoryName);
-  await mkdir(packageDirectory, { recursive: true });
+  const runtime = join(packageDirectory, "daemon", `${version}-${architecture}`);
+  await mkdir(runtime, { recursive: true });
   await ensureWindowsConpty({
     targetDirectory,
-    destinations: [packageDirectory],
+    destinations: [runtime],
     architecture,
     required: true,
   });
-  for (const file of ["narel.exe", "narel-daemon.exe"]) {
-    await copyFile(join(releaseDirectory, file), join(packageDirectory, file));
-  }
+  await copyFile(join(releaseDirectory, "narel.exe"), join(packageDirectory, "narel.exe"));
+  await copyFile(
+    join(releaseDirectory, "narel-daemon.exe"),
+    join(runtime, "narel-daemon.exe"),
+  );
   // Keep the console-subsystem CLI in bin\narel.exe so adding `{app}\bin` to
   // PATH gives PowerShell, CMD, Git Bash, and WSL a clean `narel` command
   // without colliding with the GUI narel.exe or exposing helper binaries.
@@ -256,7 +258,7 @@ try {
     await sign(signtool, certificate, certificatePassword, [
       join(packageDirectory, "narel.exe"),
       join(packageDirectory, "bin", "narel.exe"),
-      join(packageDirectory, "narel-daemon.exe"),
+      join(runtime, "narel-daemon.exe"),
       ...stagedRemoteWindowsDaemons,
     ]);
   } else {

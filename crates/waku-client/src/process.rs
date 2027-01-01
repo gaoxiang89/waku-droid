@@ -172,9 +172,8 @@ pub struct DaemonProcess {
     child: Option<Child>,
     state_file: PathBuf,
     pid: u32,
-    /// True when startup reused a sandboxed or stale-exposure resident daemon
-    /// because it still had active work, so the supervisor should replace it
-    /// once those sessions and terminals end.
+    /// Keep live work on the current host until a pending upgrade or
+    /// configuration change can be applied safely.
     needs_replacement: bool,
 }
 
@@ -330,6 +329,10 @@ impl DaemonProcess {
                         }
                     }
                 } else {
+                    // Do not stop a compatible host during an update. The
+                    // supervisor retries replacement only after the last PTY exits.
+                    let needs_replacement = cfg!(windows)
+                        && older_daemon(client.daemon_version(), env!("CARGO_PKG_VERSION"));
                     return Ok(Self {
                         client: Mutex::new(client),
                         address,
@@ -337,7 +340,7 @@ impl DaemonProcess {
                         child: None,
                         state_file: state_file.to_path_buf(),
                         pid: record.pid,
-                        needs_replacement: false,
+                        needs_replacement,
                     });
                 }
             } else if !state_file_claims_pid(state_file, record.pid)
@@ -617,13 +620,23 @@ fn daemon_has_live_work_with_timeout(
     client: &DaemonClient,
     timeout: Duration,
 ) -> anyhow::Result<bool> {
-    if let ResponsePayload::Terminals { terminals } =
+    if let ResponsePayload::Terminals { terminals, .. } =
         client.request_with_timeout(Uuid::nil(), Uuid::nil(), Command::ListTerminals, timeout)?
         && terminals.iter().any(|terminal| !terminal.exited)
     {
         return Ok(true);
     }
     Ok(false)
+}
+
+fn older_daemon(resident: &str, desktop: &str) -> bool {
+    match (
+        semver::Version::parse(resident),
+        semver::Version::parse(desktop),
+    ) {
+        (Ok(resident), Ok(desktop)) => resident.cmp_precedence(&desktop).is_lt(),
+        _ => false,
+    }
 }
 
 fn should_replace_resident_daemon(
@@ -1823,6 +1836,14 @@ mod tests {
         assert!(!record_needs_exposure_rebind(&exposed, &settings, "tok-1"));
         settings.allowed_origins.push("https://app.example".into());
         assert!(record_needs_exposure_rebind(&exposed, &settings, "tok-1"));
+    }
+
+    #[test]
+    fn only_upgrade_older_resident_daemons() {
+        assert!(older_daemon("0.1.9", "0.1.10"));
+        assert!(!older_daemon("0.1.10", "0.1.9"));
+        assert!(!older_daemon("0.1.10", "0.1.10"));
+        assert!(!older_daemon("unknown", "0.1.10"));
     }
 
     #[test]

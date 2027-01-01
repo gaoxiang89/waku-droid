@@ -24,10 +24,10 @@ If even the default Narel folder contains Waku, Setup selects a separate
 `narel-<version>-<target>.zip` is the same build without an installer. Unpack it
 anywhere and run `narel.exe` (or `<dir>\bin\narel.exe` from a terminal).
 
-**Keep the installation folder intact.** Narel looks for `narel-daemon.exe`
-beside the desktop executable, its Microsoft ConPTY sidecar (`conpty.dll` and
-`OpenConsole.exe`), and the Linux daemons under `remote/` for WSL and SSH
-connections. Create a shortcut if you want to launch it elsewhere.
+**Keep the installation folder intact.** Both Setup and the portable zip put
+`narel-daemon.exe`, `conpty.dll`, and `OpenConsole.exe` together in
+`daemon/<version>-<architecture>/`. The Linux daemons for WSL and SSH live
+under `remote/`. Create a shortcut if you want to launch Narel elsewhere.
 
 A portable copy still updates itself: the updater passes the running
 directory to the installer, so it replaces that copy in place rather than
@@ -82,6 +82,17 @@ downloads the installer, verifies its signature, and runs it. Narel closes,
 is replaced in place, and reopens. Turn the check off in **Settings → General
 → Automatic updates** — **Check for Updates…** in the app menu still works
 either way.
+
+The updater quits the desktop without stopping the resident daemon. Setup
+writes a new runtime directory and leaves the old one alone. The desktop
+can reconnect to a compatible daemon while its terminals are live. Once
+the last shell exits, the supervisor can switch to the newer runtime.
+Closing a tab only detaches it. Do not delete older runtime directories
+while those processes are running.
+
+**First upgrade from the previous layout:** the old in-app updater still
+stops the daemon before it launches Setup. Finish or save running tasks
+first. A protocol mismatch can also require ending old sessions explicitly.
 
 The published Windows x86_64 feed (also used under x64 emulation on ARM):
 

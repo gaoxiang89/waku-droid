@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
 
 pub fn start_process() -> anyhow::Result<waku_client::DaemonSupervisor> {
     let address = std::env::var(waku_client::DAEMON_ADDRESS_ENV)
@@ -149,21 +149,14 @@ fn daemon_executable_path() -> anyhow::Result<PathBuf> {
         }
     }
 
-    let sibling = current
+    let directory = current
         .parent()
-        .map(|directory| directory.join(&executable))
-        .ok_or_else(|| anyhow!("Narel executable has no parent directory"))?;
-    if sibling.is_file() {
-        return Ok(sibling);
+        .context("Narel executable has no parent directory")?;
+    #[cfg(windows)]
+    let directory = waku_protocol::identity::windows_daemon_dir(directory);
+    let daemon = directory.join(executable);
+    if daemon.is_file() {
+        return Ok(daemon);
     }
-    #[cfg(debug_assertions)]
-    bail!(
-        "Narel daemon was not found in Cargo's debug directory or next to the app executable: {}",
-        sibling.display(),
-    );
-    #[cfg(not(debug_assertions))]
-    bail!(
-        "Narel daemon is missing next to the app executable: {}",
-        sibling.display(),
-    )
+    bail!("Narel daemon is missing: {}", daemon.display())
 }

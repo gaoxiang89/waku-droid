@@ -242,6 +242,9 @@ pub enum ResponsePayload {
     },
     Terminals {
         terminals: Vec<TerminalInfo>,
+        /// Optional so a new desktop can still attach to an older resident daemon.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local_layouts: Vec<serde_json::Value>,
     },
     TerminalOutput {
         snapshot: TerminalOutput,
@@ -343,6 +346,16 @@ mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_listing_without_layouts_keeps_the_existing_wire_format() {
+        let legacy = serde_json::json!({"type":"terminals", "terminals":[]});
+        let response: ResponsePayload = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(
+            matches!(&response, ResponsePayload::Terminals {local_layouts, ..} if local_layouts.is_empty())
+        );
+        assert_eq!(serde_json::to_value(response).unwrap(), legacy);
+    }
 
     #[test]
     fn binary_payloads_use_base64_json_strings() {

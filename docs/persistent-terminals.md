@@ -17,12 +17,18 @@ is restarted once as a fresh shell in that pane, and a shell that dies again
 stays exited. A crash may lose the latest second of layout changes;
 the restore command can still discover the daemon's live terminals.
 
+When a remote desktop connects to the same resident daemon, it can
+[attach to the host's live tabs and splits](remote.md#connecting-to-an-existing-terminal-workspace).
+It does not start a new shell for a missing pane from the host's layout.
+
 The local daemon writes a resident listener record beside that file and
 outlives its launching desktop. Credentials remain owner-local. Reconnection
 never kills an unreachable daemon. Daemon upgrades are deferred while live
 terminals exist; an incompatible protocol requires explicitly ending old
-sessions first. Idle daemons may exit after 30 minutes without connections or
-live work.
+sessions first. After the last client disconnects, the default idle timeout
+is 30 minutes. A shell with active child processes can defer idle exit up to
+two hours from disconnect. A desktop update is not a substitute for a
+long-running job supervisor.
 
 Each terminal maintains an independent byte offset and a 2 MiB replay window.
 Attach subscribes before requesting recovery, re-arms the live output stream so

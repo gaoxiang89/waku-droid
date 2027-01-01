@@ -60,8 +60,20 @@ test("Windows packaging ships the out-of-band ConPTY sidecar", () => {
   const installer = read("resources/windows/narel.iss");
   expect(bundler).toContain("ensureWindowsConpty({");
   expect(conpty).toContain("conptyNupkgSha256");
-  expect(installer).toContain('Source: "{#StageDir}\\conpty.dll"');
-  expect(installer).toContain('Source: "{#StageDir}\\OpenConsole.exe"');
+});
+
+test("Windows upgrades leave the resident daemon and ConPTY in their own version", () => {
+  const bundler = read("scripts/bundle-windows.ts");
+  const installer = read("resources/windows/narel.iss");
+  expect(installer).toContain("CloseApplicationsFilter=narel.exe");
+  expect(installer).not.toContain('Name: "{app}\\daemon');
+  expect(bundler).toContain('join(packageDirectory, "daemon", `${version}-${architecture}`)');
+  expect(bundler).toContain('destinations: [runtime]');
+  expect(bundler).toContain('join(runtime, "narel-daemon.exe")');
+  expect(read("src/app.rs")).not.toContain("daemon.stop_local()");
+  for (const file of ["narel-daemon.exe", "conpty.dll", "OpenConsole.exe"]) {
+    expect(installer).toContain(`Source: "{#StageDir}\\daemon\\{#AppVersion}-{#Arch}\\${file}"; DestDir: "{app}\\daemon\\{#AppVersion}-{#Arch}"; Flags: ignoreversion onlyifdoesntexist`);
+  }
 });
 
 test("Linux installer rejects unpublished downloads and accepts a local bundle", () => {

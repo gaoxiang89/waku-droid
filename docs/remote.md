@@ -149,6 +149,26 @@ SSH targets are either `configHost` (an alias) or `direct` (`hostname`,
 connection id; ssh reads them back by launching Narel itself as
 `SSH_ASKPASS`, so they never appear on a command line or in a file.
 
+## Connecting to an existing terminal workspace
+
+Connect over SSH as the same OS user and open the same project directory.
+When the bridge finds the host desktop's compatible resident daemon, Narel
+attaches to its live terminal sessions, including running CLI agents. WSL
+works the same way **inside the same distribution**, not across the boundary
+to the Windows desktop. No additional network listener is required.
+
+On first opening the workspace, Narel uses the host's last saved tabs,
+splits and active panes. This is not continuous layout sync. If the host
+has no matching layout or runs an older daemon, Narel tries this desktop's
+saved IDs, then live terminals started in the workspace root. For nested
+directories use **Restore workspace terminals**. Terminals started outside
+Narel are not imported.
+
+Both desktops send input to the same shell and see its output. **End terminal
+session** ends it for both. On a supporting daemon, the local desktop
+controls terminal size and theme while attached; full-screen applications
+may look different in a smaller remote window.
+
 Install the command-line tools you want to use in a remote terminal
 **on the remote host**.
 

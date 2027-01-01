@@ -76,8 +76,9 @@ To produce the portable archive and the installer, on Windows:
 bun scripts/bundle-windows.ts
 ```
 
-Both land under `target/release`. The zip contains `narel.exe`,
-`narel-daemon.exe`, and the console CLI at `bin/narel.exe`. Set
+Both land under `target/release`. The zip contains `narel.exe`, the console CLI
+at `bin/narel.exe`, and `narel-daemon.exe` with the ConPTY sidecars in
+`daemon/<version>-<architecture>/`. Set
 `WAKU_REMOTE_DAEMONS_DIR` to include Linux daemons for WSL and SSH.
 The installer is built from
 [`resources/windows/narel.iss`](resources/windows/narel.iss), so Inno Setup 6.3

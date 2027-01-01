@@ -504,6 +504,8 @@ fn artifact_path(target: RemoteTarget) -> anyhow::Result<PathBuf> {
             if cfg!(debug_assertions) {
                 push_host_daemon_candidates(&mut candidates, directory, &executable, target);
             } else {
+                #[cfg(windows)]
+                let directory = waku_protocol::identity::windows_daemon_dir(directory);
                 candidates.push(directory.join(target.daemon_binary_name()));
             }
         }
@@ -712,6 +714,12 @@ impl WindowsSidecars {
             && let Ok(executable) = std::env::current_exe()
             && let Some(directory) = executable.parent()
         {
+            #[cfg(windows)]
+            if let Some(sidecars) =
+                Self::in_directory(&waku_protocol::identity::windows_daemon_dir(directory))
+            {
+                return Some(sidecars);
+            }
             return Self::in_directory(directory);
         }
         None

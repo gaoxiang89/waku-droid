@@ -1124,21 +1124,15 @@ impl Waku {
             }
             #[cfg(target_os = "windows")]
             crate::updater::UpdaterEvent::QuitAndInstall => {
-                let daemon = self.daemon.clone();
-                cx.spawn(async move |_: gpui::WeakEntity<Self>, cx| {
-                    cx.background_executor()
-                        .spawn(async move { daemon.stop_local() })
-                        .await;
-                    let launched = cx.update(|cx| {
-                        cx.try_global::<crate::updater::UpdaterState>()
-                            .and_then(|state| state.0.as_ref())
-                            .is_some_and(|updater| updater.launch_staged_installer())
-                    });
-                    if launched {
-                        let _ = cx.update(|cx| cx.quit());
-                    }
-                })
-                .detach();
+                // The installer changes only the desktop and the new runtime.
+                // Quit normally so live shells stay attached to the old daemon.
+                let launched = cx
+                    .try_global::<crate::updater::UpdaterState>()
+                    .and_then(|state| state.0.as_ref())
+                    .is_some_and(|updater| updater.launch_staged_installer());
+                if launched {
+                    cx.quit();
+                }
             }
             #[cfg(target_os = "linux")]
             crate::updater::UpdaterEvent::QuitAndInstall => {

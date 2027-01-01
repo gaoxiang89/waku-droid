@@ -8085,6 +8085,7 @@ dependencies = [
  "keyring",
  "libc",
  "parking_lot",
+ "semver",
  "serde",
  "serde_json",
  "smol",
