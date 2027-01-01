@@ -813,17 +813,18 @@ class GatewayRepository(
 
         fun formatException(err: Throwable): String {
             return when (err) {
-                is MobileException.InvalidPairingUri -> err.message ?: "Invalid pairing URI"
-                is MobileException.InsecureUrl -> err.message ?: "Insecure URL rejected"
-                is MobileException.InvalidArgument -> err.message ?: "Invalid argument"
+                is MobileException.InvalidPairingUri -> err.detail
+                is MobileException.InsecureUrl -> err.detail
+                is MobileException.InvalidArgument -> err.detail
                 is MobileException.PairingRejected ->
-                    "Pairing rejected (HTTP ${err.statusCode}): ${err.message}"
-                is MobileException.Network -> err.message ?: "Network error"
-                is MobileException.NotConnected -> err.message ?: "Gateway not connected"
-                is MobileException.SendFailed -> err.message ?: "Send failed"
-                is MobileException.Protocol -> err.message ?: "Protocol error"
-                is MobileException.Rpc -> err.message ?: "Gateway error"
-                is MobileException.Timeout -> err.message ?: "Request timed out"
+                    "Pairing rejected (HTTP ${err.statusCode}): ${err.detail}"
+                is MobileException.Network -> err.detail
+                is MobileException.NotConnected -> err.detail
+                is MobileException.SendFailed -> err.detail
+                is MobileException.Protocol -> err.detail
+                is MobileException.Rpc ->
+                    err.code?.takeIf { it.isNotBlank() }?.let { "[$it] ${err.detail}" } ?: err.detail
+                is MobileException.Timeout -> err.detail
                 is MobileException.AttachmentTooLarge ->
                     "Attachment too large (${err.sizeBytes} bytes > max ${err.maxBytes} bytes)"
                 else -> err.message ?: err.javaClass.simpleName

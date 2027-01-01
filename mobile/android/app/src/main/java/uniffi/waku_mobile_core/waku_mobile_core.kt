@@ -3235,31 +3235,35 @@ public object FfiConverterTypeMobileAttentionKind: FfiConverterRustBuffer<Mobile
 
 /**
  * Structured error type returned by `waku-mobile-core` functions and methods.
+ *
+ * Variant payload fields are intentionally named `detail` (never `message`) so
+ * UniFFI-generated Kotlin `MobileException` subclasses do not collide with
+ * `kotlin.Throwable.message`.
  */
 sealed class MobileException: kotlin.Exception() {
     
     class InvalidPairingUri(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class InsecureUrl(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class InvalidArgument(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class PairingRejected(
@@ -3268,62 +3272,62 @@ sealed class MobileException: kotlin.Exception() {
         
         val `code`: kotlin.String?, 
         
-        val `message`: kotlin.String, 
+        val `detail`: kotlin.String, 
         
         val `retryable`: kotlin.Boolean
         ) : MobileException() {
         override val message
-            get() = "statusCode=${ `statusCode` }, code=${ `code` }, message=${ `message` }, retryable=${ `retryable` }"
+            get() = "statusCode=${ `statusCode` }, code=${ `code` }, detail=${ `detail` }, retryable=${ `retryable` }"
     }
     
     class Network(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class NotConnected(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class SendFailed(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class Protocol(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class Rpc(
         
         val `code`: kotlin.String?, 
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "code=${ `code` }, message=${ `message` }"
+            get() = "code=${ `code` }, detail=${ `detail` }"
     }
     
     class Timeout(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class AttachmentTooLarge(
@@ -3402,56 +3406,56 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
             is MobileException.InvalidPairingUri -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.InsecureUrl -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.InvalidArgument -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.PairingRejected -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterUShort.allocationSize(value.`statusCode`)
                 + FfiConverterOptionalString.allocationSize(value.`code`)
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
                 + FfiConverterBoolean.allocationSize(value.`retryable`)
             )
             is MobileException.Network -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.NotConnected -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.SendFailed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.Protocol -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.Rpc -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterOptionalString.allocationSize(value.`code`)
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.Timeout -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.AttachmentTooLarge -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
@@ -3466,56 +3470,56 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
         when(value) {
             is MobileException.InvalidPairingUri -> {
                 buf.putInt(1)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.InsecureUrl -> {
                 buf.putInt(2)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.InvalidArgument -> {
                 buf.putInt(3)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.PairingRejected -> {
                 buf.putInt(4)
                 FfiConverterUShort.write(value.`statusCode`, buf)
                 FfiConverterOptionalString.write(value.`code`, buf)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 FfiConverterBoolean.write(value.`retryable`, buf)
                 Unit
             }
             is MobileException.Network -> {
                 buf.putInt(5)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.NotConnected -> {
                 buf.putInt(6)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.SendFailed -> {
                 buf.putInt(7)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.Protocol -> {
                 buf.putInt(8)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.Rpc -> {
                 buf.putInt(9)
                 FfiConverterOptionalString.write(value.`code`, buf)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.Timeout -> {
                 buf.putInt(10)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.AttachmentTooLarge -> {
