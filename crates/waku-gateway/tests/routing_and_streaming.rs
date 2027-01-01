@@ -107,6 +107,10 @@ async fn read_only_tier_enforces_whitelist_and_allows_reads() {
     // Blocked in ReadOnly: WriteTerminal, OpenTerminal, CloseTerminal, ResizeTerminal,
     // StageTerminalAttachment, ReconnectHost.
     let blocked_commands = vec![
+        GatewayCommand::Agent {
+            host_id: "local".into(),
+            request: serde_json::json!({"action":"list"}),
+        },
         GatewayCommand::WriteTerminal {
             host_id: "local".into(),
             session_id,
@@ -219,7 +223,7 @@ async fn host_isolation_unknown_project_forbidden_commands_and_attachment_quotas
     });
 
     // Restrict device to ONLY "local".
-    let (_pair, mut ws) = pair_and_connect(
+    let (pair, mut ws) = pair_and_connect(
         &handle,
         "RestrictedPhone",
         Some(vec!["local".into()]),
@@ -237,7 +241,59 @@ async fn host_isolation_unknown_project_forbidden_commands_and_attachment_quotas
         other => panic!("unexpected {other:?}"),
     }
 
+    // The gateway, not the phone, supplies storage ownership and process cwd.
+    let send = serde_json::json!({
+        "action": "send", "id": Uuid::new_v4(), "projectId": allowed_proj,
+        "messageId": Uuid::new_v4(), "provider":"agy", "text":"hello",
+    });
+    let payload = unwrap_ok_payload(
+        rpc_call(
+            &mut ws,
+            GatewayCommand::Agent {
+                host_id: "local".into(),
+                request: send.clone(),
+            },
+        )
+        .await,
+    );
+    let ResponsePayload::Agent { result } = payload else {
+        panic!()
+    };
+    assert_eq!(result["owner"], pair.device_id.to_string());
+    assert_eq!(result["root"], "/local/proj");
+    assert_eq!(result["request"]["messageId"], send["messageId"]);
+
     // 2. Unauthorized host access rejected.
+    for (host_id, request, expected) in [
+        (
+            "ssh:prod",
+            serde_json::json!({"action":"list"}),
+            ERR_HOST_NOT_ALLOWED,
+        ),
+        (
+            "local",
+            serde_json::json!({"action":"project","projectId":forbidden_proj}),
+            ERR_PROJECT_NOT_FOUND,
+        ),
+        (
+            "local",
+            serde_json::json!({"action":"list","owner":Uuid::new_v4()}),
+            waku_gateway_protocol::ERR_INVALID_ARGUMENT,
+        ),
+    ] {
+        let result = rpc_call(
+            &mut ws,
+            GatewayCommand::Agent {
+                host_id: host_id.into(),
+                request,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&result, ResponseOutcome::Error { error } if error.code.as_deref()==Some(expected)),
+            "{result:?}"
+        );
+    }
     let err = rpc_call(
         &mut ws,
         GatewayCommand::ListSessions {

@@ -28,16 +28,17 @@
 > 和 Windows 版本。
 >
 > 本 fork 以终端为主界面，保留项目侧边栏、文件编辑、Git 和内嵌浏览器，
-> 移除了内置 AI 对话和 ACP。你可以在本地、WSL 或 SSH 主机的终端中运行命令行工具。
+> 桌面端可在本地、WSL 或 SSH 主机的终端中运行命令行工具。
+> [Android 客户端](mobile/android/README.md)还可在这些主机上新建 Antigravity 和 Codex 原生对话。
 > 从[最新版本](https://github.com/gaoxiang89/waku-droid/releases/latest)下载
 > Windows x86_64 安装包或便携版。窗口标题、菜单和命令使用 **Narel**。
 
 Narel is a fast, native desktop workspace for terminals, files, and Git on
 local, WSL, and SSH hosts. It is built in Rust with
 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) and keeps
-projects and terminals on their respective hosts. This fork removes the
-built-in chat interface and ACP integration. You can still run command-line
-tools directly in the terminal.
+projects and terminals on their respective hosts. The desktop focuses on
+terminals. [Narel Mobile](mobile/android/README.md) also supports structured
+Antigravity and Codex conversations through the desktop gateway.
 
 ## Install
 

@@ -837,6 +837,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_waku_mobile_core_checksum_method_mobileclient_ack_session_attention(
     ): Int
+    external fun uniffi_waku_mobile_core_checksum_method_mobileclient_agent_request(
+    ): Int
     external fun uniffi_waku_mobile_core_checksum_method_mobileclient_attach_terminal(
     ): Int
     external fun uniffi_waku_mobile_core_checksum_method_mobileclient_cached_hosts(
@@ -933,6 +935,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_waku_mobile_core_fn_method_mobileclient_ack_session_attention(`ptr`: Long,`hostId`: RustBuffer.ByValue,`sessionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_waku_mobile_core_fn_method_mobileclient_agent_request(`ptr`: Long,`hostId`: RustBuffer.ByValue,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_waku_mobile_core_fn_method_mobileclient_attach_terminal(`ptr`: Long,`hostId`: RustBuffer.ByValue,`sessionId`: RustBuffer.ByValue,`runtimeId`: RustBuffer.ByValue,`after`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_waku_mobile_core_fn_method_mobileclient_cached_hosts(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1113,6 +1117,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_waku_mobile_core_checksum_method_mobileclient_ack_session_attention() and 0xFFFF) != 31917) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_waku_mobile_core_checksum_method_mobileclient_agent_request() and 0xFFFF) != 33111) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_waku_mobile_core_checksum_method_mobileclient_attach_terminal() and 0xFFFF) != 65108) {
@@ -1704,6 +1711,12 @@ public interface MobileClientInterface {
     fun `ackSessionAttention`(`hostId`: kotlin.String, `sessionId`: kotlin.String)
     
     /**
+     * Agent payloads are JSON across UniFFI so new timeline items don't
+     * require a new native ABI. They never pass through the PTY write queue.
+     */
+    fun `agentRequest`(`hostId`: kotlin.String, `json`: kotlin.String): kotlin.String
+    
+    /**
      * Attach to a terminal stream and receive its initial/catch-up [`MobileTerminalSnapshot`].
      *
      * Pass `after = None` for a full initial snapshot, or `Some(offset)` to resume from a
@@ -1968,6 +1981,26 @@ open class MobileClient: Disposable, AutoCloseable, MobileClientInterface
 }
     }
     
+    
+
+    
+    /**
+     * Agent payloads are JSON across UniFFI so new timeline items don't
+     * require a new native ABI. They never pass through the PTY write queue.
+     */
+    @Throws(MobileException::class)override fun `agentRequest`(`hostId`: kotlin.String, `json`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_waku_mobile_core_fn_method_mobileclient_agent_request(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`json`),_status)
+}
+    }
+    )
+    }
     
 
     

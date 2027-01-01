@@ -6,6 +6,30 @@ plugins {
 
 val mobileAbis = listOf("arm64-v8a", "x86_64")
 
+// The desktop developer's existing signing files live outside the checkout.
+// Never combine a partial CI/environment configuration with local credentials.
+val signingEnv = listOf(
+    "ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD",
+).associateWith { System.getenv(it)?.takeIf(String::isNotBlank) }
+val keyDirectory = File(System.getProperty("user.home"), ".waku-keys")
+val localStore = keyDirectory.resolve("waku-mobile-release.keystore")
+val localInfo = keyDirectory.resolve("keystore-info.txt")
+val localSigning = System.getenv("CI").isNullOrBlank() &&
+    signingEnv.values.all { it == null } && (localStore.exists() || localInfo.exists())
+val localFields = if (localSigning && localInfo.isFile) localInfo.readLines() else emptyList()
+fun signingField(name: String): String? = localFields
+    .firstOrNull { it.startsWith("$name:") }?.substringAfter(':')?.trim()?.takeIf(String::isNotBlank)
+
+val keystoreFilePath = if (localSigning) localStore.absolutePath else signingEnv["ANDROID_KEYSTORE_PATH"]
+val keystorePassword = if (localSigning) signingField("Store/Key Password") else signingEnv["ANDROID_KEYSTORE_PASSWORD"]
+val releaseKeyAlias = if (localSigning) signingField("Key Alias") else signingEnv["ANDROID_KEY_ALIAS"]
+val releaseKeyPassword = if (localSigning) keystorePassword else signingEnv["ANDROID_KEY_PASSWORD"]
+val hasReleaseSigning = !keystoreFilePath.isNullOrBlank() && file(keystoreFilePath).isFile &&
+    !keystorePassword.isNullOrBlank() && !releaseKeyAlias.isNullOrBlank() && !releaseKeyPassword.isNullOrBlank()
+check(hasReleaseSigning || (!localSigning && signingEnv.values.all { it == null })) {
+    "Incomplete Android signing configuration. Check the four ANDROID_KEY* variables or ~/.waku-keys."
+}
+
 android {
     namespace = "com.waku.mobile"
     compileSdk = 35
@@ -22,16 +46,6 @@ android {
             abiFilters += mobileAbis
         }
     }
-
-    val keystoreFilePath = System.getenv("ANDROID_KEYSTORE_PATH")
-    val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-    val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
-    val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
-    val hasReleaseSigning = !keystoreFilePath.isNullOrBlank() &&
-        !keystorePassword.isNullOrBlank() &&
-        !releaseKeyAlias.isNullOrBlank() &&
-        !releaseKeyPassword.isNullOrBlank() &&
-        file(keystoreFilePath).exists()
 
     signingConfigs {
         if (hasReleaseSigning) {
@@ -58,6 +72,13 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            } else {
+                // PRs and unconfigured contributors must never create a
+                // differently signed APK for the production package name.
+                applicationIdSuffix = ".debug"
+            }
         }
     }
 

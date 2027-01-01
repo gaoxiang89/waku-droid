@@ -23,6 +23,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.waku.mobile.data.PendingDeepLink
 import com.waku.mobile.ui.screens.QrScannerScreen
+import com.waku.mobile.ui.screens.ChatScreen
 import com.waku.mobile.ui.screens.SessionsScreen
 import com.waku.mobile.ui.screens.SettingsScreen
 import com.waku.mobile.ui.screens.TerminalScreen
@@ -32,6 +33,8 @@ import uniffi.waku_mobile_core.ConnectionState
 private object Routes {
     const val SESSIONS = "sessions"
     const val SETTINGS = "settings"
+    const val CHAT = "chat/{hostId}/{chatId}"
+    const val NEW_CHAT = "new-chat"
     const val PAIR = "pair"
     const val TERMINAL = "terminal/{hostId}/{sessionId}/{runtimeId}"
 
@@ -97,6 +100,11 @@ fun WakuNavHost(
             composable(Routes.SESSIONS) {
                 SessionsScreen(
                     viewModel = viewModel,
+                    onChat = { host, id ->
+                        navController.navigate(
+                            if (id.isEmpty()) Routes.NEW_CHAT else "chat/${Uri.encode(host)}/$id",
+                        ) { launchSingleTop = true }
+                    },
                     onOpenSession = { hostId, sessionId, runtimeId ->
                         navController.navigate(Routes.terminalRoute(hostId, sessionId, runtimeId)) {
                             launchSingleTop = true
@@ -116,6 +124,16 @@ fun WakuNavHost(
                 )
             }
 
+            composable(Routes.NEW_CHAT) {
+                ChatScreen(viewModel, "", "") { navController.popBackStack() }
+            }
+            composable(Routes.CHAT) { entry ->
+                ChatScreen(
+                    viewModel,
+                    entry.arguments?.getString("hostId").orEmpty(),
+                    entry.arguments?.getString("chatId").orEmpty(),
+                ) { navController.popBackStack() }
+            }
             composable(
                 route = Routes.TERMINAL,
                 arguments = listOf(

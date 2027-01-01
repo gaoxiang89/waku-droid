@@ -101,8 +101,9 @@ jobs:
       - name: Test Android client
         run: bash mobile/android/gradlew -p mobile/android testDebugUnitTest lintDebug --no-daemon
 
-      - name: Configure APK build variant and signing keystore
+      - name: Configure trusted APK signing
         id: signing
+        if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || inputs.build_type == 'release') }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -116,8 +117,11 @@ jobs:
             HAS_SIGNING="true"
           fi
 
-          # Default to signed release on main pushes (and release dispatch) whenever secrets exist;
-          # fall back to debug on PRs or explicit debug dispatch.
+          # Both variants of the installable app must use the same certificate.
+          if [[ "${INPUT_BUILD_TYPE}" == "debug" && "${HAS_SIGNING}" != "true" ]]; then
+            echo "::error::Debug updates on main require the Android release signing secrets."
+            exit 1
+          fi
           if [[ "${INPUT_BUILD_TYPE}" == "debug" ]]; then
             VARIANT="debug"
           elif [[ "${INPUT_BUILD_TYPE}" == "release" || "${HAS_SIGNING}" == "true" ]]; then
@@ -129,7 +133,7 @@ jobs:
           echo "variant=${VARIANT}" >> "${GITHUB_OUTPUT}"
           echo "has_signing=${HAS_SIGNING}" >> "${GITHUB_OUTPUT}"
 
-          if [[ "${VARIANT}" == "release" && "${HAS_SIGNING}" == "true" ]]; then
+          if [[ "${HAS_SIGNING}" == "true" ]]; then
             KEYSTORE_PATH="${RUNNER_TEMP}/waku-mobile-release.keystore"
             printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
             chmod 600 "${KEYSTORE_PATH}"
@@ -139,31 +143,34 @@ jobs:
             echo "::notice::Release signing secrets not configured; building an unsigned release APK."
           fi
 
-      - name: Assemble Debug APK
-        if: ${{ steps.signing.outputs.variant == 'debug' }}
+      - name: Assemble isolated Debug APK without release keys
+        if: ${{ steps.signing.outputs.has_signing != 'true' && steps.signing.outputs.variant != 'release' }}
         run: bash mobile/android/gradlew -p mobile/android assembleDebug --no-daemon
 
-      - name: Assemble Release APK
-        if: ${{ steps.signing.outputs.variant == 'release' }}
+      - name: Assemble unsigned Release APK
+        if: ${{ steps.signing.outputs.has_signing != 'true' && steps.signing.outputs.variant == 'release' }}
+        run: bash mobile/android/gradlew -p mobile/android assembleRelease --no-daemon
+
+      - name: Assemble and verify signed APK
+        if: ${{ steps.signing.outputs.has_signing == 'true' }}
         env:
+          VARIANT: ${{ steps.signing.outputs.variant }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          bash mobile/android/gradlew -p mobile/android assembleRelease --no-daemon
-          if [[ "${{ steps.signing.outputs.has_signing }}" == "true" ]]; then
-            APK="mobile/android/app/build/outputs/apk/release/app-release.apk"
-            test -f "${APK}"
-            "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose "${APK}"
-          fi
+          bash mobile/android/gradlew -p mobile/android "assemble${VARIANT^}" --no-daemon
+          APK="mobile/android/app/build/outputs/apk/${VARIANT}/app-${VARIANT}.apk"
+          test -f "${APK}"
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose --print-certs "${APK}"
 
       - name: Clean up temporary release keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/waku-mobile-release.keystore"
 
       - name: Upload Debug APK artifact
-        if: ${{ steps.signing.outputs.variant == 'debug' }}
+        if: ${{ steps.signing.outputs.variant != 'release' }}
         uses: actions/upload-artifact@v4
         with:
           name: narel-mobile-android-debug

@@ -1,8 +1,36 @@
 # Narel Mobile (Android)
 
-Focused Android native client for remote CLI conversations (Claude Code, Codex, OpenCode, Shell) hosted on your desktop Narel gateway (`crates/waku-gateway`) across Local, WSL, and SSH hosts.
+Android client for Antigravity and Codex conversations and remote terminals
+on Local, WSL and SSH hosts through the Narel desktop gateway.
 
-> **Product Scope:** Strictly CLI conversations, viewing, chat-style & direct PTY input, screenshot/image staging, and host/gateway connection management. No file tree, code editor, or Git panels.
+## Agent conversations
+
+Use a desktop and host daemon built from this revision (daemon protocol 20).
+Pair a device with full access to the desired hosts. Install and sign in to
+`agy` or `codex` on the host where the project is registered. When the gateway
+advertises `agent_chat_v1`, the home screen opens on conversations. The
+terminal button opens the existing terminal list, where **＋** opens a shell.
+Older gateways and read-only devices retain their terminal view.
+
+On the conversation list, tap **＋** and choose the host, project and agent.
+The branch label shows the current checkout. Sending the first prompt launches
+`agy acp` or `codex app-server` over stdio on that host. The model menu uses
+the host's last advertised models and also accepts an explicit model ID.
+Use the conversation menu to adjust model and permissions between turns.
+The Antigravity choices are default and plan mode. The Codex choices are
+workspace-write and read-only with on-request approvals. The phone can
+answer permission requests, stop the current turn, copy code and expand
+groups of consecutive tool calls. Images use native provider input blocks.
+Other attachments are referenced by their staged host path.
+
+Each active turn runs independently of the phone connection. The foreground
+conversation fetches changed rows by revision while work is in progress.
+Reconnects refresh that view without sending the prompt again. The daemon
+stores transcripts and provider session IDs in `mobile-chats.sqlite3` next
+to its project catalog, scoped to the paired device. Later turns resume
+the provider session. Removing a conversation deletes the mobile history
+on that host and leaves provider history and files intact. Existing PTYs
+remain accessible independently. They are not imported into agent history.
 
 ## Architecture
 
@@ -11,7 +39,7 @@ Focused Android native client for remote CLI conversations (Claude Code, Codex, 
 
 ## Screens
 
-1. **CLI Conversations (`SessionsScreen`)**: Connection status bar, host filter pills (`All`, `Local`, `WSL`, `SSH`), pinned **Needs Attention** cards, flat `Host -> Project` session cards (`Tab 1 · 1/2` badges, status dots, last output preview, exit code chip), and `+` FAB to open a new CLI terminal in a registered project.
+1. **Conversations (`SessionsScreen`, `ChatList`, `ChatScreen`)**: Host filters, running and attention indicators, and structured chat. The terminal list keeps desktop pane badges, output previews and terminal attention cards.
 2. **CLI Terminal (`TerminalScreen`)**: Tap the title to switch sessions or swipe it to move between sibling panes. Use the native composer for CJK input, voice input and attachments, or switch to the direct PTY keyboard. Swipe up on a marked key or press Shift+Enter while it has focus to send its alternate action.
 3. **Connections & Settings (`SettingsScreen`)**: Multi-PC gateway switcher, QR / manual pairing (`narel-pair://v1`), saved/connected host status with remote Reconnect, font size, theme, keep-screen-on, biometric unlock, background monitor service toggle, and custom quick-action macros.
 
@@ -57,15 +85,26 @@ From `mobile/android`:
 
 `.github/workflows/android.yml` builds the Android APK automatically on `main` pushes and PRs touching `mobile/android/**`, `crates/waku-mobile-core/**`, or `crates/waku-gateway-protocol/**`, and supports manual `workflow_dispatch` (`build_type`: `debug` or `release`).
 
-- **Debug builds** require no secrets and upload `narel-mobile-android-debug` (`*.apk`).
-- **Signed Release builds** (optional) use these repository secrets when `build_type=release`:
+- **Debug updates** from a manual `debug` dispatch on `main` require the same
+  signing secrets as Release. They retain `com.waku.mobile` and remain debuggable.
+  Pull requests and unconfigured developer builds use `com.waku.mobile.debug`
+  with a test key, so they install separately. No release keys are passed to PRs.
+- **Signed builds** use these repository secrets:
   - `ANDROID_KEYSTORE_BASE64`: Base64-encoded JKS/PKCS12 keystore file
   - `ANDROID_KEYSTORE_PASSWORD`: Keystore password
   - `ANDROID_KEY_ALIAS`: Signing key alias
   - `ANDROID_KEY_PASSWORD`: Signing key password
   - If any of these secrets are unset on a `release` dispatch, CI builds an unsigned release APK and uploads it as `narel-mobile-android-release`.
 
-Local signed release builds can set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the environment before running `./gradlew assembleRelease`.
+For local Debug and Release builds, set `ANDROID_KEYSTORE_PATH`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`
+together. Without these variables outside CI, Gradle also recognizes the
+existing `~/.waku-keys/waku-mobile-release.keystore` and reads the
+`Key Alias` and `Store/Key Password` fields from `~/.waku-keys/keystore-info.txt`.
+An incomplete configuration fails the build. Keep both files outside the
+repository and distribute only APKs. An older Debug build signed with a
+different certificate under `com.waku.mobile` requires a one-time uninstall
+and re-pairing. A matching signature does not enable version downgrades.
 
 ## Gateway configuration and security
 

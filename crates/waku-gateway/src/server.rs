@@ -78,6 +78,7 @@ const LIST_TERMINALS_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn supported_capabilities() -> Vec<String> {
     vec![
+        waku_gateway_protocol::CAPABILITY_AGENT_CHAT.to_string(),
         CAPABILITY_BINARY_TERMINAL_OUTPUT.to_string(),
         CAPABILITY_TERMINAL_ATTACHMENTS.to_string(),
         CAPABILITY_RESIZE_TAKEOVER.to_string(),
@@ -1640,6 +1641,7 @@ fn ordered_session_id(cmd: &GatewayCommand) -> Option<Uuid> {
 
 fn command_audit_name(cmd: &GatewayCommand) -> &'static str {
     match cmd {
+        GatewayCommand::Agent { .. } => "agent",
         GatewayCommand::ListHosts => "listHosts",
         GatewayCommand::ReconnectHost { .. } => "reconnectHost",
         GatewayCommand::ListSessions { .. } => "listSessions",
@@ -1657,6 +1659,7 @@ fn command_audit_name(cmd: &GatewayCommand) -> &'static str {
 
 fn command_host_id(cmd: &GatewayCommand) -> Option<&str> {
     match cmd {
+        GatewayCommand::Agent { host_id, .. } => Some(host_id),
         GatewayCommand::ReconnectHost { host_id }
         | GatewayCommand::AckSessionAttention { host_id, .. }
         | GatewayCommand::AttachTerminal { host_id, .. }
@@ -1812,6 +1815,49 @@ async fn dispatch_standard_command(
     command: GatewayCommand,
 ) -> ResponseOutcome {
     match command {
+        GatewayCommand::Agent { host_id, request } => {
+            use waku_protocol::protocol::AgentAction;
+            if let Err(error) =
+                check_host_allowed(shared, conn.device_id, policy, &host_id, "agent")
+            {
+                return error;
+            }
+            let Ok(action) = serde_json::from_value::<AgentAction>(request) else {
+                return err_outcome(ERR_INVALID_ARGUMENT, "invalid agent request");
+            };
+            let root = match &action {
+                AgentAction::Project { project_id } | AgentAction::Send { project_id, .. } => {
+                    let catalog = shared.catalog.read();
+                    let Some(project) = catalog
+                        .find_host(&host_id)
+                        .and_then(|host| host.projects.iter().find(|p| p.id == *project_id))
+                    else {
+                        return err_outcome(
+                            ERR_PROJECT_NOT_FOUND,
+                            "project not registered on this host",
+                        );
+                    };
+                    Some(project.root.clone())
+                }
+                _ => None,
+            };
+            let client = match lookup_host_client(shared, &host_id) {
+                Ok(client) => client,
+                Err(error) => return error,
+            };
+            let command = waku_protocol::Command::Agent {
+                owner: conn.device_id,
+                root,
+                action,
+            };
+            match daemon_request(client, Uuid::nil(), Uuid::nil(), command).await {
+                Ok(waku_protocol::ResponsePayload::Agent { result }) => {
+                    ok_outcome(ResponsePayload::Agent { result })
+                }
+                Ok(_) => err_outcome(ERR_INTERNAL, "unexpected agent response"),
+                Err(error) => error,
+            }
+        }
         GatewayCommand::ListHosts => {
             let catalog = shared.catalog.read();
             let hosts: Vec<HostSummary> = catalog

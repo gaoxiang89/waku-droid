@@ -472,6 +472,26 @@ impl MobileClient {
         shared_runtime().block_on(async move { reconnect_host_async(&inner, host_id).await })
     }
 
+    /// Agent payloads are JSON across UniFFI so new timeline items don't
+    /// require a new native ABI. They never pass through the PTY write queue.
+    pub fn agent_request(&self, host_id: String, json: String) -> Result<String, MobileError> {
+        let request = serde_json::from_str(&json)
+            .map_err(|err| MobileError::invalid_argument(err.to_string()))?;
+        shared_runtime().block_on(async {
+            let conn = self.inner.active_online_connection()?;
+            match conn
+                .send_rpc(
+                    GatewayCommand::Agent { host_id, request },
+                    self.inner.options.rpc_timeout,
+                )
+                .await?
+            {
+                ResponsePayload::Agent { result } => Ok(result.to_string()),
+                _ => Err(MobileError::protocol("unexpected agent response")),
+            }
+        })
+    }
+
     /// List flattened CLI sessions across all hosts (or filtered to a single `host_id`).
     pub fn list_sessions(
         &self,

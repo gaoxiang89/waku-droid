@@ -15,6 +15,7 @@ macro_rules! tr {
     };
 }
 
+mod agent;
 pub mod command_env;
 pub mod daemon;
 mod fs_ext;

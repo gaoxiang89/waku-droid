@@ -83,6 +83,7 @@ import uniffi.waku_mobile_core.MobileSessionSummary
 @Composable
 fun SessionsScreen(
     viewModel: AppViewModel,
+    onChat: (String, String) -> Unit,
     onOpenSession: (hostId: String, sessionId: String, runtimeId: String) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenPairing: () -> Unit,
@@ -99,6 +100,12 @@ fun SessionsScreen(
 
     val isReadOnly = helloInfo?.permissionTier == MobilePermissionTier.READ_ONLY ||
         (helloInfo == null && activeGateway?.isReadOnly == true)
+
+    val supportsChats = !isReadOnly && helloInfo?.capabilities?.contains("agent_chat_v1") == true
+    var showTerminals by androidx.compose.runtime.saveable.rememberSaveable(activeGateway?.deviceId) {
+        mutableStateOf(false)
+    }
+    val chats = supportsChats && !showTerminals
 
     val hostById = remember(hosts) { hosts.associateBy { it.id } }
 
@@ -158,7 +165,7 @@ fun SessionsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = "Narel",
+                                text = if (chats) "对话" else "Narel",
                                 style = MaterialTheme.typography.titleLarge,
                             )
                             if (activeGateway != null) {
@@ -205,6 +212,15 @@ fun SessionsScreen(
                     }
                 },
                 actions = {
+                    if (supportsChats) {
+                        if (chats) {
+                            IconButton(onClick = { showTerminals = true }) {
+                                Icon(Icons.Rounded.Terminal, contentDescription = "打开终端列表")
+                            }
+                        } else {
+                            TextButton(onClick = { showTerminals = false }) { Text("对话") }
+                        }
+                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
@@ -218,12 +234,12 @@ fun SessionsScreen(
         floatingActionButton = {
             if (canOpenTerminal) {
                 FloatingActionButton(
-                    onClick = { showNewTerminalDialog = true },
+                    onClick = { if (chats) onChat("", "") else showNewTerminalDialog = true },
                     shape = RoundedCornerShape(16.dp),
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "新建终端")
+                    Icon(Icons.Rounded.Add, contentDescription = if (chats) "新建对话" else "新建终端")
                 }
             }
         },
@@ -265,7 +281,9 @@ fun SessionsScreen(
                         .fillMaxWidth()
                         .weight(1f),
                 ) {
-                    LazyColumn(
+                    if (chats) {
+                        ChatList(viewModel, hosts, hostFilter, isRefreshing, onChat)
+                    } else LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
                             start = 14.dp,

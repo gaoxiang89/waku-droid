@@ -337,7 +337,7 @@ class GatewayRepository(
     }
 
     @MainThread
-    private suspend fun <T> request(error: String, call: (MobileClient) -> T): Result<T> {
+    private suspend fun <T> request(error: String?, call: (MobileClient) -> T): Result<T> {
         val current = client ?: return Result.failure(IllegalStateException("No gateway connected"))
         val result = runCatching {
             withContext(Dispatchers.IO) {
@@ -346,8 +346,15 @@ class GatewayRepository(
             }
         }
         if (client !== current) return Result.failure(IllegalStateException("Gateway changed"))
-        return result.onFailure { emitError("$error: ${formatException(it)}") }
+        return result.onFailure { if (error != null) emitError("$error: ${formatException(it)}") }
     }
+
+    suspend fun agent(hostId: String, action: org.json.JSONObject): org.json.JSONObject =
+        request(null) { org.json.JSONObject(it.agentRequest(hostId, action.toString())) }.getOrThrow()
+
+    suspend fun stageChatAttachment(hostId: String, name: String, bytes: ByteArray): String =
+        request(null) { requireNotNull(it.stageTerminalAttachment(hostId, name, bytes).stagedPath) }
+            .getOrThrow()
 
     @MainThread
     suspend fun refreshHostsAndSessions(): Result<Unit> =

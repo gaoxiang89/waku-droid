@@ -16,13 +16,14 @@ pub use binary::{
 };
 pub use pairing::{PairError, PairRequest, PairResponse};
 pub use protocol::{
-    AttentionKind, CAPABILITY_ATTENTION_ACK, CAPABILITY_BINARY_TERMINAL_OUTPUT,
-    CAPABILITY_RESIZE_TAKEOVER, CAPABILITY_TERMINAL_ATTACHMENTS, ClientMessage,
-    DEFAULT_GATEWAY_PORT, ERR_FORBIDDEN, ERR_HOST_NOT_ALLOWED, ERR_INTERNAL, ERR_INVALID_ARGUMENT,
-    ERR_PROJECT_NOT_FOUND, ERR_QUOTA_EXCEEDED, ERR_READ_ONLY, ERR_SESSION_NOT_FOUND,
-    ERR_UNAUTHORIZED, ERR_UNSUPPORTED_COMMAND, GATEWAY_PROTOCOL_VERSION, GatewayCommand,
-    GatewayEvent, GatewayRequest, HostConnectionState, HostKind, HostProjectSummary, HostSummary,
-    MAX_ATTACHMENT_BYTES, MAX_GATEWAY_MESSAGE_BYTES, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PermissionTier, ProtocolVersionMismatch, ResizeController, ResponseOutcome, ResponsePayload,
-    RpcError, ServerMessage, SessionSummary, TerminalSnapshot, negotiate_protocol_version,
+    AttentionKind, CAPABILITY_AGENT_CHAT, CAPABILITY_ATTENTION_ACK,
+    CAPABILITY_BINARY_TERMINAL_OUTPUT, CAPABILITY_RESIZE_TAKEOVER, CAPABILITY_TERMINAL_ATTACHMENTS,
+    ClientMessage, DEFAULT_GATEWAY_PORT, ERR_FORBIDDEN, ERR_HOST_NOT_ALLOWED, ERR_INTERNAL,
+    ERR_INVALID_ARGUMENT, ERR_PROJECT_NOT_FOUND, ERR_QUOTA_EXCEEDED, ERR_READ_ONLY,
+    ERR_SESSION_NOT_FOUND, ERR_UNAUTHORIZED, ERR_UNSUPPORTED_COMMAND, GATEWAY_PROTOCOL_VERSION,
+    GatewayCommand, GatewayEvent, GatewayRequest, HostConnectionState, HostKind,
+    HostProjectSummary, HostSummary, MAX_ATTACHMENT_BYTES, MAX_GATEWAY_MESSAGE_BYTES,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PermissionTier, ProtocolVersionMismatch, ResizeController,
+    ResponseOutcome, ResponsePayload, RpcError, ServerMessage, SessionSummary, TerminalSnapshot,
+    negotiate_protocol_version,
 };

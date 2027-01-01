@@ -16,7 +16,7 @@ use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 /// surfaces as a broken feature instead of a version mismatch the app can
 /// repair. A client and daemon that disagree here are refused at the
 /// handshake, and the desktop replaces a stale local or remote daemon.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 pub const DAEMON_TOKEN_ENV: &str = "WAKU_DAEMON_TOKEN";
 pub const DAEMON_ADDRESS_ENV: &str = "WAKU_DAEMON_ADDRESS";
@@ -95,6 +95,12 @@ pub struct ReplayCursor {
     rename_all_fields = "camelCase"
 )]
 pub enum Command {
+    Agent {
+        owner: Uuid,
+        /// Resolved from the desktop catalog, never from a mobile path.
+        root: Option<PathBuf>,
+        action: AgentAction,
+    },
     /// Project catalog persisted on the daemon host.
     LoadProjects,
     SaveProjects {
@@ -152,6 +158,55 @@ pub enum Command {
         colors: Option<TerminalThemeColors>,
     },
     ListTerminals,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentKind {
+    Agy,
+    Codex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AgentAction {
+    List {},
+    Project {
+        project_id: Uuid,
+    },
+    Read {
+        id: Uuid,
+        after: Option<u64>,
+    },
+    Send {
+        id: Uuid,
+        project_id: Uuid,
+        message_id: Uuid,
+        provider: AgentKind,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<PathBuf>,
+        model: Option<String>,
+        #[serde(default)]
+        plan: bool,
+    },
+    Respond {
+        id: Uuid,
+        token: Uuid,
+        option: String,
+    },
+    Cancel {
+        id: Uuid,
+        message_id: Uuid,
+    },
+    Delete {
+        id: Uuid,
+    },
 }
 
 /// Generic sequenced event frame used for streaming terminal output.
@@ -236,6 +291,9 @@ pub enum ResponseOutcome {
     rename_all_fields = "camelCase"
 )]
 pub enum ResponsePayload {
+    Agent {
+        result: serde_json::Value,
+    },
     Ack,
     Projects {
         projects: Vec<Project>,

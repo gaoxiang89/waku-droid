@@ -58,6 +58,7 @@ fn local_terminal_layouts(path: &Path) -> Vec<serde_json::Value> {
 }
 
 pub struct WakuBackend {
+    agents: crate::agent::Agents,
     terminals: Mutex<HashMap<Uuid, (Uuid, PathBuf, crate::terminal::DaemonTerminal)>>,
     #[cfg(all(test, unix))]
     terminal_shell: Option<alacritty_terminal::tty::Shell>,
@@ -68,6 +69,9 @@ pub struct WakuBackend {
 impl WakuBackend {
     pub fn new(project_store: crate::project_store::ProjectStore) -> anyhow::Result<Self> {
         Ok(Self {
+            agents: crate::agent::Agents::new(
+                project_store.path().with_file_name("mobile-chats.sqlite3"),
+            ),
             terminals: Mutex::new(HashMap::new()),
             #[cfg(all(test, unix))]
             terminal_shell: None,
@@ -169,6 +173,22 @@ impl Backend for WakuBackend {
         let terminal_id = request.session_id;
         let runtime_id = request.runtime_id;
         match request.command {
+            Command::Agent {
+                owner,
+                root,
+                action,
+            } => {
+                if matches!(
+                    action,
+                    waku_protocol::protocol::AgentAction::Send { .. }
+                        | waku_protocol::protocol::AgentAction::Project { .. }
+                ) {
+                    ensure_shell_environment();
+                }
+                Ok(ResponsePayload::Agent {
+                    result: self.agents.handle(owner, root, action)?,
+                })
+            }
             Command::LoadProjects => Ok(ResponsePayload::Projects {
                 projects: self.projects.load()?,
             }),

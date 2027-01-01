@@ -27,6 +27,7 @@ pub const CAPABILITY_BINARY_TERMINAL_OUTPUT: &str = "binary_terminal_output";
 
 /// Capability: chunked image/file staging into terminal sessions.
 pub const CAPABILITY_TERMINAL_ATTACHMENTS: &str = "terminal_attachments";
+pub const CAPABILITY_AGENT_CHAT: &str = "agent_chat_v1";
 
 /// Capability: explicit PTY resize takeover coordination with desktop.
 pub const CAPABILITY_RESIZE_TAKEOVER: &str = "resize_takeover";
@@ -266,6 +267,12 @@ pub struct GatewayRequest {
     rename_all_fields = "camelCase"
 )]
 pub enum GatewayCommand {
+    /// Versioned agent actions. The gateway decodes the closed daemon action
+    /// enum and supplies the authenticated device and registered project root.
+    Agent {
+        host_id: String,
+        request: serde_json::Value,
+    },
     ListHosts,
     ReconnectHost {
         host_id: String,
@@ -394,6 +401,9 @@ pub enum ResponseOutcome {
     rename_all_fields = "camelCase"
 )]
 pub enum ResponsePayload {
+    Agent {
+        result: serde_json::Value,
+    },
     Ack,
     Hosts {
         hosts: Vec<HostSummary>,

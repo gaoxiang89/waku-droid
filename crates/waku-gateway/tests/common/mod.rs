@@ -192,10 +192,19 @@ pub async fn pair_and_connect(
     )
     .await;
     let hello = recv_server_msg(&mut ws, Duration::from_secs(3)).await;
-    assert!(
-        matches!(hello, ServerMessage::Hello { .. }),
-        "expected ServerMessage::Hello, got {hello:?}"
-    );
+    let ServerMessage::Hello {
+        capabilities,
+        permission_tier,
+        ..
+    } = hello
+    else {
+        panic!("expected ServerMessage::Hello, got {hello:?}");
+    };
+    assert_eq!(permission_tier, tier);
+    if tier == PermissionTier::Full {
+        // Android uses this literal on reconnect to choose the chat home screen.
+        assert!(capabilities.iter().any(|name| name == "agent_chat_v1"));
+    }
     (pair, ws)
 }
 
@@ -515,6 +524,15 @@ fn handle_mock_daemon_cmd(
 ) -> DaemonResponseOutcome {
     let mut guard = state.lock();
     match cmd {
+        DaemonCommand::Agent {
+            owner,
+            root,
+            action,
+        } => DaemonResponseOutcome::Ok {
+            payload: DaemonResponsePayload::Agent {
+                result: serde_json::json!({"owner":owner,"root":root,"request":action}),
+            },
+        },
         DaemonCommand::ListTerminals => {
             let terminals = guard
                 .terminals
