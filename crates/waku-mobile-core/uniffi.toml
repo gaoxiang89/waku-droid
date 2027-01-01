@@ -1,0 +1,4 @@
+[bindings.kotlin]
+android = true
+# Reference.reachabilityFence requires Android API 28, but the app supports API 26.
+java_8_compatible = true

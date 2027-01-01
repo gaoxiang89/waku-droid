@@ -1,38 +1,35 @@
 package com.waku.mobile.terminal
 
 import android.util.Log
+import androidx.annotation.MainThread
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
 
 /**
  * Bridges remote PTY snapshot/stream byte chunks from `waku-mobile-core` into a Termux
  * [TerminalEmulator] without spawning any local Android subprocess.
  *
- * All mutations to [emulator] are serialized under [lock] so background Rust callbacks
- * and Android UI draws/reads never race.
+ * The renderer reads mutable Termux rows directly. All access, including resize,
+ * must stay on the same thread as Android drawing.
  */
 class RemoteTerminalBridge(
     initialCols: Int = DEFAULT_COLS,
     initialRows: Int = DEFAULT_ROWS,
     private val onEmulatorReplyBytes: (ByteArray) -> Unit = {},
     private val onCopyToClipboard: (String) -> Unit = {},
-    private val onScreenMutated: () -> Unit = {},
 ) {
-    private val lock = Any()
-
     private val _cols = MutableStateFlow(initialCols.coerceAtLeast(MIN_COLS))
     val cols: StateFlow<Int> = _cols.asStateFlow()
 
     private val _rows = MutableStateFlow(initialRows.coerceAtLeast(MIN_ROWS))
     val rows: StateFlow<Int> = _rows.asStateFlow()
-
-    private val _transcriptText = MutableStateFlow("")
-    val transcriptText: StateFlow<String> = _transcriptText.asStateFlow()
 
     private val _cursorKeysAppMode = MutableStateFlow(false)
     val cursorKeysAppMode: StateFlow<Boolean> = _cursorKeysAppMode.asStateFlow()
@@ -42,6 +39,14 @@ class RemoteTerminalBridge(
 
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision.asStateFlow()
+
+    val transcriptText = flow {
+        revision.collect {
+            emit(extractPlainText())
+            // StateFlow conflates intervening output, including the final partial burst.
+            delay(250)
+        }
+    }
 
     private val sessionClient = object : TerminalSessionClient {
         override fun onTextChanged(changedSession: TerminalSession?) = Unit
@@ -96,14 +101,11 @@ class RemoteTerminalBridge(
         override fun onColorsChanged() = Unit
     }
 
-    @Volatile
-    private var _emulator: TerminalEmulator = createEmulator(
+    var emulator: TerminalEmulator = createEmulator(
         initialCols.coerceAtLeast(MIN_COLS),
         initialRows.coerceAtLeast(MIN_ROWS),
     )
-
-    val emulator: TerminalEmulator
-        get() = _emulator
+        private set
 
     private fun createEmulator(cols: Int, rows: Int): TerminalEmulator {
         return TerminalEmulator(
@@ -115,10 +117,7 @@ class RemoteTerminalBridge(
         )
     }
 
-    /**
-     * Apply a snapshot from `onTerminalSnapshot` / `attachTerminal`.
-     * When [reset] is `true`, resets/rebuilds the emulator at [cols] x [rows] before feeding [data].
-     */
+    @MainThread
     fun applySnapshot(
         reset: Boolean,
         cols: Int,
@@ -127,86 +126,45 @@ class RemoteTerminalBridge(
     ) {
         val safeCols = cols.coerceIn(MIN_COLS, MAX_COLS)
         val safeRows = rows.coerceIn(MIN_ROWS, MAX_ROWS)
-        synchronized(lock) {
-            if (reset) {
-                _emulator = createEmulator(safeCols, safeRows)
-            } else if (_emulator.mColumns != safeCols || _emulator.mRows != safeRows) {
-                _emulator.resize(safeCols, safeRows)
-            }
-            if (data.isNotEmpty()) {
-                _emulator.append(data, data.size)
-            }
-            syncDerivedStateLocked()
+        if (reset) {
+            emulator = createEmulator(safeCols, safeRows)
+        } else if (emulator.mColumns != safeCols || emulator.mRows != safeRows) {
+            emulator.resize(safeCols, safeRows)
         }
-        onScreenMutated()
+        if (data.isNotEmpty()) emulator.append(data, data.size)
+        syncDerivedState()
     }
 
-    /**
-     * Append live output bytes delivered by `onTerminalOutput`.
-     */
+    @MainThread
     fun appendOutput(data: ByteArray) {
         if (data.isEmpty()) return
-        synchronized(lock) {
-            _emulator.append(data, data.size)
-            syncDerivedStateLocked()
-        }
-        onScreenMutated()
+        emulator.append(data, data.size)
+        syncDerivedState()
     }
 
-    /**
-     * Resize the local emulator viewport (e.g., on `onTerminalResized` or Mobile Fit).
-     */
+    @MainThread
     fun resize(cols: Int, rows: Int) {
         val safeCols = cols.coerceIn(MIN_COLS, MAX_COLS)
         val safeRows = rows.coerceIn(MIN_ROWS, MAX_ROWS)
-        synchronized(lock) {
-            if (_emulator.mColumns != safeCols || _emulator.mRows != safeRows) {
-                _emulator.resize(safeCols, safeRows)
-                syncDerivedStateLocked()
-            }
+        if (emulator.mColumns != safeCols || emulator.mRows != safeRows) {
+            emulator.resize(safeCols, safeRows)
+            syncDerivedState()
         }
-        onScreenMutated()
     }
 
-    /**
-     * Reset to a clean blank screen (when switching to a different CLI session).
-     */
+    @MainThread
     fun clear(cols: Int = DEFAULT_COLS, rows: Int = DEFAULT_ROWS) {
-        val safeCols = cols.coerceIn(MIN_COLS, MAX_COLS)
-        val safeRows = rows.coerceIn(MIN_ROWS, MAX_ROWS)
-        synchronized(lock) {
-            _emulator = createEmulator(safeCols, safeRows)
-            syncDerivedStateLocked()
-        }
-        onScreenMutated()
+        applySnapshot(true, cols, rows, byteArrayOf())
     }
 
-    /**
-     * Extract clean selectable plain text for **Text Reader mode**.
-     */
-    fun extractPlainText(): String {
-        synchronized(lock) {
-            return extractPlainTextLocked()
-        }
-    }
+    @MainThread
+    private fun extractPlainText(): String = emulator.screen.transcriptTextWithFullLinesJoined.trimEnd()
 
-    private fun extractPlainTextLocked(): String {
-        val screen = _emulator.screen ?: return ""
-        val joined = runCatching { screen.transcriptTextWithFullLinesJoined }.getOrNull()
-        val raw = if (!joined.isNullOrEmpty()) {
-            joined
-        } else {
-            runCatching { screen.transcriptText }.getOrDefault("")
-        }
-        return raw.trimEnd()
-    }
-
-    private fun syncDerivedStateLocked() {
-        _cols.value = _emulator.mColumns
-        _rows.value = _emulator.mRows
-        _cursorKeysAppMode.value = _emulator.isCursorKeysApplicationMode
-        _keypadAppMode.value = _emulator.isKeypadApplicationMode
-        _transcriptText.value = extractPlainTextLocked()
+    private fun syncDerivedState() {
+        _cols.value = emulator.mColumns
+        _rows.value = emulator.mRows
+        _cursorKeysAppMode.value = emulator.isCursorKeysApplicationMode
+        _keypadAppMode.value = emulator.isKeypadApplicationMode
         _revision.value = _revision.value + 1L
     }
 

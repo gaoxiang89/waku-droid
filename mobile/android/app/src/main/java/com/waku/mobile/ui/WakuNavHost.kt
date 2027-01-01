@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -25,17 +26,14 @@ import com.waku.mobile.ui.screens.QrScannerScreen
 import com.waku.mobile.ui.screens.SessionsScreen
 import com.waku.mobile.ui.screens.SettingsScreen
 import com.waku.mobile.ui.screens.TerminalScreen
+import kotlinx.coroutines.launch
+import uniffi.waku_mobile_core.ConnectionState
 
 private object Routes {
     const val SESSIONS = "sessions"
     const val SETTINGS = "settings"
-    const val PAIR = "pair?uri={uri}"
+    const val PAIR = "pair"
     const val TERMINAL = "terminal/{hostId}/{sessionId}/{runtimeId}"
-
-    fun pairRoute(uri: String? = null): String {
-        val encoded = if (uri.isNullOrBlank()) "" else Uri.encode(uri)
-        return "pair?uri=$encoded"
-    }
 
     fun terminalRoute(hostId: String, sessionId: String, runtimeId: String): String {
         return "terminal/${Uri.encode(hostId)}/${Uri.encode(sessionId)}/${Uri.encode(runtimeId)}"
@@ -48,9 +46,10 @@ fun WakuNavHost(
 ) {
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
     val pendingDeepLink by viewModel.pendingDeepLink.collectAsStateWithLifecycle()
-    val sessions by viewModel.sessions.collectAsStateWithLifecycle()
+    val connection by viewModel.connectionState.collectAsStateWithLifecycle()
     val pairingState by viewModel.pairingState.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
@@ -59,29 +58,29 @@ fun WakuNavHost(
         }
     }
 
-    LaunchedEffect(pendingDeepLink, sessions) {
+    LaunchedEffect(pendingDeepLink, connection is ConnectionState.Online) {
         when (val link = pendingDeepLink) {
             is PendingDeepLink.PairUri -> {
                 viewModel.consumeDeepLink()
-                navController.navigate(Routes.pairRoute(link.uri)) {
+                viewModel.previewPairing(link.uri)
+                navController.navigate(Routes.PAIR) {
                     launchSingleTop = true
                 }
             }
 
             is PendingDeepLink.OpenSession -> {
-                val matched = sessions.firstOrNull {
-                    it.hostId == link.hostId && it.sessionId == link.sessionId
-                }
+                if (connection !is ConnectionState.Online) return@LaunchedEffect
+                val matched = viewModel.resolveSession(link)
+                if (viewModel.pendingDeepLink.value != link) return@LaunchedEffect
+                viewModel.consumeDeepLink()
                 if (matched != null) {
-                    viewModel.consumeDeepLink()
                     navController.navigate(
                         Routes.terminalRoute(matched.hostId, matched.sessionId, matched.runtimeId),
                     ) {
                         launchSingleTop = true
                     }
                 } else {
-                    // Refresh sessions once in case notification arrived while app was cold
-                    viewModel.refreshAll()
+                    scope.launch { snackbarHostState.showSnackbar("This CLI session is no longer available.") }
                 }
             }
 
@@ -110,7 +109,7 @@ fun WakuNavHost(
                     },
                     onOpenPairing = {
                         viewModel.clearPairingError()
-                        navController.navigate(Routes.pairRoute()) {
+                        navController.navigate(Routes.PAIR) {
                             launchSingleTop = true
                         }
                     },
@@ -125,9 +124,9 @@ fun WakuNavHost(
                     navArgument("runtimeId") { type = NavType.StringType },
                 ),
             ) { entry ->
-                val hostId = Uri.decode(entry.arguments?.getString("hostId").orEmpty())
-                val sessionId = Uri.decode(entry.arguments?.getString("sessionId").orEmpty())
-                val runtimeId = Uri.decode(entry.arguments?.getString("runtimeId").orEmpty())
+                val hostId = entry.arguments?.getString("hostId").orEmpty()
+                val sessionId = entry.arguments?.getString("sessionId").orEmpty()
+                val runtimeId = entry.arguments?.getString("runtimeId").orEmpty()
 
                 TerminalScreen(
                     viewModel = viewModel,
@@ -154,7 +153,7 @@ fun WakuNavHost(
                     viewModel = viewModel,
                     onOpenPairing = {
                         viewModel.clearPairingError()
-                        navController.navigate(Routes.pairRoute()) {
+                        navController.navigate(Routes.PAIR) {
                             launchSingleTop = true
                         }
                     },
@@ -162,24 +161,14 @@ fun WakuNavHost(
                 )
             }
 
-            composable(
-                route = Routes.PAIR,
-                arguments = listOf(
-                    navArgument("uri") {
-                        type = NavType.StringType
-                        defaultValue = ""
-                    },
-                ),
-            ) { entry ->
-                val initialUri = Uri.decode(entry.arguments?.getString("uri").orEmpty())
-                    .takeIf { it.isNotBlank() }
-
+            composable(Routes.PAIR) {
                 QrScannerScreen(
-                    initialPairingUri = initialUri,
+                    pendingGatewayUrl = pairingState.pending?.gatewayUrl,
                     isPairing = pairingState.isPairing,
                     errorMessage = pairingState.errorMessage,
-                    onPairWithUri = { uri, deviceName ->
-                        viewModel.pairWithUri(uri, deviceName) {
+                    onPreviewUri = viewModel::previewPairing,
+                    onConfirmPairing = { deviceName ->
+                        viewModel.confirmPairing(deviceName) {
                             navController.popBackStack(Routes.SESSIONS, inclusive = false)
                         }
                     },

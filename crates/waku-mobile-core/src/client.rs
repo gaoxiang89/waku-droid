@@ -951,7 +951,9 @@ async fn dial_websocket(
     ws_config.max_frame_size = Some(MAX_GATEWAY_MESSAGE_BYTES);
 
     let connector = if ws_url.scheme() == "wss" {
-        Some(Connector::Rustls(tls::shared_client_config()))
+        Some(Connector::Rustls(
+            tls::shared_client_config(ws_url).map_err(|err| err.to_string())?,
+        ))
     } else {
         Some(Connector::Plain)
     };
@@ -1564,12 +1566,10 @@ async fn execute_attach_on_connection(
         }
     };
 
-    let applied = inner.streams.lock().apply_snapshot(
-        &req.host_id,
-        req.session_id,
-        req.runtime_id,
-        &snapshot,
-    );
+    // The socket reader can process the next binary frame as soon as the RPC
+    // resolves. Keep it behind the snapshot and any buffered output in the FIFO.
+    let mut streams = inner.streams.lock();
+    let applied = streams.apply_snapshot(&req.host_id, req.session_id, req.runtime_id, &snapshot);
 
     let mobile_snapshot = MobileTerminalSnapshot::from_protocol(
         req.host_id.clone(),
@@ -1592,6 +1592,7 @@ async fn execute_attach_on_connection(
         });
     }
 
+    drop(streams);
     if let Some(followup) = applied.followup_resync {
         spawn_resync_attach(Arc::clone(inner), Arc::clone(active_conn), followup);
     }

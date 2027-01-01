@@ -1,8 +1,12 @@
 package com.waku.mobile.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Image
@@ -63,6 +68,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +77,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.waku.mobile.data.TerminalDisplayMode
 import com.waku.mobile.data.TerminalInputMode
@@ -83,6 +91,7 @@ import com.waku.mobile.ui.theme.WakuStatusColors
 import uniffi.waku_mobile_core.ConnectionState
 import uniffi.waku_mobile_core.MobilePermissionTier
 import uniffi.waku_mobile_core.MobileResizeController
+import java.io.File
 import java.nio.charset.StandardCharsets
 
 /**
@@ -91,7 +100,7 @@ import java.nio.charset.StandardCharsets
  * - Sibling-pane switcher pills (other sessions in same project)
  * - Display Mode selector: Follow Desktop / Mobile Fit (disabled when RemoteDesktop) / Text Reader
  * - Non-blocking "Reconnecting... (input paused)" banner preserving the last rendered frame
- * - Center: Termux TerminalView canvas OR Text Reader SelectionContainer
+ * - Center: Termux renderer OR Text Reader SelectionContainer
  * - Bottom: Default Native Chat Composer (CJK IME + voice + image upload + quick-action pills)
  *   with 1-tap toggle to Direct PTY Keyboard Mode + Extra Keys bar
  * - Strictly enforces ReadOnly permission tier
@@ -112,14 +121,13 @@ fun TerminalScreen(
     val activeGateway by viewModel.activeGateway.collectAsStateWithLifecycle()
     val hosts by viewModel.hosts.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
-    val activeTerminal by viewModel.activeTerminal.collectAsStateWithLifecycle()
+    val attached by viewModel.activeTerminal.collectAsStateWithLifecycle()
+    val activeTerminal = attached?.takeIf { it.matches(hostId, sessionId, runtimeId) }
     val composerDrafts by viewModel.composerDrafts.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
 
     val bridge = viewModel.terminalBridge
     val terminalRevision by bridge.revision.collectAsStateWithLifecycle()
-    val emulatorCols by bridge.cols.collectAsStateWithLifecycle()
-    val transcriptText by bridge.transcriptText.collectAsStateWithLifecycle()
     val cursorAppMode by bridge.cursorKeysAppMode.collectAsStateWithLifecycle()
 
     var showMoreMenu by remember { mutableStateOf(false) }
@@ -128,7 +136,10 @@ fun TerminalScreen(
     var altLatched by remember { mutableStateOf(false) }
     var lastRequestedFitGrid by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
-    LaunchedEffect(hostId, sessionId, runtimeId) {
+    BackHandler(onBack = onBack)
+    val isOnline = connectionState is ConnectionState.Online
+    LaunchedEffect(hostId, sessionId, runtimeId, isOnline) {
+        if (!isOnline || activeTerminal != null) return@LaunchedEffect
         lastRequestedFitGrid = null
         viewModel.attachToSession(hostId, sessionId, runtimeId)
     }
@@ -148,13 +159,8 @@ fun TerminalScreen(
         }
     }
 
-    val effectiveRuntimeId = activeTerminal?.takeIf {
-        it.hostId == hostId && it.sessionId == sessionId
-    }?.runtimeId ?: runtimeId
-
     val isReadOnly = helloInfo?.permissionTier == MobilePermissionTier.READ_ONLY ||
         (helloInfo == null && activeGateway?.isReadOnly == true)
-    val isOnline = connectionState is ConnectionState.Online
     val isExited = activeTerminal?.exited ?: currentSession?.exited ?: false
     val controlledBy = activeTerminal?.controlledBy ?: MobileResizeController.UNCONTROLLED
     val isRemoteDesktopLocked = controlledBy == MobileResizeController.REMOTE_DESKTOP
@@ -164,7 +170,7 @@ fun TerminalScreen(
     } else {
         activeTerminal?.inputMode ?: TerminalInputMode.COMPOSER
     }
-    val canWrite = !isReadOnly && isOnline && !isExited
+    val canWrite = !isReadOnly && isOnline && !isExited && activeTerminal?.attaching == false
 
     val hostName = hostSummary?.name ?: hostId
     val projectName = currentSession?.projectName ?: "General"
@@ -174,6 +180,34 @@ fun TerminalScreen(
 
     val draftKey = sessionKey(hostId, sessionId)
     val draftText = composerDrafts[draftKey].orEmpty()
+    val canSubmit = canWrite && draftText.isNotBlank() && activeTerminal?.uploadingAttachment != true
+    var showAttachmentMenu by remember { mutableStateOf(false) }
+    var pendingPhoto by rememberSaveable(hostId, sessionId) { mutableStateOf<String?>(null) }
+    fun photoUri(file: File) = FileProvider.getUriForFile(context, "${context.packageName}.photos", file)
+    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val file = pendingPhoto?.let { File(it) } ?: return@rememberLauncherForActivityResult
+        pendingPhoto = null
+        if (success) {
+            viewModel.uploadImageAttachment(context.contentResolver, photoUri(file), hostId, sessionId, file)
+        } else {
+            file.delete()
+        }
+    }
+    fun launchCamera() {
+        try {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val file = File.createTempFile("photo-", ".jpg", dir)
+            pendingPhoto = file.path
+            takePicture.launch(photoUri(file))
+        } catch (_: Exception) {
+            pendingPhoto?.let { File(it).delete() }
+            pendingPhoto = null
+            Toast.makeText(context, "Camera unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) launchCamera()
+    }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -375,7 +409,15 @@ fun TerminalScreen(
                     .weight(1f)
                     .background(WakuStatusColors.TerminalBackground),
             ) {
-                if (displayMode == TerminalDisplayMode.TEXT_READER) {
+                if (activeTerminal == null) {
+                    if (isOnline) {
+                        Button(
+                            onClick = { viewModel.attachToSession(hostId, sessionId, runtimeId) },
+                            modifier = Modifier.align(Alignment.Center),
+                        ) { Text("Retry connection") }
+                    }
+                } else if (displayMode == TerminalDisplayMode.TEXT_READER) {
+                    val transcriptText by bridge.transcriptText.collectAsStateWithLifecycle(initialValue = "")
                     TextReaderPane(
                         text = transcriptText,
                         fontSizeSp = preferences.fontSizeSp,
@@ -388,7 +430,6 @@ fun TerminalScreen(
                     TerminalCanvasView(
                         bridge = bridge,
                         revision = terminalRevision,
-                        emulatorCols = emulatorCols,
                         baseFontSizeSp = preferences.fontSizeSp,
                         displayMode = displayMode,
                         inputMode = inputMode,
@@ -400,7 +441,7 @@ fun TerminalScreen(
                             altLatched = false
                         },
                         onSendRawBytes = { bytes ->
-                            viewModel.sendRawBytes(hostId, sessionId, effectiveRuntimeId, bytes)
+                            viewModel.sendRawBytes(hostId, sessionId, runtimeId, bytes)
                         },
                         onMobileFitGridChanged = { fitCols, fitRows ->
                             if (!isReadOnly &&
@@ -453,10 +494,10 @@ fun TerminalScreen(
                         cursorAppMode = cursorAppMode,
                         customMacros = preferences.customMacros,
                         onSendRaw = { bytes ->
-                            viewModel.sendRawBytes(hostId, sessionId, effectiveRuntimeId, bytes)
+                            viewModel.sendRawBytes(hostId, sessionId, runtimeId, bytes)
                         },
                         onRunMacro = { macro ->
-                            viewModel.runQuickMacro(hostId, sessionId, effectiveRuntimeId, macro)
+                            viewModel.runQuickMacro(hostId, sessionId, runtimeId, macro)
                         },
                     )
 
@@ -472,27 +513,39 @@ fun TerminalScreen(
                             verticalAlignment = Alignment.Bottom,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            // Photo / Screenshot upload button
-                            IconButton(
-                                onClick = {
-                                    imagePickerLauncher.launch(
-                                        PickVisualMediaRequest(
-                                            ActivityResultContracts.PickVisualMedia.ImageOnly,
-                                        ),
+                            Box {
+                                IconButton(
+                                    onClick = { showAttachmentMenu = true },
+                                    enabled = canWrite && activeTerminal?.uploadingAttachment != true,
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    if (activeTerminal?.uploadingAttachment == true) {
+                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                                    } else {
+                                        Icon(Icons.Default.Image, contentDescription = "Attach image")
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = showAttachmentMenu && canWrite,
+                                    onDismissRequest = { showAttachmentMenu = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Choose image") },
+                                        leadingIcon = { Icon(Icons.Default.Image, null) },
+                                        onClick = {
+                                            showAttachmentMenu = false
+                                            imagePickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        },
                                     )
-                                },
-                                enabled = canWrite && activeTerminal?.uploadingAttachment != true,
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                if (activeTerminal?.uploadingAttachment == true) {
-                                    CircularProgressIndicator(
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.Image,
-                                        contentDescription = "Attach screenshot or image",
+                                    DropdownMenuItem(
+                                        text = { Text("Take photo") },
+                                        leadingIcon = { Icon(Icons.Default.CameraAlt, null) },
+                                        onClick = {
+                                            showAttachmentMenu = false
+                                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                                                PackageManager.PERMISSION_GRANTED
+                                            ) launchCamera() else cameraPermission.launch(Manifest.permission.CAMERA)
+                                        },
                                     )
                                 }
                             }
@@ -537,18 +590,18 @@ fun TerminalScreen(
                                     viewModel.sendComposerMessage(
                                         hostId = hostId,
                                         sessionId = sessionId,
-                                        runtimeId = effectiveRuntimeId,
+                                        runtimeId = runtimeId,
                                         text = draftText,
                                         bracketedPaste = true,
                                     )
                                 },
-                                enabled = canWrite,
+                                enabled = canSubmit,
                                 modifier = Modifier.size(40.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.Send,
                                     contentDescription = "Send to CLI",
-                                    tint = if (canWrite) {
+                                    tint = if (canSubmit) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
@@ -577,7 +630,7 @@ fun TerminalScreen(
                                     viewModel.sendRawBytes(
                                         hostId,
                                         sessionId,
-                                        effectiveRuntimeId,
+                                        runtimeId,
                                         bytes,
                                     )
                                 },
@@ -590,7 +643,7 @@ fun TerminalScreen(
                                         viewModel.sendRawBytes(
                                             hostId,
                                             sessionId,
-                                            effectiveRuntimeId,
+                                            runtimeId,
                                             wrapped.toByteArray(StandardCharsets.UTF_8),
                                         )
                                     }
@@ -651,7 +704,7 @@ fun TerminalScreen(
                 Button(
                     onClick = {
                         showCloseConfirmDialog = false
-                        viewModel.closeTerminal(hostId, sessionId, effectiveRuntimeId) {
+                        viewModel.closeTerminal(hostId, sessionId, runtimeId) {
                             onBack()
                         }
                     },

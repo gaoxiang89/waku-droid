@@ -4,9 +4,12 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val mobileAbis = listOf("arm64-v8a", "x86_64")
+
 android {
     namespace = "com.waku.mobile"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.waku.mobile"
@@ -16,7 +19,7 @@ android {
         versionName = "0.1.74"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += mobileAbis
         }
     }
 
@@ -72,11 +75,26 @@ android {
         buildConfig = true
     }
 
+    testOptions.unitTests.isIncludeAndroidResources = true
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+val verifyMobileCore by tasks.registering {
+    val libraries = mobileAbis.map { layout.projectDirectory.file("src/main/jniLibs/$it/libwaku_mobile_core.so") }
+    doLast {
+        check(libraries.all { it.asFile.isFile && it.asFile.length() > 0 }) {
+            "Missing Android libraries. Run scripts/build-rust.ps1 or scripts/build-rust.sh before assembling an APK."
+        }
+    }
+}
+
+tasks.matching { it.name == "mergeDebugNativeLibs" || it.name == "mergeReleaseNativeLibs" }.configureEach {
+    dependsOn(verifyMobileCore)
 }
 
 dependencies {
@@ -111,7 +129,13 @@ dependencies {
     // JNA AAR required by UniFFI Kotlin bindings on Android
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 
-    // Termux terminal emulator and view via JitPack
+    // Termux terminal emulator and renderer via JitPack
     implementation(libs.termux.terminal.view)
     implementation(libs.termux.terminal.emulator)
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

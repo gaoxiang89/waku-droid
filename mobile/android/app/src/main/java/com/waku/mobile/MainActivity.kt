@@ -15,15 +15,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +47,8 @@ class MainActivity : FragmentActivity() {
 
     private var biometricUnlocked by mutableStateOf(false)
     private var biometricError by mutableStateOf<String?>(null)
+    private var foreground by mutableStateOf(false)
+    private var authenticating = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,14 +57,11 @@ class MainActivity : FragmentActivity() {
         handleIntent(intent)
 
         val app = application as WakuMobileApp
-        val prefs = app.repository.preferences.value
-        biometricUnlocked = !prefs.biometricLockEnabled
-        if (prefs.monitorServiceEnabled) {
-            GatewayMonitorService.start(this)
-        }
-
         setContent {
             val currentPrefs by viewModel.preferences.collectAsStateWithLifecycle()
+            val failed by app.repository.storageFailed.collectAsStateWithLifecycle()
+            val savedNavigation = rememberSaveableStateHolder()
+            val locked = currentPrefs.biometricLockEnabled && !biometricUnlocked
 
             LaunchedEffect(currentPrefs.keepScreenOn) {
                 if (currentPrefs.keepScreenOn) {
@@ -68,20 +71,38 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            LaunchedEffect(currentPrefs.biometricLockEnabled, biometricUnlocked) {
-                if (currentPrefs.biometricLockEnabled && !biometricUnlocked) {
+            LaunchedEffect(currentPrefs.biometricLockEnabled) {
+                if (currentPrefs.biometricLockEnabled) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    biometricUnlocked = false
+                }
+            }
+
+            LaunchedEffect(foreground, locked) {
+                if (!foreground) return@LaunchedEffect
+                if (locked) {
                     triggerBiometricUnlock()
+                } else {
+                    app.repository.loadGateways()
+                    app.repository.resumeAttachedTerminals()
+                    if (currentPrefs.monitorServiceEnabled) GatewayMonitorService.start(this@MainActivity)
                 }
             }
 
             WakuMobileTheme(themeMode = currentPrefs.themeMode) {
-                if (currentPrefs.biometricLockEnabled && !biometricUnlocked) {
+                if (locked) {
                     BiometricLockScreen(
                         errorMessage = biometricError,
                         onRetry = { triggerBiometricUnlock() },
                     )
+                } else if (failed) {
+                    StorageRecoveryDialog { reset -> app.repository.loadGateways(reset) }
                 } else {
-                    WakuNavHost(viewModel = viewModel)
+                    savedNavigation.SaveableStateProvider("navigation") {
+                        WakuNavHost(viewModel = viewModel)
+                    }
                 }
             }
         }
@@ -95,8 +116,17 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val app = application as WakuMobileApp
-        app.repository.resumeAttachedTerminals()
+        foreground = true
+    }
+
+    override fun onPause() {
+        foreground = false
+        super.onPause()
+    }
+
+    override fun onStop() {
+        biometricUnlocked = false
+        super.onStop()
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -116,18 +146,23 @@ class MainActivity : FragmentActivity() {
         val dataUri = intent.data
         if (dataUri != null && dataUri.scheme == "narel-pair") {
             viewModel.submitDeepLink(PendingDeepLink.PairUri(dataUri.toString()))
+            intent.data = null
         }
     }
 
     private fun triggerBiometricUnlock() {
+        if (authenticating || !foreground) return
+        authenticating = true
         biometricError = null
         BiometricGate.authenticate(
             activity = this,
             onSuccess = {
+                authenticating = false
                 biometricUnlocked = true
                 biometricError = null
             },
             onError = { err ->
+                authenticating = false
                 biometricError = err
             },
         )
@@ -137,6 +172,25 @@ class MainActivity : FragmentActivity() {
         const val EXTRA_HOST_ID = "com.waku.mobile.EXTRA_HOST_ID"
         const val EXTRA_SESSION_ID = "com.waku.mobile.EXTRA_SESSION_ID"
     }
+}
+
+@Composable
+private fun StorageRecoveryDialog(onRecover: (Boolean) -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text(if (confirm) "Forget all desktops?" else "Cannot read saved desktops") },
+        text = {
+            Text(if (confirm) "This removes all local credentials. You will need to pair again."
+                 else "Unlock the device and retry. If the encryption key is unavailable, reset local pairing data.")
+        },
+        confirmButton = {
+            Button(onClick = { onRecover(confirm) }) { Text(if (confirm) "Forget all" else "Retry") }
+        },
+        dismissButton = {
+            TextButton(onClick = { confirm = !confirm }) { Text(if (confirm) "Cancel" else "Reset…") }
+        },
+    )
 }
 
 @Composable

@@ -1,0 +1,5 @@
+gradlew text eol=lf
+gradlew.bat text eol=crlf
+scripts/*.sh text eol=lf
+# Keep unformatted UniFFI output identical to bindgen, including template whitespace.
+app/src/main/java/uniffi/**/*.kt text eol=lf -whitespace

@@ -7,12 +7,12 @@ Focused Android native client for remote CLI conversations (Claude Code, Codex, 
 ## Architecture
 
 - **Shared Rust Core (`crates/waku-mobile-core`)**: WebSocket transport, strict HTTPS/WSS enforcement, exponential backoff reconnect, `ConnectivityManager` fast reconnect, terminal stream `offset` resume/deduplication, binary output frame decoding, and weak-network-safe write semantics. Exposed to Kotlin via UniFFI (`uniffi.waku_mobile_core`).
-- **Native Android UI (`mobile/android/app`)**: Kotlin + Jetpack Compose (Material 3) + Termux `terminal-view` (`0.118.1`) + CameraX + ZXing + Android Keystore AES-256-GCM + `BiometricPrompt` + optional `GatewayMonitorService` foreground notification monitor.
+- **Native Android UI (`mobile/android/app`)**: Kotlin + Jetpack Compose (Material 3), Termux `TerminalRenderer` and `TerminalEmulator` (0.118.1), CameraX + ZXing, Android Keystore AES-256-GCM, `BiometricPrompt` and an optional foreground notification monitor.
 
 ## Screens
 
 1. **CLI Conversations (`SessionsScreen`)**: Connection status bar, host filter pills (`All`, `Local`, `WSL`, `SSH`), pinned **Needs Attention** cards, flat `Host -> Project` session cards (`Tab 1 · 1/2` badges, status dots, last output preview, exit code chip), and `+` FAB to open a new CLI terminal in a registered project.
-2. **CLI Terminal (`TerminalScreen`)**: Sibling-pane switcher pills, three display modes (**Follow Desktop**, **Mobile Fit**, **Text Reader**), Termux `TerminalView` canvas with non-blocking reconnect banner, default **Native Chat Composer** (CJK IME / voice input, bracketed paste submit, image attachment upload, quick-action pills) with 1-tap toggle to **Direct PTY Keyboard Mode** + Extra Keys bar, and Read-Only device enforcement.
+2. **CLI Terminal (`TerminalScreen`)**: Sibling-pane switcher pills, three display modes (**Follow Desktop**, **Mobile Fit**, **Text Reader**), a sessionless terminal canvas with a reconnect banner, **Native Chat Composer** (CJK IME / voice input, bracketed paste, camera or gallery images, quick actions), **Direct PTY Keyboard Mode** + Extra Keys, and read-only device enforcement.
 3. **Connections & Settings (`SettingsScreen`)**: Multi-PC gateway switcher, QR / manual pairing (`narel-pair://v1`), saved/connected host status with remote Reconnect, font size, theme, keep-screen-on, biometric unlock, background monitor service toggle, and custom quick-action macros.
 
 ## Prerequisites
@@ -22,26 +22,27 @@ Focused Android native client for remote CLI conversations (Claude Code, Codex, 
   rustup target add aarch64-linux-android x86_64-linux-android
   cargo install cargo-ndk
   ```
-- Android NDK (`ANDROID_NDK_HOME` configured)
-- JDK 17+ and Android SDK (API 35)
-- Gradle 8.10+ (or Android Studio)
+- JDK 17 (`JAVA_HOME`) and Android SDK (`ANDROID_HOME`) with platform-tools, platform 35, build-tools 35.0.0 and NDK 27.2.12479018 (`ANDROID_NDK_HOME`).
+- The included wrapper downloads and verifies Gradle 8.11.1. No global Gradle install is required.
 
 ## Build Steps
 
-1. Build the Rust native libraries (`libwaku_mobile_core.so`) and regenerate Kotlin UniFFI bindings:
+From `mobile/android`:
+
+1. Build both native libraries (`arm64-v8a` and `x86_64`) and regenerate Kotlin UniFFI bindings. Repeat after Rust API or `crates/waku-mobile-core/uniffi.toml` changes. The generator uses the unstripped host library and API 26-compatible cleanup. Commit the generated file as-is, not `jniLibs` binaries.
    - Linux/macOS:
      ```bash
-     ./scripts/build-rust.sh
+     bash ./scripts/build-rust.sh
      ```
    - Windows PowerShell:
      ```powershell
      .\scripts\build-rust.ps1
      ```
-2. Build the Android APK:
+2. Test and build (use `.\gradlew.bat` on Windows):
    ```bash
-   gradle assembleDebug
+   ./gradlew testDebugUnitTest lintDebug assembleDebug
    # or release:
-   gradle assembleRelease
+   ./gradlew assembleRelease
    ```
 
 ## GitHub Actions CI (`Android APK`)
@@ -56,9 +57,14 @@ Focused Android native client for remote CLI conversations (Claude Code, Codex, 
   - `ANDROID_KEY_PASSWORD`: Signing key password
   - If any of these secrets are unset on a `release` dispatch, CI builds an unsigned release APK and uploads it as `narel-mobile-android-release`.
 
-Local signed release builds can set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the environment before running `gradle assembleRelease`.
+Local signed release builds can set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the environment before running `./gradlew assembleRelease`.
 
-## Security Notes
+## Gateway configuration and security
+
+- Apply the public **HTTPS** URL on the desktop before opening the pairing window. Verify the displayed host and path on the phone before confirming. The desktop listener is plain HTTP on loopback; use a TLS reverse proxy or tunnel, including for local development. `adb reverse` by itself does not provide TLS.
+- Pairing and WebSocket connections use the same rustls policy, initialized from Android's default trust manager. The app trusts system CAs, not arbitrary user-installed certificates. Hostname validation is always required. Pairing does not follow redirects.
+- For a private deployment place `gateway-ca-host.txt` (one exact host without scheme, path or port) and `gateway-ca.der` (its DER-encoded public CA certificate, never a private key) in `app/src/main/assets/` or `app/src/debug/assets/` before building. Only that CA is trusted for that host; other hosts retain system roots. Both files are local build inputs, ignored by Git. An incomplete pair is an error.
+- Biometric lock gates initial credential loading and requires authentication after the activity stops. It does not require a new Keystore prompt per operation: the optional monitor can continue with an existing connection. Notifications hide sensitive content on the lock screen. Android 15+ limits background `dataSync` time; a timeout disables the monitor until it is enabled again.
 
 - `res/xml/network_security_config.xml` enforces `cleartextTrafficPermitted="false"`.
 - Paired gateway tokens are encrypted at rest with an Android Keystore AES-256-GCM key (`GatewayStorage.kt`).

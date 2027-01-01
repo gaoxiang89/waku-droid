@@ -35,8 +35,7 @@ object BiometricGate {
         onError: (String) -> Unit,
     ) {
         if (!isAvailable(activity)) {
-            // If device has no enrolled screen lock / biometrics, avoid deadlocking the user.
-            onSuccess()
+            onError("Authentication unavailable. Check your device screen lock and try again.")
             return
         }
 

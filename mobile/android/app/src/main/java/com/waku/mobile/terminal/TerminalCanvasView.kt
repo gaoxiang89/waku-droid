@@ -1,42 +1,40 @@
 package com.waku.mobile.terminal
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Point
 import android.graphics.Typeface
 import android.text.InputType
-import android.util.Log
 import android.util.TypedValue
+import android.view.ActionMode
+import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
-import android.view.ViewGroup
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import com.termux.terminal.KeyHandler
-import com.termux.terminal.TerminalSession
-import com.termux.view.TerminalView
-import com.termux.view.TerminalViewClient
+import com.termux.terminal.TerminalEmulator
+import com.termux.view.TerminalRenderer
 import com.waku.mobile.data.AppPreferences
 import com.waku.mobile.data.TerminalDisplayMode
 import com.waku.mobile.data.TerminalInputMode
 import java.nio.charset.StandardCharsets
+import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
@@ -45,7 +43,7 @@ import kotlin.math.roundToInt
  * (respecting latched Ctrl/Alt modifiers and Termux [KeyHandler] escape codes) without
  * requiring a local `TerminalSession` subprocess.
  */
-private class DirectPtyInputSinkView(
+internal class DirectPtyInputSinkView(
     context: Context,
 ) : View(context) {
 
@@ -55,7 +53,7 @@ private class DirectPtyInputSinkView(
     var consumeLatchedModifiers: () -> Unit = {}
     var isCursorKeysAppMode: () -> Boolean = { false }
     var isKeypadAppMode: () -> Boolean = { false }
-    var inputEnabled: Boolean = true
+    var inputEnabled: Boolean = false
 
     init {
         isFocusable = true
@@ -65,7 +63,7 @@ private class DirectPtyInputSinkView(
     override fun onCheckIsTextEditor(): Boolean = inputEnabled
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
 
@@ -78,7 +76,7 @@ private class DirectPtyInputSinkView(
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (!inputEnabled) return true
-                val count = beforeLength.coerceAtLeast(1)
+                val count = beforeLength.coerceIn(1, 4096)
                 val del = ByteArray(count) { 0x7F.toByte() }
                 onRawBytes(del)
                 return true
@@ -131,7 +129,7 @@ private class DirectPtyInputSinkView(
         }
 
         val unicode = event.getUnicodeChar(event.metaState and KeyEvent.META_CTRL_MASK.inv())
-        if (unicode != 0) {
+        if (unicode != 0 && Character.isValidCodePoint(unicode)) {
             val encoded = encodeCodePoint(unicode, ctrlDown, altDown)
             if (encoded.isNotEmpty()) {
                 consumeLatchedModifiers()
@@ -194,133 +192,264 @@ private class DirectPtyInputSinkView(
     }
 }
 
-/**
- * Container combining Termux [TerminalView] inside a [HorizontalScrollView] (for Follow Desktop
- * horizontal panning when desktop columns exceed mobile viewport width) alongside the
- * [DirectPtyInputSinkView] for Direct PTY soft/hardware keyboard capture.
- */
-private class RemoteTerminalContainer(context: Context) : FrameLayout(context) {
-    val horizontalScroller = HorizontalScrollView(context).apply {
-        isHorizontalScrollBarEnabled = true
-        isFillViewport = true
-        setBackgroundColor(0xFF0B0F14.toInt())
-    }
+// TerminalView also sends scroll, selection and autofill through a local PTY.
+// Only the renderer is session-independent; remote input goes through the sink.
+internal class RemoteTerminalCanvas(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+    private var renderer: TerminalRenderer? = null
+    private var emulator: TerminalEmulator? = null
+    private var lastRevision = -1L
+    private var cellWidth = 1f
+    private var lineHeight = 1
+    private var inset = 0
+    private var xOffset = 0f
+    private var manualRowsBack: Float? = null
+    private var fit = false
+    private var fontSp = 0
+    private var accumulatedScale = 1f
+    private var selectionStart: Point? = null
+    private var selectionEnd: Point? = null
+    private var actionMode: ActionMode? = null
+    var onScaleFont: (Int) -> Unit = {}
+    var onGrid: (Int, Int) -> Unit = { _, _ -> }
+    var onScrollKeys: (ByteArray) -> Unit = {}
+    var canWrite = false
 
-    val terminalView = TerminalView(context, null).apply {
-        setBackgroundColor(0xFF0B0F14.toInt())
-        setTypeface(Typeface.MONOSPACE)
-        isFocusable = true
-        isFocusableInTouchMode = true
-    }
-
-    val directInputSink = DirectPtyInputSinkView(context)
-
-    var onMeasuredGrid: ((cols: Int, rows: Int) -> Unit)? = null
-    private var lastTextSizePx: Int = 0
-    private var lastFollowDesktop: Boolean = true
-    private var lastCols: Int = RemoteTerminalBridge.DEFAULT_COLS
-
-    init {
-        setBackgroundColor(0xFF0B0F14.toInt())
-        horizontalScroller.addView(
-            terminalView,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
-        )
-        addView(
-            horizontalScroller,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
-        )
-        // 1x1 transparent input sink for Direct PTY keyboard IME
-        addView(directInputSink, LayoutParams(1, 1))
-    }
-
-    fun applyLayoutMetrics(
-        textSizePx: Int,
-        followDesktop: Boolean,
-        emulatorCols: Int,
-    ) {
-        val textChanged = textSizePx != lastTextSizePx
-        lastTextSizePx = textSizePx
-        lastFollowDesktop = followDesktop
-        lastCols = emulatorCols
-
-        if (textChanged) {
-            terminalView.setTextSize(textSizePx)
-        }
-
-        val viewportWidth = width
-        val viewportHeight = height
-        if (viewportWidth <= 0 || viewportHeight <= 0) return
-
-        val (cellWidth, lineSpacing) = measureMonoCell(textSizePx)
-        val desiredWidth = if (followDesktop) {
-            val contentWidth = ceil(emulatorCols * cellWidth).toInt() + 16
-            max(viewportWidth, contentWidth)
-        } else {
-            viewportWidth
-        }
-
-        val lp = terminalView.layoutParams
-        if (lp.width != desiredWidth || lp.height != viewportHeight) {
-            lp.width = desiredWidth
-            lp.height = viewportHeight
-            terminalView.layoutParams = lp
-        }
-
-        if (!followDesktop && cellWidth > 0f && lineSpacing > 0) {
-            val fitCols = max(RemoteTerminalBridge.MIN_COLS, (viewportWidth / cellWidth).toInt())
-            val fitRows = max(RemoteTerminalBridge.MIN_ROWS, (viewportHeight / lineSpacing))
-            onMeasuredGrid?.invoke(fitCols, fitRows)
-        }
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0 && lastTextSizePx > 0) {
-            post { applyLayoutMetrics(lastTextSizePx, lastFollowDesktop, lastCols) }
-        }
-    }
-
-    fun showDirectKeyboard() {
-        directInputSink.requestFocus()
-        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(directInputSink, InputMethodManager.SHOW_IMPLICIT)
-    }
-
-    fun hideDirectKeyboard() {
-        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(windowToken, 0)
-    }
-
-    companion object {
-        private fun measureMonoCell(textSizePx: Int): Pair<Float, Int> {
-            val paint = Paint().apply {
-                typeface = Typeface.MONOSPACE
-                isAntiAlias = true
-                textSize = textSizePx.toFloat()
+    private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            accumulatedScale *= detector.scaleFactor
+            val next = (fontSp * accumulatedScale).roundToInt()
+                .coerceIn(AppPreferences.MIN_FONT_SIZE_SP, AppPreferences.MAX_FONT_SIZE_SP)
+            if (next != fontSp) {
+                accumulatedScale = 1f
+                onScaleFont(next)
             }
-            val width = paint.measureText("X").coerceAtLeast(4f)
-            val lineSpacing = ceil(paint.fontSpacing.toDouble()).toInt().coerceAtLeast(8)
-            return width to lineSpacing
+            return true
         }
+    })
+
+    private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean {
+            actionMode?.finish()
+            return true
+        }
+
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            val term = emulator ?: return false
+            if (term.isMouseTrackingActive && canWrite) {
+                val cell = cellAt(e)
+                term.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, cell.x + 1, cell.y + 1, true)
+                term.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON, cell.x + 1, cell.y + 1, false)
+            }
+            return performClick()
+        }
+
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (scale.isInProgress || e2.pointerCount > 1) return true
+            if (abs(dx) > abs(dy)) {
+                xOffset = (xOffset + dx).coerceIn(0f, maxX())
+                invalidate()
+            } else {
+                scrollRows(e2, dy / lineHeight)
+            }
+            return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            selectionStart = cellAt(e)
+            selectionEnd = selectionStart
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            invalidate()
+        }
+    })
+
+    private var wheelRemainder = 0f
+
+    private fun scrollRows(event: MotionEvent, delta: Float) {
+        val term = emulator ?: return
+        val overflow = overflowRows(term)
+        if (canWrite && overflow == 0 && (term.isMouseTrackingActive || term.isAlternateBufferActive)) {
+            wheelRemainder += delta
+            val count = wheelRemainder.toInt()
+            wheelRemainder -= count
+            if (count == 0) return
+            val up = count < 0
+            if (term.isMouseTrackingActive) {
+                val cell = cellAt(event)
+                val button = if (up) TerminalEmulator.MOUSE_WHEELUP_BUTTON else TerminalEmulator.MOUSE_WHEELDOWN_BUTTON
+                repeat(abs(count)) { term.sendMouseEvent(button, cell.x + 1, cell.y + 1, true) }
+            } else {
+                val code = KeyHandler.getCode(
+                    if (up) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN,
+                    0, term.isCursorKeysApplicationMode, term.isKeypadApplicationMode,
+                )
+                if (code != null) onScrollKeys(code.repeat(abs(count)).toByteArray())
+            }
+        } else {
+            val next = (rowsBack(term) - delta).coerceIn(0f, (overflow + term.screen.activeTranscriptRows).toFloat())
+            manualRowsBack = next.takeUnless { it == 0f && term.cursorRow == term.mRows - 1 }
+            invalidate()
+        }
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(event)
+        scrollRows(event, -3f * event.getAxisValue(MotionEvent.AXIS_VSCROLL))
+        return true
+    }
+
+    private fun cellAt(e: MotionEvent): Point {
+        val term = emulator ?: return Point()
+        return Point(
+            ((xOffset + e.x) / cellWidth).toInt().coerceIn(0, term.mColumns - 1),
+            (((e.y - inset) / lineHeight).toInt() + topRow(term))
+                .coerceIn(-term.screen.activeTranscriptRows, term.mRows - 1),
+        )
+    }
+
+    override fun performClick(): Boolean = super.performClick()
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            accumulatedScale = 1f
+            wheelRemainder = 0f
+        }
+        scale.onTouchEvent(event)
+        gestures.onTouchEvent(event)
+        if (selectionStart != null) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> selectionEnd = cellAt(event)
+                MotionEvent.ACTION_UP -> {
+                    actionMode = startActionMode(copySelection, ActionMode.TYPE_FLOATING)
+                    if (actionMode == null) clearSelection()
+                }
+                MotionEvent.ACTION_CANCEL -> clearSelection()
+            }
+            invalidate()
+        }
+        return true
+    }
+
+    private fun clearSelection() {
+        selectionStart = null
+        selectionEnd = null
+        actionMode = null
+        invalidate()
+    }
+
+    private val copySelection = object : ActionMode.Callback {
+        override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+            menu.add(android.R.string.copy).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+            return true
+        }
+
+        override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = false
+        override fun onDestroyActionMode(mode: ActionMode) = clearSelection()
+
+        override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+            val first = selectionStart ?: return false
+            val last = selectionEnd ?: return false
+            val (a, b) = if (reversed(first, last)) last to first else first to last
+            val text = emulator?.getSelectedText(a.x, a.y, b.x, b.y) ?: return false
+            context.getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("Terminal", text))
+            mode.finish()
+            return true
+        }
+    }
+
+    private fun reversed(a: Point, b: Point) = a.y > b.y || (a.y == b.y && a.x > b.x)
+    private fun maxX() = if (fit) 0f else ((emulator?.mColumns ?: 0) * cellWidth - width).coerceAtLeast(0f)
+    private fun overflowRows(term: TerminalEmulator) =
+        (term.mRows - ((height - inset) / lineHeight).coerceAtLeast(1)).coerceAtLeast(0)
+
+    // A fresh desktop shell can have many blank rows below its prompt.
+    private fun rowsBack(term: TerminalEmulator): Float = manualRowsBack
+        ?: (term.mRows - 1 - term.cursorRow).coerceIn(0, overflowRows(term)).toFloat()
+
+    private fun topRow(term: TerminalEmulator) =
+        (overflowRows(term) - rowsBack(term).toInt()).coerceAtLeast(-term.screen.activeTranscriptRows)
+
+    fun update(term: TerminalEmulator, revision: Long, sp: Int, mobileFit: Boolean) {
+        val px = spToPx(context, sp)
+        val metricsChanged = fontSp != sp || paint.textSize != px.toFloat() || fit != mobileFit
+        if (metricsChanged) {
+            fontSp = sp
+            paint.textSize = px.toFloat()
+            cellWidth = paint.measureText("X").coerceAtLeast(1f)
+            lineHeight = ceil(paint.fontSpacing).toInt().coerceAtLeast(1)
+            inset = lineHeight + ceil(paint.ascent()).toInt()
+            renderer = TerminalRenderer(px, Typeface.MONOSPACE)
+            fit = mobileFit
+            reportGrid()
+        }
+        if (emulator !== term) {
+            emulator = term
+            xOffset = 0f
+            manualRowsBack = null
+        }
+        if (lastRevision != revision || metricsChanged) {
+            actionMode?.finish()
+            clearSelection()
+            lastRevision = revision
+            term.clearScrollCounter()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = reportGrid()
+
+    private fun reportGrid() {
+        if (fit && width > 0 && height > inset) {
+            onGrid(
+                (width / cellWidth).toInt().coerceAtLeast(RemoteTerminalBridge.MIN_COLS),
+                ((height - inset) / lineHeight).coerceAtLeast(RemoteTerminalBridge.MIN_ROWS),
+            )
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val term = emulator ?: return
+        xOffset = xOffset.coerceIn(0f, maxX())
+        val top = topRow(term)
+        canvas.translate(-xOffset, -top.coerceAtLeast(0) * lineHeight.toFloat())
+        val a = selectionStart
+        val b = selectionEnd
+        val reverse = a != null && b != null && reversed(a, b)
+        val first = if (reverse) b else a
+        val last = if (reverse) a else b
+        renderer?.render(term, canvas, top.coerceAtMost(0),
+            first?.y ?: -1, last?.y ?: -1, first?.x ?: -1, last?.x ?: -1)
     }
 }
 
-/**
- * Compose wrapper around Termux [TerminalView] connected to [RemoteTerminalBridge].
- *
- * - **Follow Desktop mode**: preserves desktop PTY column count, enables horizontal panning via
- *   [HorizontalScrollView] and pinch-to-zoom font scaling.
- * - **Mobile Fit mode**: computes `(cols, rows)` from the measured viewport and invokes
- *   [onMobileFitGridChanged] so the caller can issue `resizeTerminal(..., takeover = true)`.
- * - **Direct PTY mode**: taps focus [DirectPtyInputSinkView] to send live keystrokes directly to
- *   the remote PTY; hardware keyboard events also dispatch via Termux [KeyHandler].
- */
+private class RemoteTerminalContainer(context: Context) : FrameLayout(context) {
+    val terminal = RemoteTerminalCanvas(context)
+    val sink = DirectPtyInputSinkView(context)
+    private val keyboard = context.getSystemService(InputMethodManager::class.java)
+
+    init {
+        setBackgroundColor(0xFF0B0F14.toInt())
+        addView(terminal, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(sink, LayoutParams(1, 1))
+        terminal.setOnClickListener { if (sink.inputEnabled) showKeyboard() }
+    }
+
+    fun showKeyboard() {
+        sink.requestFocus()
+        keyboard?.showSoftInput(sink, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    fun releaseKeyboard() {
+        if (!sink.hasFocus()) return
+        keyboard?.hideSoftInputFromWindow(windowToken, 0)
+        sink.clearFocus()
+    }
+}
+
 @Composable
 fun TerminalCanvasView(
     bridge: RemoteTerminalBridge,
     revision: Long,
-    emulatorCols: Int,
     baseFontSizeSp: Int,
     displayMode: TerminalDisplayMode,
     inputMode: TerminalInputMode,
@@ -333,191 +462,37 @@ fun TerminalCanvasView(
     onFontSizeScaled: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var scaleFactor by remember { mutableFloatStateOf(1.0f) }
-    val currentDisplayMode by rememberUpdatedState(displayMode)
-    val currentInputMode by rememberUpdatedState(inputMode)
-    val currentCanWrite by rememberUpdatedState(canWrite)
-    val currentCtrl by rememberUpdatedState(ctrlLatched)
-    val currentAlt by rememberUpdatedState(altLatched)
-    val currentConsumeModifiers by rememberUpdatedState(onConsumeLatchedModifiers)
-    val currentSendBytes by rememberUpdatedState(onSendRawBytes)
-    val currentFitGridChanged by rememberUpdatedState(onMobileFitGridChanged)
-    val currentFontSizeSp by rememberUpdatedState(baseFontSizeSp)
-    val currentOnFontScaled by rememberUpdatedState(onFontSizeScaled)
-
-    var containerRef by remember { mutableStateOf<RemoteTerminalContainer?>(null) }
-
-    LaunchedEffect(inputMode, canWrite) {
-        val container = containerRef ?: return@LaunchedEffect
-        if (inputMode == TerminalInputMode.DIRECT_PTY && canWrite) {
-            container.showDirectKeyboard()
-        } else if (inputMode == TerminalInputMode.COMPOSER) {
-            container.directInputSink.clearFocus()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            containerRef?.hideDirectKeyboard()
-        }
-    }
-
     AndroidView(
         modifier = modifier,
-        factory = { context ->
-            RemoteTerminalContainer(context).also { container ->
-                containerRef = container
-                val tv = container.terminalView
-                val sink = container.directInputSink
-
-                sink.onRawBytes = { bytes ->
-                    if (currentCanWrite) currentSendBytes(bytes)
-                }
-                sink.readCtrl = { currentCtrl }
-                sink.readAlt = { currentAlt }
-                sink.consumeLatchedModifiers = { currentConsumeModifiers() }
-                sink.isCursorKeysAppMode = { bridge.cursorKeysAppMode.value }
-                sink.isKeypadAppMode = { bridge.keypadAppMode.value }
-
-                tv.setTerminalViewClient(
-                    object : TerminalViewClient {
-                        override fun onScale(scale: Float): Float {
-                            val accumulated = scaleFactor * scale
-                            if (accumulated < 0.9f || accumulated > 1.1f) {
-                                val nextSp = (currentFontSizeSp * accumulated)
-                                    .roundToInt()
-                                    .coerceIn(
-                                        AppPreferences.MIN_FONT_SIZE_SP,
-                                        AppPreferences.MAX_FONT_SIZE_SP,
-                                    )
-                                if (nextSp != currentFontSizeSp) {
-                                    currentOnFontScaled(nextSp)
-                                }
-                                scaleFactor = 1.0f
-                                return 1.0f
-                            }
-                            scaleFactor = accumulated
-                            return accumulated
-                        }
-
-                        override fun onSingleTapUp(e: MotionEvent?) {
-                            if (currentInputMode == TerminalInputMode.DIRECT_PTY && currentCanWrite) {
-                                container.showDirectKeyboard()
-                            }
-                        }
-
-                        override fun shouldBackButtonBeMappedToEscape(): Boolean = false
-                        override fun shouldEnforceCharBasedInput(): Boolean = true
-                        override fun shouldUseCtrlSpaceWorkaround(): Boolean = false
-                        override fun isTerminalViewSelected(): Boolean =
-                            currentInputMode == TerminalInputMode.DIRECT_PTY && currentCanWrite
-
-                        override fun copyModeChanged(copyMode: Boolean) = Unit
-
-                        override fun onKeyDown(
-                            keyCode: Int,
-                            e: KeyEvent?,
-                            session: TerminalSession?,
-                        ): Boolean {
-                            if (!currentCanWrite || e == null) return false
-                            return sink.handleDirectKeyDown(keyCode, e)
-                        }
-
-                        override fun onKeyUp(keyCode: Int, e: KeyEvent?): Boolean = false
-
-                        override fun onLongPress(event: MotionEvent?): Boolean {
-                            // Allow Termux built-in long-press text selection handles
-                            return false
-                        }
-
-                        override fun readControlKey(): Boolean = currentCtrl
-                        override fun readAltKey(): Boolean = currentAlt
-                        override fun readShiftKey(): Boolean = false
-                        override fun readFnKey(): Boolean = false
-
-                        override fun onCodePoint(
-                            codePoint: Int,
-                            ctrlDown: Boolean,
-                            session: TerminalSession?,
-                        ): Boolean {
-                            if (!currentCanWrite) return true
-                            val bytes = DirectPtyInputSinkView.encodeCodePoint(
-                                codePoint = codePoint,
-                                ctrlDown = ctrlDown || currentCtrl,
-                                altDown = currentAlt,
-                            )
-                            currentConsumeModifiers()
-                            if (bytes.isNotEmpty()) currentSendBytes(bytes)
-                            return true
-                        }
-
-                        override fun onEmulatorSet() = Unit
-                        override fun logError(tag: String?, message: String?) {
-                            Log.e(tag ?: TAG, message.orEmpty())
-                        }
-                        override fun logWarn(tag: String?, message: String?) {
-                            Log.w(tag ?: TAG, message.orEmpty())
-                        }
-                        override fun logInfo(tag: String?, message: String?) {
-                            Log.i(tag ?: TAG, message.orEmpty())
-                        }
-                        override fun logDebug(tag: String?, message: String?) {
-                            Log.d(tag ?: TAG, message.orEmpty())
-                        }
-                        override fun logVerbose(tag: String?, message: String?) {
-                            Log.v(tag ?: TAG, message.orEmpty())
-                        }
-                        override fun logStackTraceWithMessage(
-                            tag: String?,
-                            message: String?,
-                            e: Exception?,
-                        ) {
-                            Log.e(tag ?: TAG, message.orEmpty(), e)
-                        }
-                        override fun logStackTrace(tag: String?, e: Exception?) {
-                            Log.e(tag ?: TAG, "TerminalView error", e)
-                        }
-                    },
-                )
-
-                val px = spToPx(context, baseFontSizeSp)
-                tv.setTextSize(px)
-                tv.mEmulator = bridge.emulator
-                tv.onScreenUpdated()
-            }
-        },
+        factory = { context -> RemoteTerminalContainer(context) },
+        onRelease = { it.releaseKeyboard() },
         update = { container ->
-            // Read revision so Compose triggers update whenever bridge receives new output
-            @Suppress("UNUSED_VARIABLE")
-            val currentRevision = revision
-
-            val tv = container.terminalView
-            val sink = container.directInputSink
-            sink.inputEnabled = inputMode == TerminalInputMode.DIRECT_PTY && canWrite
-
-            container.onMeasuredGrid = { cols, rows ->
-                if (currentDisplayMode == TerminalDisplayMode.MOBILE_FIT) {
-                    currentFitGridChanged(cols, rows)
+            val sink = container.sink
+            val enabled = inputMode == TerminalInputMode.DIRECT_PTY && canWrite
+            sink.readCtrl = { ctrlLatched }
+            sink.readAlt = { altLatched }
+            sink.consumeLatchedModifiers = onConsumeLatchedModifiers
+            sink.isCursorKeysAppMode = { bridge.cursorKeysAppMode.value }
+            sink.isKeypadAppMode = { bridge.keypadAppMode.value }
+            sink.onRawBytes = { if (canWrite) onSendRawBytes(it) }
+            if (sink.inputEnabled != enabled) {
+                sink.inputEnabled = enabled
+                if (enabled) {
+                    container.post { if (sink.isAttachedToWindow && sink.inputEnabled) container.showKeyboard() }
+                } else {
+                    container.releaseKeyboard()
                 }
             }
-
-            val px = spToPx(container.context, baseFontSizeSp)
-            val followDesktop = displayMode == TerminalDisplayMode.FOLLOW_DESKTOP
-            container.applyLayoutMetrics(
-                textSizePx = px,
-                followDesktop = followDesktop,
-                emulatorCols = emulatorCols,
-            )
-
-            if (tv.mEmulator !== bridge.emulator) {
-                tv.mEmulator = bridge.emulator
+            container.terminal.apply {
+                this.canWrite = canWrite
+                onScrollKeys = sink.onRawBytes
+                onGrid = onMobileFitGridChanged
+                onScaleFont = onFontSizeScaled
+                update(bridge.emulator, revision, baseFontSizeSp, displayMode == TerminalDisplayMode.MOBILE_FIT)
             }
-            tv.onScreenUpdated()
         },
     )
 }
-
-private const val TAG = "TerminalCanvasView"
 
 private fun spToPx(context: Context, sp: Int): Int {
     return TypedValue.applyDimension(

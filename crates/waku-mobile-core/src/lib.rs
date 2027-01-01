@@ -20,6 +20,7 @@ pub use client::{ATTACHMENT_CHUNK_BYTES, InternalClientOptions, MobileClient};
 pub use error::MobileError;
 pub use pairing::{pair_gateway_async, pair_gateway_internal};
 pub use stream::{BinaryChunkOutcome, ResyncRequest, StreamKey, TerminalStreamTracker};
+pub use tls::configure_gateway_trust;
 pub use types::{
     ConnectionState, GatewayHelloInfo, MobileAttentionKind, MobileClientConfig,
     MobileEventListener, MobileHostConnectionState, MobileHostKind, MobileHostProject,

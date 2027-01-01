@@ -1,5 +1,10 @@
 $ErrorActionPreference = "Stop"
 
+function Invoke-Cargo {
+    & cargo @args
+    if ($LASTEXITCODE -ne 0) { throw "cargo failed (exit code $LASTEXITCODE)" }
+}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AndroidDir = Split-Path -Parent $ScriptDir
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $AndroidDir)
@@ -10,20 +15,20 @@ $KotlinOutDir = Join-Path $AndroidDir "app\src\main\java"
 New-Item -ItemType Directory -Force -Path $JniLibsDir, $KotlinOutDir | Out-Null
 
 Write-Host "==> Building Rust mobile core for Android (arm64-v8a, x86_64)..."
-cargo ndk `
+Invoke-Cargo ndk `
     --manifest-path $CrateManifest `
     -t arm64-v8a `
     -t x86_64 `
     -o $JniLibsDir `
-    build --release --package waku-mobile-core
+    build --locked --release --package waku-mobile-core
 
 Write-Host "==> Building unstripped host cdylib for UniFFI metadata extraction..."
-cargo build `
+Invoke-Cargo build --locked `
     --manifest-path $CrateManifest `
     --package waku-mobile-core `
     --lib
 
-$Metadata = cargo metadata --manifest-path $CrateManifest --no-deps --format-version 1 | ConvertFrom-Json
+$Metadata = Invoke-Cargo metadata --manifest-path $CrateManifest --no-deps --format-version 1 | ConvertFrom-Json
 $TargetDir = $Metadata.target_directory
 $LibraryPath = Join-Path $TargetDir "debug\waku_mobile_core.dll"
 if (-not (Test-Path $LibraryPath)) {
@@ -31,12 +36,12 @@ if (-not (Test-Path $LibraryPath)) {
 }
 
 Write-Host "==> Generating UniFFI Kotlin bindings from $LibraryPath..."
-cargo run `
+Invoke-Cargo run --locked `
     --manifest-path $CrateManifest `
     --package waku-mobile-core `
     --features cli `
     --bin uniffi-bindgen -- `
-    generate `
+    generate --no-format `
     --library $LibraryPath `
     --language kotlin `
     --out-dir $KotlinOutDir

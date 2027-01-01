@@ -87,46 +87,19 @@ jobs:
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "${GITHUB_ENV}"
 
       - name: Run waku-mobile-core unit tests
-        run: cargo test --manifest-path crates/waku-mobile-core/Cargo.toml --package waku-mobile-core
+        run: cargo test --locked --manifest-path crates/waku-mobile-core/Cargo.toml --package waku-mobile-core
 
-      - name: Build host cdylib and regenerate UniFFI Kotlin bindings
+      - name: Build native libraries and check generated Kotlin bindings
         run: |
           set -euo pipefail
-          # Use dev profile (unstripped) so UniFFI metadata symbols are preserved
-          # even though workspace [profile.release] sets strip = true.
-          cargo build --manifest-path crates/waku-mobile-core/Cargo.toml --package waku-mobile-core --lib
-          TARGET_DIR="$(cargo metadata --manifest-path crates/waku-mobile-core/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
-          HOST_LIB="${TARGET_DIR}/debug/libwaku_mobile_core.so"
-          if [[ ! -f "${HOST_LIB}" ]]; then
-            echo "Expected host library not found at ${HOST_LIB}" >&2
-            exit 1
-          fi
-          mkdir -p mobile/android/app/src/main/java
-          cargo run \
-            --manifest-path crates/waku-mobile-core/Cargo.toml \
-            --package waku-mobile-core \
-            --features cli \
-            --bin uniffi-bindgen -- \
-            generate \
-            --library "${HOST_LIB}" \
-            --language kotlin \
-            --out-dir mobile/android/app/src/main/java
-
-      - name: Build Android native libraries with cargo-ndk
-        run: |
-          set -euo pipefail
-          mkdir -p mobile/android/app/src/main/jniLibs
-          cargo ndk \
-            --manifest-path crates/waku-mobile-core/Cargo.toml \
-            -t arm64-v8a \
-            -t x86_64 \
-            -o mobile/android/app/src/main/jniLibs \
-            build --release --package waku-mobile-core
+          bash mobile/android/scripts/build-rust.sh
+          git diff --exit-code -- mobile/android/app/src/main/java/uniffi/
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.11.1"
+
+      - name: Test Android client
+        run: bash mobile/android/gradlew -p mobile/android testDebugUnitTest lintDebug --no-daemon
 
       - name: Decode optional release signing keystore
         if: ${{ inputs.build_type == 'release' }}
@@ -149,7 +122,7 @@ jobs:
 
       - name: Assemble Debug APK
         if: ${{ inputs.build_type != 'release' }}
-        run: gradle -p mobile/android assembleDebug --no-daemon
+        run: bash mobile/android/gradlew -p mobile/android assembleDebug --no-daemon
 
       - name: Assemble Release APK
         if: ${{ inputs.build_type == 'release' }}
@@ -157,7 +130,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle -p mobile/android assembleRelease --no-daemon
+        run: bash mobile/android/gradlew -p mobile/android assembleRelease --no-daemon
 
       - name: Clean up temporary release keystore
         if: always()

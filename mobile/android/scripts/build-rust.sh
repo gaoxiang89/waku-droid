@@ -16,10 +16,10 @@ cargo ndk \
   -t arm64-v8a \
   -t x86_64 \
   -o "${JNI_LIBS_DIR}" \
-  build --release --package waku-mobile-core
+  build --locked --release --package waku-mobile-core
 
 echo "==> Building unstripped host cdylib for UniFFI metadata extraction..."
-cargo build \
+cargo build --locked \
   --manifest-path "${CRATE_MANIFEST}" \
   --package waku-mobile-core \
   --lib
@@ -42,12 +42,12 @@ if [[ -z "${BINDGEN_LIB}" ]]; then
 fi
 
 echo "==> Generating UniFFI Kotlin bindings from ${BINDGEN_LIB}..."
-cargo run \
+cargo run --locked \
   --manifest-path "${CRATE_MANIFEST}" \
   --package waku-mobile-core \
   --features cli \
   --bin uniffi-bindgen -- \
-  generate \
+  generate --no-format \
   --library "${BINDGEN_LIB}" \
   --language kotlin \
   --out-dir "${KOTLIN_OUT_DIR}"

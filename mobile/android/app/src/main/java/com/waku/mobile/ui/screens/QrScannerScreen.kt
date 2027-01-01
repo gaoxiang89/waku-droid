@@ -26,12 +26,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,19 +46,22 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -79,10 +84,11 @@ private enum class PairEntryMode {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrScannerScreen(
-    initialPairingUri: String?,
+    pendingGatewayUrl: String?,
     isPairing: Boolean,
     errorMessage: String?,
-    onPairWithUri: (uri: String, deviceName: String) -> Unit,
+    onPreviewUri: (String) -> Unit,
+    onConfirmPairing: (String) -> Unit,
     onPairManual: (gatewayUrl: String, secret: String, deviceName: String) -> Unit,
     onClearError: () -> Unit,
     onBack: () -> Unit,
@@ -93,15 +99,11 @@ fun QrScannerScreen(
         if (model.isNotEmpty()) model else "Android Device"
     }
 
-    var mode by remember {
-        mutableStateOf(
-            if (initialPairingUri.isNullOrBlank()) PairEntryMode.SCAN_QR else PairEntryMode.MANUAL,
-        )
-    }
+    var mode by remember { mutableStateOf(PairEntryMode.SCAN_QR) }
     var deviceName by remember { mutableStateOf(defaultDeviceName) }
     var gatewayUrl by remember { mutableStateOf("") }
     var secret by remember { mutableStateOf("") }
-    var rawUriInput by remember { mutableStateOf(initialPairingUri.orEmpty()) }
+    var rawUriInput by remember { mutableStateOf("") }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -116,11 +118,28 @@ fun QrScannerScreen(
         hasCameraPermission = granted
     }
 
-    LaunchedEffect(initialPairingUri) {
-        if (!initialPairingUri.isNullOrBlank()) {
-            rawUriInput = initialPairingUri
-            onPairWithUri(initialPairingUri, deviceName)
+    if (pendingGatewayUrl != null) {
+        val cancel = {
+            mode = PairEntryMode.MANUAL
+            onClearError()
         }
+        AlertDialog(
+            onDismissRequest = cancel,
+            title = { Text("Pair with this desktop?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Check this address against the gateway shown on your computer.")
+                    Text(pendingGatewayUrl, fontFamily = FontFamily.Monospace)
+                    Text("Pairing will make this the active gateway.")
+                }
+            },
+            confirmButton = {
+                Button(onClick = { onConfirmPairing(deviceName.ifBlank { defaultDeviceName }) }) {
+                    Text("Pair")
+                }
+            },
+            dismissButton = { TextButton(onClick = cancel) { Text("Cancel") } },
+        )
     }
 
     Scaffold(
@@ -222,6 +241,8 @@ fun QrScannerScreen(
                         )
                     }
                 }
+            } else if (pendingGatewayUrl != null) {
+                Spacer(Modifier.weight(1f))
             } else if (mode == PairEntryMode.SCAN_QR) {
                 if (hasCameraPermission) {
                     CameraQrPreviewBox(
@@ -230,7 +251,8 @@ fun QrScannerScreen(
                             .weight(1f),
                         onQrDetected = { scannedText ->
                             onClearError()
-                            onPairWithUri(scannedText, deviceName.ifBlank { defaultDeviceName })
+                            mode = PairEntryMode.MANUAL
+                            onPreviewUri(scannedText)
                         },
                     )
                 } else {
@@ -283,6 +305,8 @@ fun QrScannerScreen(
                 ) {
                     OutlinedTextField(
                         value = rawUriInput,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         onValueChange = { rawUriInput = it },
                         label = { Text("Pairing URI (optional)") },
                         placeholder = { Text("narel-pair://v1?url=https://...&secret=...") },
@@ -293,10 +317,7 @@ fun QrScannerScreen(
                         Button(
                             onClick = {
                                 onClearError()
-                                onPairWithUri(
-                                    rawUriInput.trim(),
-                                    deviceName.ifBlank { defaultDeviceName },
-                                )
+                                onPreviewUri(rawUriInput.trim())
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -321,6 +342,8 @@ fun QrScannerScreen(
 
                     OutlinedTextField(
                         value = secret,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         onValueChange = { secret = it },
                         label = { Text("One-time pairing secret") },
                         singleLine = true,
@@ -380,7 +403,6 @@ private fun CameraQrPreviewBox(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanConsumed = remember { AtomicBoolean(false) }
 
     val reader = remember {
@@ -394,69 +416,49 @@ private fun CameraQrPreviewBox(
         }
     }
 
-    DisposableEffect(Unit) {
+    val previewView = remember(context) { PreviewView(context) }
+    val onDetected by rememberUpdatedState(onQrDetected)
+    DisposableEffect(lifecycleOwner, previewView) {
+        val executor = Executors.newSingleThreadExecutor()
+        val future = ProcessCameraProvider.getInstance(context)
+        val preview = Preview.Builder().build().also {
+            it.setSurfaceProvider(previewView.surfaceProvider)
+        }
+        val analysis = ImageAnalysis.Builder()
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+        var provider: ProcessCameraProvider? = null
+        var disposed = false
+        future.addListener({
+            if (disposed) return@addListener
+            runCatching {
+                val camera = future.get()
+                provider = camera
+                analysis.setAnalyzer(executor) { image ->
+                    val decoded = decodeQrFromImageProxy(image, reader)
+                    if (decoded != null && decoded.startsWith("narel-pair://") &&
+                        scanConsumed.compareAndSet(false, true)
+                    ) {
+                        previewView.post { if (!disposed) onDetected(decoded) }
+                    }
+                }
+                camera.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            }.onFailure { Log.e(TAG, "Failed to bind CameraX preview/analysis", it) }
+        }, ContextCompat.getMainExecutor(context))
         onDispose {
-            analyzerExecutor.shutdown()
+            disposed = true
+            analysis.clearAnalyzer()
+            provider?.unbind(preview, analysis)
+            executor.shutdown()
         }
     }
 
     Box(
-        modifier = modifier
-            .background(Color.Black, RoundedCornerShape(16.dp)),
+        modifier = modifier.background(Color.Black, RoundedCornerShape(16.dp)),
         contentAlignment = Alignment.Center,
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                val previewView = PreviewView(ctx).apply {
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                }
-
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                cameraProviderFuture.addListener(
-                    {
-                        val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull()
-                            ?: return@addListener
-
-                        val preview = Preview.Builder().build().also {
-                            it.surfaceProvider = previewView.surfaceProvider
-                        }
-
-                        val analysis = ImageAnalysis.Builder()
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .also { imageAnalysis ->
-                                imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
-                                    decodeQrFromImageProxy(imageProxy, reader)?.let { decoded ->
-                                        if (decoded.startsWith("narel-pair://") &&
-                                            scanConsumed.compareAndSet(false, true)
-                                        ) {
-                                            previewView.post {
-                                                onQrDetected(decoded)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                        runCatching {
-                            cameraProvider.unbindAll()
-                            cameraProvider.bindToLifecycle(
-                                lifecycleOwner,
-                                CameraSelector.DEFAULT_BACK_CAMERA,
-                                preview,
-                                analysis,
-                            )
-                        }.onFailure { err ->
-                            Log.e(TAG, "Failed to bind CameraX preview/analysis", err)
-                        }
-                    },
-                    ContextCompat.getMainExecutor(ctx),
-                )
-
-                previewView
-            },
-        )
+        AndroidView(modifier = Modifier.fillMaxSize(), factory = { previewView })
 
         // Viewfinder guide overlay
         Surface(
@@ -483,7 +485,7 @@ private fun CameraQrPreviewBox(
     }
 }
 
-private fun decodeQrFromImageProxy(
+internal fun decodeQrFromImageProxy(
     imageProxy: ImageProxy,
     reader: MultiFormatReader,
 ): String? {

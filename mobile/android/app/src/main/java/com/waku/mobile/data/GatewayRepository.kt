@@ -2,10 +2,13 @@ package com.waku.mobile.data
 
 import android.content.Context
 import android.util.Log
+import androidx.annotation.MainThread
+import androidx.annotation.VisibleForTesting
 import com.waku.mobile.BuildConfig
 import com.waku.mobile.terminal.RemoteTerminalBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +18,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.waku_mobile_core.ConnectionState
 import uniffi.waku_mobile_core.GatewayHelloInfo
@@ -33,7 +38,6 @@ import uniffi.waku_mobile_core.MobileStagedAttachment
 import uniffi.waku_mobile_core.MobileTerminalSnapshot
 import uniffi.waku_mobile_core.PairResult
 import uniffi.waku_mobile_core.pairGateway
-import uniffi.waku_mobile_core.parsePairingUri
 
 data class ActiveTerminalState(
     val hostId: String,
@@ -44,11 +48,20 @@ data class ActiveTerminalState(
     val exited: Boolean = false,
     val controlledBy: MobileResizeController = MobileResizeController.UNCONTROLLED,
     val displayMode: TerminalDisplayMode = TerminalDisplayMode.FOLLOW_DESKTOP,
+    val beforeFit: Pair<Int, Int>? = null,
     val inputMode: TerminalInputMode = TerminalInputMode.COMPOSER,
     val attaching: Boolean = true,
     val uploadingAttachment: Boolean = false,
 ) {
     val key: String get() = sessionKey(hostId, sessionId)
+
+    fun matches(host: String, session: String, runtime: String) =
+        hostId == host && sessionId == session && runtimeId == runtime
+
+    fun withDisplayMode(mode: TerminalDisplayMode) = copy(
+        displayMode = mode,
+        beforeFit = if (mode == TerminalDisplayMode.MOBILE_FIT) beforeFit ?: (cols to rows) else null,
+    )
 }
 
 data class AttentionNotificationEvent(
@@ -69,18 +82,27 @@ fun sessionKey(hostId: String, sessionId: String): String = "$hostId::$sessionId
 class GatewayRepository(
     context: Context,
     private val storage: GatewayStorage,
-) : MobileEventListener {
+    private val createClient: (MobileClientConfig, MobileEventListener) -> MobileClient = { config, events ->
+        GatewayTrust.initialize(context.applicationContext)
+        MobileClient(config, events)
+    },
+) {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val clientLock = Any()
+    private val gatewayLock = Mutex()
+    private val terminalIO = Dispatchers.IO.limitedParallelism(1)
 
     @Volatile
     private var client: MobileClient? = null
 
     @Volatile
-    private var connectedGatewayId: String? = null
+    private var listener: ClientEvents? = null
+
+    private val _storageFailed = MutableStateFlow(false)
+    val storageFailed = _storageFailed.asStateFlow()
+    private var loaded = false
 
     private val _gateways = MutableStateFlow<List<PairedGateway>>(emptyList())
     val gateways: StateFlow<List<PairedGateway>> = _gateways.asStateFlow()
@@ -119,10 +141,11 @@ class GatewayRepository(
         onEmulatorReplyBytes = { replyBytes ->
             // Only forward emulator replies (e.g. DSR/DA) when online and writable
             val active = _activeTerminal.value ?: return@RemoteTerminalBridge
+            val current = client ?: return@RemoteTerminalBridge
             if (!isReadOnlyDevice() && _connectionState.value is ConnectionState.Online && !active.exited) {
                 scope.launch {
                     runCatching {
-                        client?.writeTerminal(
+                        current.writeTerminal(
                             active.hostId,
                             active.sessionId,
                             active.runtimeId,
@@ -139,12 +162,29 @@ class GatewayRepository(
     )
 
     init {
-        val loadedPrefs = storage.loadPreferences()
-        _preferences.value = loadedPrefs
-        val loadedGateways = storage.loadGateways()
-        applyGateways(loadedGateways)
-        loadedGateways.firstOrNull { it.active }?.let { active ->
-            connectGateway(active)
+        _preferences.value = storage.loadPreferences()
+        if (!_preferences.value.biometricLockEnabled) loadGateways()
+    }
+
+    // A serial dispatcher alone permits another replacement during the main-thread handoff.
+    private fun launchGateway(block: suspend () -> Unit) {
+        scope.launch(Dispatchers.Main.immediate) {
+            gatewayLock.withLock { withContext(Dispatchers.IO) { block() } }
+        }
+    }
+
+    fun loadGateways(reset: Boolean = false) {
+        launchGateway {
+            if (loaded && !_storageFailed.value) return@launchGateway
+            try {
+                if (reset) storage.resetGateways()
+                val saved = storage.loadGateways()
+                _storageFailed.value = false
+                loaded = true
+                activateGateways(saved)
+            } catch (_: Exception) {
+                _storageFailed.value = true
+            }
         }
     }
 
@@ -157,65 +197,49 @@ class GatewayRepository(
     }
 
     fun notifyNetworkChanged() {
-        val current = synchronized(clientLock) { client }
-        current?.notifyNetworkChanged()
+        launchGateway { client?.notifyNetworkChanged() }
     }
 
     fun resumeAttachedTerminals() {
-        val current = synchronized(clientLock) { client } ?: return
-        scope.launch {
+        val current = client ?: return
+        val active = _activeTerminal.value ?: return
+        if (active.attaching || active.exited) return
+        scope.launch(terminalIO) {
+            if (current !== client ||
+                _activeTerminal.value?.matches(active.hostId, active.sessionId, active.runtimeId) != true
+            ) return@launch
             runCatching { current.resumeAttachedTerminals() }
                 .onFailure { err -> Log.d(TAG, "resumeAttachedTerminals skipped: ${err.message}") }
         }
     }
 
     fun reconnectActiveGateway() {
-        val current = synchronized(clientLock) { client }
-        if (current != null) {
-            scope.launch {
-                runCatching { current.connect() }
-                    .onFailure { err -> emitError("Reconnect failed: ${formatException(err)}") }
-            }
-        } else {
-            _activeGateway.value?.let { connectGateway(it) }
-        }
-    }
-
-    fun switchGateway(gatewayId: String) {
-        val updated = storage.setActiveGateway(gatewayId)
-        applyGateways(updated)
-        val active = updated.firstOrNull { it.active }
-        if (active != null) {
-            connectGateway(active)
-        } else {
-            disconnectClient()
-        }
-    }
-
-    fun removeGateway(gatewayId: String) {
-        val wasActive = _activeGateway.value?.gatewayId == gatewayId
-        val remaining = storage.removeGateway(gatewayId)
-        applyGateways(remaining)
-        if (wasActive) {
-            val next = remaining.firstOrNull { it.active }
-            if (next != null) {
-                connectGateway(next)
+        launchGateway {
+            val current = client
+            if (current == null) {
+                activateGateways(_gateways.value)
             } else {
-                disconnectClient()
+                runCatching { current.connect() }
+                    .onFailure { emitError("Reconnect failed: ${formatException(it)}") }
             }
         }
     }
 
-    suspend fun pairFromUri(uri: String, deviceName: String): Result<PairedGateway> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val parsed = parsePairingUri(uri.trim())
-                val result = pairGateway(parsed.gatewayUrl, parsed.secret, deviceName.trim())
-                persistAndConnectPairResult(result)
-            }.onFailure { err ->
-                Log.w(TAG, "pairFromUri failed: ${err.message}")
+    fun switchGateway(gatewayId: String) = changeGateways { storage.setActiveGateway(gatewayId) }
+
+    fun removeGateway(gatewayId: String) = changeGateways { storage.removeGateway(gatewayId) }
+
+    private fun changeGateways(change: () -> List<PairedGateway>) {
+        launchGateway {
+            val updated = try {
+                change()
+            } catch (_: Exception) {
+                _storageFailed.value = true
+                return@launchGateway
             }
+            activateGateways(updated)
         }
+    }
 
     suspend fun pairManual(
         gatewayUrl: String,
@@ -223,14 +247,13 @@ class GatewayRepository(
         deviceName: String,
     ): Result<PairedGateway> = withContext(Dispatchers.IO) {
         runCatching {
+            GatewayTrust.initialize(appContext)
             val result = pairGateway(gatewayUrl.trim(), secret.trim(), deviceName.trim())
-            persistAndConnectPairResult(result)
-        }.onFailure { err ->
-            Log.w(TAG, "pairManual failed: ${err.message}")
+            withContext(NonCancellable) { gatewayLock.withLock { persistAndConnectPairResult(result) } }
         }
     }
 
-    private fun persistAndConnectPairResult(result: PairResult): PairedGateway {
+    private suspend fun persistAndConnectPairResult(result: PairResult): PairedGateway {
         val paired = PairedGateway(
             gatewayId = result.gatewayId,
             gatewayUrl = result.gatewayUrl,
@@ -242,174 +265,150 @@ class GatewayRepository(
             active = true,
         )
         val updated = storage.upsertGateway(paired, makeActive = true)
-        applyGateways(updated)
-        connectGateway(paired)
+        activateGateways(updated)
         _toastMessages.tryEmit("Paired with ${paired.displayHost}")
         return paired
     }
 
-    fun connectGateway(gateway: PairedGateway) {
-        scope.launch {
-            disconnectClientInternal()
+    @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
+    internal suspend fun activateGateways(saved: List<PairedGateway>) {
+        val gateway = saved.firstOrNull { it.active }
+        val previous = client
+        if (previous != null && gateway == _activeGateway.value) {
+            applyGateways(saved)
+            return
+        }
+        withContext(Dispatchers.Main.immediate) {
+            listener = null
+            client = null
+            val old = _activeGateway.value
+            if (gateway == null || old?.gatewayId != gateway.gatewayId || old.deviceId != gateway.deviceId) {
+                _composerDrafts.value = emptyMap()
+            }
+            applyGateways(saved)
+            _connectionState.value = ConnectionState.Disconnected
             _helloInfo.value = null
             _hosts.value = emptyList()
             _sessions.value = emptyList()
             _activeTerminal.value = null
             terminalBridge.clear()
+        }
+        previous?.let {
+            runCatching { it.disconnect() }
+            it.close()
+        }
+        if (gateway == null) return
 
+        try {
+            val events = ClientEvents()
             val config = MobileClientConfig(
                 gatewayUrl = gateway.gatewayUrl,
                 token = gateway.token,
                 deviceId = gateway.deviceId,
                 appVersion = BuildConfig.VERSION_NAME,
             )
+            val created = createClient(config, events)
+            listener = events
+            client = created
+            created.connect()
+        } catch (err: Exception) {
+            listener = null
+            client?.close()
+            client = null
+            emitError("Connection error: ${formatException(err)}")
+        }
+    }
 
-            try {
-                val created = MobileClient(config, this@GatewayRepository)
-                synchronized(clientLock) {
-                    client = created
-                    connectedGatewayId = gateway.gatewayId
-                }
-                created.connect()
-            } catch (err: Throwable) {
-                Log.e(TAG, "Failed to initialize MobileClient", err)
-                _connectionState.value = ConnectionState.Disconnected
-                emitError("Connection error: ${formatException(err)}")
+    @MainThread
+    private suspend fun <T> request(error: String, call: (MobileClient) -> T): Result<T> {
+        val current = client ?: return Result.failure(IllegalStateException("No gateway connected"))
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                check(client === current) { "Gateway changed" }
+                call(current)
             }
         }
+        if (client !== current) return Result.failure(IllegalStateException("Gateway changed"))
+        return result.onFailure { emitError("$error: ${formatException(it)}") }
     }
 
-    fun disconnectClient() {
-        scope.launch {
-            disconnectClientInternal()
-            _connectionState.value = ConnectionState.Disconnected
-            _helloInfo.value = null
-            _hosts.value = emptyList()
-            _sessions.value = emptyList()
-            _activeTerminal.value = null
+    @MainThread
+    suspend fun refreshHostsAndSessions(): Result<Unit> =
+        request("Refresh failed") { it.listHosts() to it.listSessions(null) }.map { (hosts, sessions) ->
+            _hosts.value = hosts
+            _sessions.value = sessions
         }
-    }
 
-    private fun disconnectClientInternal() {
-        val previous = synchronized(clientLock) {
-            val prev = client
-            client = null
-            connectedGatewayId = null
-            prev
-        }
-        if (previous != null) {
-            runCatching { previous.disconnect() }
-            runCatching { previous.close() }
-        }
-    }
+    @MainThread
+    suspend fun reconnectHost(hostId: String): Result<Unit> =
+        request("Reconnect host failed") { it.reconnectHost(hostId) }
+            .onSuccess { _toastMessages.tryEmit("Reconnecting host...") }
 
-    suspend fun refreshHostsAndSessions(): Result<Unit> = withContext(Dispatchers.IO) {
-        val current = synchronized(clientLock) { client }
-            ?: return@withContext Result.failure(IllegalStateException("No gateway connected"))
-        runCatching {
-            val freshHosts = current.listHosts()
-            _hosts.value = freshHosts
-            val freshSessions = current.listSessions(null)
-            _sessions.value = freshSessions
-        }.onFailure { err ->
-            emitError("Refresh failed: ${formatException(err)}")
-        }
-    }
-
-    suspend fun reconnectHost(hostId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val current = synchronized(clientLock) { client }
-            ?: return@withContext Result.failure(IllegalStateException("No gateway connected"))
-        runCatching {
-            current.reconnectHost(hostId)
-            _toastMessages.tryEmit("Reconnecting host...")
-        }.onFailure { err ->
-            emitError("Reconnect host failed: ${formatException(err)}")
-        }
-    }
-
+    @MainThread
     suspend fun openTerminal(
         projectId: String,
         cols: Int = RemoteTerminalBridge.DEFAULT_COLS,
         rows: Int = RemoteTerminalBridge.DEFAULT_ROWS,
-    ): Result<MobileOpenedTerminal> = withContext(Dispatchers.IO) {
-        if (isReadOnlyDevice()) {
-            val err = IllegalStateException("Read-only device cannot open new terminals")
-            emitError(err.message!!)
-            return@withContext Result.failure(err)
-        }
-        val current = synchronized(clientLock) { client }
-            ?: return@withContext Result.failure(IllegalStateException("No gateway connected"))
-        runCatching {
-            val opened = current.openTerminal(
+    ): Result<MobileOpenedTerminal> {
+        if (isReadOnlyDevice()) return rejected("Read-only device cannot open new terminals")
+        return request("Open terminal failed") {
+            it.openTerminal(
                 projectId = projectId,
                 cols = cols.coerceIn(16, 512).toUShort(),
                 rows = rows.coerceIn(6, 256).toUShort(),
             )
-            opened.session?.let { summary ->
-                upsertSessionSummary(summary)
-            }
-            opened
-        }.onFailure { err ->
-            emitError("Open terminal failed: ${formatException(err)}")
-        }
+        }.onSuccess { it.session?.let(::upsertSessionSummary) }
+    }
+
+    private fun <T> rejected(message: String): Result<T> {
+        emitError(message)
+        return Result.failure(IllegalStateException(message))
     }
 
     suspend fun attachToSession(
         hostId: String,
         sessionId: String,
         runtimeId: String,
-    ): Result<MobileTerminalSnapshot> = withContext(Dispatchers.IO) {
-        val current = synchronized(clientLock) { client }
+    ): Result<MobileTerminalSnapshot> = withContext(Dispatchers.Main.immediate) {
+        val current = client
             ?: return@withContext Result.failure(IllegalStateException("No gateway connected"))
-
         val previous = _activeTerminal.value
-        if (previous != null && (previous.hostId != hostId || previous.sessionId != sessionId)) {
-            runCatching { current.detachTerminal(previous.hostId, previous.sessionId) }
-        }
-
         val summary = _sessions.value.firstOrNull {
             it.hostId == hostId && it.sessionId == sessionId
         }
-
         terminalBridge.clear()
-        _activeTerminal.value = ActiveTerminalState(
+        val attaching = ActiveTerminalState(
             hostId = hostId,
             sessionId = sessionId,
             runtimeId = runtimeId,
             exited = summary?.exited ?: false,
-            displayMode = TerminalDisplayMode.FOLLOW_DESKTOP,
-            inputMode = TerminalInputMode.COMPOSER,
-            attaching = true,
         )
-
-        // Acknowledge desktop attention badge if needed
+        _activeTerminal.value = attaching
         if (summary?.needsAttention == true) {
-            scope.launch {
-                runCatching { current.ackSessionAttention(hostId, sessionId) }
-            }
+            scope.launch { runCatching { current.ackSessionAttention(hostId, sessionId) } }
         }
 
         runCatching {
-            val snapshot = current.attachTerminal(hostId, sessionId, runtimeId, null)
-            applySnapshotIfActive(snapshot)
-            snapshot
-        }.onFailure { err ->
-            _activeTerminal.update { state ->
-                if (state?.hostId == hostId && state.sessionId == sessionId) {
-                    state.copy(attaching = false)
-                } else {
-                    state
+            withContext(terminalIO) {
+                if (previous != null && !previous.matches(hostId, sessionId, runtimeId)) {
+                    runCatching { current.detachTerminal(previous.hostId, previous.sessionId) }
                 }
+                // Only the ordered listener can apply the snapshot relative to live output.
+                current.attachTerminal(hostId, sessionId, runtimeId, null)
             }
-            emitError("Attach failed: ${formatException(err)}")
+        }.onFailure { err ->
+            if (current === client && _activeTerminal.value === attaching) {
+                _activeTerminal.value = null
+                emitError("Attach failed: ${formatException(err)}")
+            }
         }
     }
 
     fun detachActiveTerminal() {
         val active = _activeTerminal.value ?: return
         _activeTerminal.value = null
-        val current = synchronized(clientLock) { client } ?: return
-        scope.launch {
+        val current = client ?: return
+        scope.launch(terminalIO) {
             runCatching { current.detachTerminal(active.hostId, active.sessionId) }
         }
     }
@@ -422,8 +421,15 @@ class GatewayRepository(
     }
 
     fun setDisplayMode(mode: TerminalDisplayMode) {
-        _activeTerminal.update { current ->
-            current?.copy(displayMode = mode)
+        val active = _activeTerminal.value ?: return
+        if (active.displayMode == mode || active.attaching) return
+        _activeTerminal.value = active.withDisplayMode(mode)
+        if (mode != TerminalDisplayMode.MOBILE_FIT) {
+            active.beforeFit?.let { (cols, rows) ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    resizeActiveTerminal(cols, rows, takeover = false)
+                }
+            }
         }
     }
 
@@ -437,160 +443,133 @@ class GatewayRepository(
      * Weak-network-safe chat composer submission:
      * Never clears the draft on error so the user can review and retry after reconnect.
      */
+    @MainThread
     suspend fun sendComposerMessage(
         hostId: String,
         sessionId: String,
         runtimeId: String,
         text: String,
         bracketedPaste: Boolean = true,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (isReadOnlyDevice()) {
-            val err = IllegalStateException("Read-only device cannot send terminal input")
-            emitError(err.message!!)
-            return@withContext Result.failure(err)
+    ): Result<Unit> {
+        if (isReadOnlyDevice()) return rejected("Read-only device cannot send terminal input")
+        if (_connectionState.value !is ConnectionState.Online) {
+            return rejected("Connection unavailable — draft preserved")
         }
-        val current = synchronized(clientLock) { client }
-        if (current == null || _connectionState.value !is ConnectionState.Online) {
-            val err = IllegalStateException("Connection unavailable — draft preserved")
-            emitError(err.message!!)
-            return@withContext Result.failure(err)
-        }
-        runCatching {
-            current.sendComposerMessage(hostId, sessionId, runtimeId, text, bracketedPaste)
-            updateComposerDraft(hostId, sessionId, "")
-        }.onFailure { err ->
-            emitError("Send failed (draft preserved): ${formatException(err)}")
+        return request("Send failed (draft preserved)") {
+            it.sendComposerMessage(hostId, sessionId, runtimeId, text, bracketedPaste)
+        }.onSuccess {
+            val key = sessionKey(hostId, sessionId)
+            _composerDrafts.update { drafts ->
+                if (drafts[key] == text) drafts - key else drafts
+            }
         }
     }
 
-    /**
-     * Weak-network-safe raw PTY byte write (Direct PTY keys & quick-action pills).
-     */
+    @MainThread
     suspend fun writeTerminalBytes(
         hostId: String,
         sessionId: String,
         runtimeId: String,
         bytes: ByteArray,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (isReadOnlyDevice()) {
-            val err = IllegalStateException("Read-only device cannot send terminal input")
-            emitError(err.message!!)
-            return@withContext Result.failure(err)
-        }
-        val current = synchronized(clientLock) { client }
-        if (current == null || _connectionState.value !is ConnectionState.Online) {
-            val err = IllegalStateException("Reconnecting — input paused")
-            emitError(err.message!!)
-            return@withContext Result.failure(err)
-        }
-        runCatching {
-            current.writeTerminal(hostId, sessionId, runtimeId, bytes)
-        }.onFailure { err ->
-            emitError("Input not sent: ${formatException(err)}")
-        }
+    ): Result<Unit> {
+        if (isReadOnlyDevice()) return rejected("Read-only device cannot send terminal input")
+        if (_connectionState.value !is ConnectionState.Online) return rejected("Reconnecting — input paused")
+        return request("Input not sent") { it.writeTerminal(hostId, sessionId, runtimeId, bytes) }
     }
 
     suspend fun resizeActiveTerminal(
         cols: Int,
         rows: Int,
         takeover: Boolean,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<Unit> {
         val active = _activeTerminal.value
-            ?: return@withContext Result.failure(IllegalStateException("No active terminal"))
+            ?: return Result.failure(IllegalStateException("No active terminal"))
         if (isReadOnlyDevice()) {
-            return@withContext Result.failure(IllegalStateException("Read-only device cannot resize PTY"))
+            return Result.failure(IllegalStateException("Read-only device cannot resize PTY"))
         }
         if (active.controlledBy == MobileResizeController.REMOTE_DESKTOP) {
             emitError("Dimensions are controlled by the remote desktop")
-            return@withContext Result.failure(IllegalStateException("Remote desktop controls dimensions"))
+            return Result.failure(IllegalStateException("Remote desktop controls dimensions"))
         }
-        val current = synchronized(clientLock) { client }
-            ?: return@withContext Result.failure(IllegalStateException("No gateway connected"))
+        val current = client
+            ?: return Result.failure(IllegalStateException("No gateway connected"))
 
-        val safeCols = cols.coerceIn(RemoteTerminalBridge.MIN_COLS, RemoteTerminalBridge.MAX_COLS)
-        val safeRows = rows.coerceIn(RemoteTerminalBridge.MIN_ROWS, RemoteTerminalBridge.MAX_ROWS)
-
-        runCatching {
-            current.resizeTerminal(
-                active.hostId,
-                active.sessionId,
-                active.runtimeId,
-                safeCols.toUShort(),
-                safeRows.toUShort(),
-                takeover,
-            )
-            terminalBridge.resize(safeCols, safeRows)
-            _activeTerminal.update { state ->
-                if (state?.key == active.key) {
-                    state.copy(cols = safeCols, rows = safeRows)
-                } else {
-                    state
-                }
+        return runCatching {
+            withContext(terminalIO) {
+                val latest = _activeTerminal.value
+                if (current !== client || latest?.matches(active.hostId, active.sessionId, active.runtimeId) != true ||
+                    latest.exited || latest.controlledBy == MobileResizeController.REMOTE_DESKTOP ||
+                    takeover != (latest.displayMode == TerminalDisplayMode.MOBILE_FIT)
+                ) return@withContext
+                // An Ack may mean the desktop retained control. Only the subsequent
+                // TerminalResized event describes the accepted dimensions.
+                current.resizeTerminal(
+                    active.hostId,
+                    active.sessionId,
+                    active.runtimeId,
+                    cols.coerceIn(2, if (takeover) RemoteTerminalBridge.MAX_COLS else 4000).toUShort(),
+                    rows.coerceIn(1, if (takeover) RemoteTerminalBridge.MAX_ROWS else 2000).toUShort(),
+                    takeover,
+                )
             }
         }.onFailure { err ->
             emitError("Resize failed: ${formatException(err)}")
         }
     }
 
+    @MainThread
     suspend fun closeTerminal(
         hostId: String,
         sessionId: String,
         runtimeId: String,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (isReadOnlyDevice()) {
-            val err = IllegalStateException("Read-only device cannot close terminals")
-            emitError(err.message!!)
-            return@withContext Result.failure(err)
-        }
-        val current = synchronized(clientLock) { client }
-            ?: return@withContext Result.failure(IllegalStateException("No gateway connected"))
-        runCatching {
-            current.closeTerminal(hostId, sessionId, runtimeId)
-            if (_activeTerminal.value?.key == sessionKey(hostId, sessionId)) {
-                _activeTerminal.value = null
-            }
+    ): Result<Unit> {
+        if (isReadOnlyDevice()) return rejected("Read-only device cannot close terminals")
+        return request("Close terminal failed") {
+            it.closeTerminal(hostId, sessionId, runtimeId)
+        }.onSuccess {
             _sessions.update { list ->
-                list.filterNot { it.hostId == hostId && it.sessionId == sessionId }
+                list.filterNot { it.hostId == hostId && it.sessionId == sessionId && it.runtimeId == runtimeId }
             }
             _toastMessages.tryEmit("Closed CLI terminal")
-        }.onFailure { err ->
-            emitError("Close terminal failed: ${formatException(err)}")
         }
     }
 
+    fun reportImageError() = emitError("Cannot prepare this image. Try a smaller image or another format.")
+
+    @MainThread
     suspend fun stageAttachmentIntoComposer(
         hostId: String,
         sessionId: String,
         fileName: String,
         bytes: ByteArray,
-    ): Result<MobileStagedAttachment> = withContext(Dispatchers.IO) {
-        if (isReadOnlyDevice()) {
-            val err = IllegalStateException("Read-only device cannot upload attachments")
-            emitError(err.message!!)
-            return@withContext Result.failure(err)
-        }
-        val current = synchronized(clientLock) { client }
-            ?: return@withContext Result.failure(IllegalStateException("No gateway connected"))
+    ): Result<MobileStagedAttachment> {
+        if (isReadOnlyDevice()) return rejected("Read-only device cannot upload attachments")
+        val active = _activeTerminal.value
+        if (active == null || active.hostId != hostId || active.sessionId != sessionId ||
+            active.exited || active.uploadingAttachment
+        ) return rejected("Cannot upload to this session")
 
-        _activeTerminal.update { it?.copy(uploadingAttachment = true) }
+        val current = client
+        _activeTerminal.value = active.copy(uploadingAttachment = true)
         try {
-            val staged = current.stageTerminalAttachment(hostId, fileName, bytes)
-            val stagedPath = staged.stagedPath
-            if (!stagedPath.isNullOrBlank()) {
-                val key = sessionKey(hostId, sessionId)
-                val existing = _composerDrafts.value[key].orEmpty()
-                val separator = if (existing.isEmpty() || existing.endsWith(" ") || existing.endsWith("\n")) "" else " "
-                updateComposerDraft(hostId, sessionId, "$existing$separator$stagedPath ")
-                _toastMessages.tryEmit("Image staged: $stagedPath")
-            } else {
-                _toastMessages.tryEmit("Image uploaded")
+            return request("Upload failed") {
+                it.stageTerminalAttachment(hostId, fileName, bytes)
+            }.onSuccess { staged ->
+                val stagedPath = staged.stagedPath
+                if (!stagedPath.isNullOrBlank()) {
+                    val existing = _composerDrafts.value[active.key].orEmpty()
+                    val separator = if (existing.isEmpty() || existing.last().isWhitespace()) "" else " "
+                    updateComposerDraft(hostId, sessionId, "$existing$separator$stagedPath ")
+                    _toastMessages.tryEmit("Image staged: $stagedPath")
+                } else {
+                    _toastMessages.tryEmit("Image uploaded")
+                }
             }
-            Result.success(staged)
-        } catch (err: Throwable) {
-            emitError("Upload failed: ${formatException(err)}")
-            Result.failure(err)
         } finally {
-            _activeTerminal.update { it?.copy(uploadingAttachment = false) }
+            val latest = _activeTerminal.value
+            if (client === current && latest?.matches(hostId, sessionId, active.runtimeId) == true) {
+                _activeTerminal.value = latest.copy(uploadingAttachment = false)
+            }
         }
     }
 
@@ -600,182 +579,179 @@ class GatewayRepository(
         storage.savePreferences(next)
     }
 
-    // -------------------------------------------------------------------------
-    // MobileEventListener implementation (invoked on waku-mobile-events thread)
-    // -------------------------------------------------------------------------
-
-    override fun onConnectionStateChanged(state: ConnectionState) {
-        _connectionState.value = state
-        if (state is ConnectionState.Online) {
-            scope.launch { refreshHostsAndSessions() }
-        }
-    }
-
-    override fun onHello(info: GatewayHelloInfo) {
-        _helloInfo.value = info
-        val updated = storage.updateGatewayMetadata(
-            gatewayId = info.gatewayId,
-            deviceName = info.deviceName,
-            permissionTier = info.permissionTier.name,
-            protocolVersion = info.protocolVersion.toInt(),
-        )
-        applyGateways(updated)
-    }
-
-    override fun onHostsUpdated(hosts: List<MobileHostSummary>) {
-        _hosts.value = hosts
-    }
-
-    override fun onHostStateChanged(hostId: String, state: MobileHostConnectionState) {
-        _hosts.update { list ->
-            list.map { host ->
-                if (host.id == hostId) host.copy(state = state) else host
+    private inner class ClientEvents : MobileEventListener {
+        private fun dispatch(block: () -> Unit) {
+            // UniFFI drains a FIFO on waku-mobile-events. Check identity after the
+            // handoff too: the user may have switched gateways while queued.
+            scope.launch(Dispatchers.Main.immediate) {
+                if (listener === this@ClientEvents) block()
             }
         }
-    }
 
-    override fun onSessionsUpdated(sessions: List<MobileSessionSummary>) {
-        _sessions.value = sessions
-    }
-
-    override fun onSessionUpdated(session: MobileSessionSummary) {
-        upsertSessionSummary(session)
-    }
-
-    override fun onSessionRemoved(hostId: String, sessionId: String) {
-        _sessions.update { list ->
-            list.filterNot { it.hostId == hostId && it.sessionId == sessionId }
-        }
-        _activeTerminal.update { active ->
-            if (active != null && active.hostId == hostId && active.sessionId == sessionId) {
-                active.copy(exited = true)
-            } else {
-                active
+        override fun onConnectionStateChanged(state: ConnectionState) = dispatch {
+            _connectionState.value = state
+            if (state is ConnectionState.Online) {
+                val current = client
+                scope.launch(Dispatchers.Main.immediate) { if (current === client) refreshHostsAndSessions() }
             }
         }
-    }
 
-    override fun onSessionAttention(
-        hostId: String,
-        sessionId: String,
-        kind: MobileAttentionKind,
-        summary: String?,
-    ) {
-        val matchingSession = _sessions.value.firstOrNull {
-            it.hostId == hostId && it.sessionId == sessionId
-        }
-        if (matchingSession != null && !matchingSession.needsAttention) {
-            upsertSessionSummary(matchingSession.copy(needsAttention = true))
-        }
-        val hostName = _hosts.value.firstOrNull { it.id == hostId }?.name ?: hostId
-        val sessionTitle = matchingSession?.title?.takeIf { it.isNotBlank() }
-            ?: matchingSession?.cwdDisplay
-            ?: "CLI Session"
-
-        _attentionEvents.tryEmit(
-            AttentionNotificationEvent(
-                hostId = hostId,
-                sessionId = sessionId,
-                sessionTitle = sessionTitle,
-                hostName = hostName,
-                kind = kind,
-                summary = summary,
-            ),
-        )
-    }
-
-    override fun onTerminalSnapshot(snapshot: MobileTerminalSnapshot) {
-        applySnapshotIfActive(snapshot)
-    }
-
-    override fun onTerminalOutput(
-        hostId: String,
-        sessionId: String,
-        runtimeId: String,
-        offset: ULong,
-        data: ByteArray,
-    ) {
-        val active = _activeTerminal.value ?: return
-        if (active.hostId != hostId || active.sessionId != sessionId) return
-        terminalBridge.appendOutput(data)
-    }
-
-    override fun onTerminalResized(
-        hostId: String,
-        sessionId: String,
-        cols: UShort,
-        rows: UShort,
-        controlledBy: MobileResizeController,
-    ) {
-        val active = _activeTerminal.value ?: return
-        if (active.hostId != hostId || active.sessionId != sessionId) return
-        val intCols = cols.toInt()
-        val intRows = rows.toInt()
-        terminalBridge.resize(intCols, intRows)
-        _activeTerminal.update { current ->
-            if (current != null && current.hostId == hostId && current.sessionId == sessionId) {
-                current.copy(
-                    cols = intCols,
-                    rows = intRows,
-                    controlledBy = controlledBy,
-                )
-            } else {
-                current
+        override fun onHello(info: GatewayHelloInfo) = dispatch {
+            _helloInfo.value = info
+            launchGateway {
+                if (listener !== this@ClientEvents) return@launchGateway
+                try {
+                    applyGateways(storage.updateGatewayMetadata(
+                        info.gatewayId, info.deviceName, info.permissionTier.name, info.protocolVersion.toInt(),
+                    ))
+                } catch (_: Exception) {
+                    _storageFailed.value = true
+                }
             }
         }
-    }
 
-    override fun onTerminalExited(hostId: String, sessionId: String, runtimeId: String) {
-        _activeTerminal.update { current ->
-            if (current != null && current.hostId == hostId && current.sessionId == sessionId) {
-                current.copy(exited = true)
-            } else {
-                current
+        override fun onHostsUpdated(hosts: List<MobileHostSummary>) = dispatch {
+            _hosts.value = hosts
+        }
+
+        override fun onHostStateChanged(hostId: String, state: MobileHostConnectionState) = dispatch {
+            _hosts.update { list ->
+                list.map { host ->
+                    if (host.id == hostId) host.copy(state = state) else host
+                }
+            }
+            if (state == MobileHostConnectionState.CONNECTED && _activeTerminal.value?.hostId == hostId) {
+                resumeAttachedTerminals()
             }
         }
-        _sessions.update { list ->
-            list.map { s ->
-                if (s.hostId == hostId && s.sessionId == sessionId) s.copy(exited = true) else s
+
+        override fun onSessionsUpdated(sessions: List<MobileSessionSummary>) = dispatch {
+            _sessions.value = sessions
+        }
+
+        override fun onSessionUpdated(session: MobileSessionSummary) = dispatch {
+            upsertSessionSummary(session)
+        }
+
+        override fun onSessionRemoved(hostId: String, sessionId: String) = dispatch {
+            _sessions.update { list ->
+                list.filterNot { it.hostId == hostId && it.sessionId == sessionId }
+            }
+            _activeTerminal.update { active ->
+                if (active != null && active.hostId == hostId && active.sessionId == sessionId) {
+                    active.copy(exited = true)
+                } else {
+                    active
+                }
             }
         }
-    }
 
-    override fun onError(message: String) {
-        emitError(message)
-    }
+        override fun onSessionAttention(
+            hostId: String,
+            sessionId: String,
+            kind: MobileAttentionKind,
+            summary: String?,
+        ) = dispatch {
+            val matchingSession = _sessions.value.firstOrNull {
+                it.hostId == hostId && it.sessionId == sessionId
+            }
+            if (matchingSession != null && !matchingSession.needsAttention) {
+                upsertSessionSummary(matchingSession.copy(needsAttention = true))
+            }
+            val hostName = _hosts.value.firstOrNull { it.id == hostId }?.name ?: hostId
+            val sessionTitle = matchingSession?.title?.takeIf { it.isNotBlank() }
+                ?: matchingSession?.cwdDisplay
+                ?: "CLI Session"
 
-    // -------------------------------------------------------------------------
-    // Helpers
-    // -------------------------------------------------------------------------
+            _attentionEvents.tryEmit(
+                AttentionNotificationEvent(
+                    hostId = hostId,
+                    sessionId = sessionId,
+                    sessionTitle = sessionTitle,
+                    hostName = hostName,
+                    kind = kind,
+                    summary = summary,
+                ),
+            )
+        }
+
+        override fun onTerminalSnapshot(snapshot: MobileTerminalSnapshot) = dispatch {
+            applySnapshotIfActive(snapshot)
+        }
+
+        override fun onTerminalOutput(
+            hostId: String,
+            sessionId: String,
+            runtimeId: String,
+            offset: ULong,
+            data: ByteArray,
+        ) = dispatch {
+            val active = _activeTerminal.value ?: return@dispatch
+            if (!active.matches(hostId, sessionId, runtimeId)) return@dispatch
+            terminalBridge.appendOutput(data)
+        }
+
+        override fun onTerminalResized(
+            hostId: String,
+            sessionId: String,
+            cols: UShort,
+            rows: UShort,
+            controlledBy: MobileResizeController,
+        ) = dispatch {
+            val active = _activeTerminal.value ?: return@dispatch
+            if (active.hostId != hostId || active.sessionId != sessionId) return@dispatch
+            val intCols = cols.toInt()
+            val intRows = rows.toInt()
+            terminalBridge.resize(intCols, intRows)
+            _activeTerminal.update { current ->
+                if (current != null && current.hostId == hostId && current.sessionId == sessionId) {
+                    current.copy(
+                        cols = intCols,
+                        rows = intRows,
+                        controlledBy = controlledBy,
+                        beforeFit = if (controlledBy == MobileResizeController.MOBILE) current.beforeFit else null,
+                    )
+                } else {
+                    current
+                }
+            }
+        }
+
+        override fun onTerminalExited(hostId: String, sessionId: String, runtimeId: String) = dispatch {
+            _activeTerminal.update { current ->
+                if (current?.matches(hostId, sessionId, runtimeId) == true) {
+                    current.copy(exited = true)
+                } else {
+                    current
+                }
+            }
+            _sessions.update { list ->
+                list.map { s ->
+                    if (s.hostId == hostId && s.sessionId == sessionId && s.runtimeId == runtimeId) {
+                        s.copy(exited = true)
+                    } else s
+                }
+            }
+        }
+
+        override fun onError(message: String) = dispatch {
+            emitError(message)
+        }
+    }
 
     private fun applySnapshotIfActive(snapshot: MobileTerminalSnapshot) {
         val active = _activeTerminal.value ?: return
-        if (active.hostId != snapshot.hostId || active.sessionId != snapshot.sessionId) return
+        if (!active.matches(snapshot.hostId, snapshot.sessionId, snapshot.runtimeId)) return
         val cols = snapshot.cols.toInt()
         val rows = snapshot.rows.toInt()
-        terminalBridge.applySnapshot(
-            reset = snapshot.reset,
+        terminalBridge.applySnapshot(snapshot.reset, cols, rows, snapshot.data)
+        _activeTerminal.value = active.copy(
             cols = cols,
             rows = rows,
-            data = snapshot.data,
+            exited = snapshot.exited,
+            controlledBy = snapshot.controlledBy,
+            attaching = false,
         )
-        _activeTerminal.update { current ->
-            if (current != null &&
-                current.hostId == snapshot.hostId &&
-                current.sessionId == snapshot.sessionId
-            ) {
-                current.copy(
-                    runtimeId = snapshot.runtimeId,
-                    cols = cols,
-                    rows = rows,
-                    exited = snapshot.exited,
-                    controlledBy = snapshot.controlledBy,
-                    attaching = false,
-                )
-            } else {
-                current
-            }
-        }
     }
 
     private fun upsertSessionSummary(session: MobileSessionSummary) {

@@ -27,8 +27,14 @@ class GatewayStorage(context: Context) {
     @Synchronized
     fun loadGateways(): List<PairedGateway> {
         val encoded = prefs.getString(KEY_GATEWAYS_ENC, null) ?: return emptyList()
-        val plaintext = runCatching { decrypt(encoded) }.getOrNull() ?: return emptyList()
-        return parseGatewaysJson(plaintext)
+        return parseGatewaysJson(decrypt(encoded))
+    }
+
+    @Synchronized
+    fun resetGateways() {
+        val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (store.containsAlias(KEY_ALIAS)) store.deleteEntry(KEY_ALIAS)
+        prefs.edit().remove(KEY_GATEWAYS_ENC).apply()
     }
 
     @Synchronized
@@ -215,14 +221,15 @@ class GatewayStorage(context: Context) {
     }
 
     private fun parseGatewaysJson(json: String): List<PairedGateway> {
-        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        val arr = JSONArray(json)
         val result = ArrayList<PairedGateway>(arr.length())
         for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val gatewayId = obj.optString("gatewayId").takeIf { it.isNotBlank() } ?: continue
-            val gatewayUrl = obj.optString("gatewayUrl").takeIf { it.isNotBlank() } ?: continue
-            val deviceId = obj.optString("deviceId").takeIf { it.isNotBlank() } ?: continue
-            val token = obj.optString("token").takeIf { it.isNotBlank() } ?: continue
+            val obj = arr.getJSONObject(i)
+            val gatewayId = obj.getString("gatewayId")
+            val gatewayUrl = obj.getString("gatewayUrl")
+            val deviceId = obj.getString("deviceId")
+            val token = obj.getString("token")
+            require(listOf(gatewayId, gatewayUrl, deviceId, token).none { it.isBlank() })
             result.add(
                 PairedGateway(
                     gatewayId = gatewayId,

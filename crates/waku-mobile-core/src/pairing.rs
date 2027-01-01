@@ -1,5 +1,5 @@
 //! QR pairing URI parser (`narel-pair://v1?url=...&secret=...`) and HTTP
-//! `POST /api/pair` client using pure-Rust TLS (`rustls` + `ring` + `webpki-roots`).
+//! `POST /api/pair` client using the same rustls trust policy as the WebSocket.
 
 use std::time::Duration;
 
@@ -146,9 +146,9 @@ pub async fn pair_gateway_internal(
     let normalized_base = base_url.as_str().trim_end_matches('/').to_string();
     let endpoint = build_pair_endpoint(gateway_url, allow_insecure_loopback)?;
 
-    tls::ensure_crypto_provider();
-
     let client = reqwest::Client::builder()
+        .use_preconfigured_tls((*tls::shared_client_config(&endpoint)?).clone())
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(PAIR_HTTP_TIMEOUT)
         .user_agent(concat!("waku-mobile-core/", env!("CARGO_PKG_VERSION")))
         .build()

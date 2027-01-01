@@ -12,7 +12,9 @@ camerax = "1.4.1"
 zxingCore = "3.5.3"
 biometric = "1.1.0"
 jna = "5.14.0"
-termux = "0.118.1"
+# JitPack publishes termux/termux-app under Git tag names with the leading `v`
+# prefix (`v0.118.1`); omitting `v` returns 404 for the `.aar`/`.pom` artifacts.
+termux = "v0.118.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -41,8 +43,8 @@ zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCo
 
 androidx-biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
 
-termux-terminal-view = { group = "com.termux.termux-app", name = "terminal-view", version.ref = "termux" }
-termux-terminal-emulator = { group = "com.termux.termux-app", name = "terminal-emulator", version.ref = "termux" }
+termux-terminal-view = { group = "com.github.termux.termux-app", name = "terminal-view", version.ref = "termux" }
+termux-terminal-emulator = { group = "com.github.termux.termux-app", name = "terminal-emulator", version.ref = "termux" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

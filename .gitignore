@@ -8,5 +8,13 @@ target
 node_modules
 temp/
 
+/mobile/android/.gradle/
+/mobile/android/.kotlin/
+/mobile/android/local.properties
+/mobile/android/**/build/
+/mobile/android/app/src/main/jniLibs/**/*.so
+/mobile/android/app/src/*/assets/gateway-ca-host.txt
+/mobile/android/app/src/*/assets/gateway-ca.der
+
 .DS_Store
 .zcode/

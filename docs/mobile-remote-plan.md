@@ -392,21 +392,24 @@ narel.webai.xin {
 - 桌面 → VPS `ping`（10 包）：**0% 丢包，min 166ms / avg 212ms / max 541ms**，抖动较大；链路为广东移动 → 纽约住宅 DSL（Speakeasy，PTR `dsl253-042-228.nyc1.dsl.speakeasy.net`）。
 - VPS 规格：961 MB 内存（可用约 509 MB）、load 0.04、实测 uptime 9h23m（近期重启过）。跑文本终端流量（几 KB/s）足够，但在线率受住宅 DSL 供电/线路影响。
 - 心跳：网关 20s ping / 75s 无入站断开；SSH `ServerAliveInterval=30 × 3`；20s 心跳可顶住常见 NAT 超时，空闲不掉线。
-- 手机切 Wi-Fi/4G 会断链，依赖 `waku-mobile-core` 的指数退避重连（协议已定义，客户端未实现）。
+- 手机切 Wi-Fi/4G 可能断链，`waku-mobile-core` 已实现切网探测、指数退避与按偏移量续传，仍需真机验证。
 - 换隧道只解决丢包放大与自动重连；要降低延迟、提高在线率需换云 VPS（香港/日本/新加坡或国内备案域名；国内地域 80/443 需 ICP 备案，可用高位端口 + DNS-01 证书）。
 
 ### 10.5 已落地与未落地
 
-已落地（未提交改动）：
+已落地（本节历史公网冒烟针对独立网关，不能代替 Android 真机验收）：
 
 - `crates/waku-gateway`：独立 tokio/axum 网关，默认 `127.0.0.1:17420`；配对窗口（默认关、5 分钟一次性、全局 5 次失败熔断）、令牌只存 SHA-256、拒 `Origin`、并发上限 32/64、Hello 5s 超时、20s/75s 心跳、只读档位、主机白名单、附件 20 MiB 与 200 MiB/小时配额、35ms 合帧二进制帧、队列满 `TerminalResyncRequired`、吊销即踢线、`gateway.json` 原子写入与 `0600`、审计日志；9 个集成测试通过。
 - `narel-gateway` 独立开发二进制（复用或拉起本机 daemon），仅用于开发与公网冒烟。
 - VPS：Caddy 的 `narel.webai.xin` 站点与证书、DNS 记录已配置并验证。
 - 端到端冒烟已通过：公网 HTTPS 配对 → WSS `Hello`（full、4 项能力）→ `ListHosts`（local、项目 `waku-droid`）→ `OpenTerminal` → `AttachTerminal` 快照 → `WriteTerminal` 回显收到二进制终端帧 → `CloseTerminal`。测完已清空测试设备并关闭配对窗口。当前独立网关与 SSH 隧道均已停止，公网返回 502。
 
-未落地：
+- 桌面进程内置网关及 Settings → Remote Gateway：多主机目录、启停、Public URL、配对二维码、设备列表和吊销。
+- `waku-mobile-core` 与 [Android 客户端](../mobile/android/README.md)：终端画布、输入、配对确认、设备凭据、附件与可选监控。公网入口必须使用 HTTPS；桌面端生成的 HTTP 回环地址不能直接用于手机配对。
 
-- 桌面进程内置网关（接入 `HostRegistry` 多主机目录、按设置启停、随桌面生命周期）、Settings → Remote Gateway 页面（开关、Public URL、Trusted Proxy Header、阻止休眠、配对二维码/secret、设备列表与吊销、主机白名单/只读档位）。
+未落地或待验收：
+
+- 桌面设备主机白名单编辑、远端桌面尺寸锁定状态和桌面恢复尺寸仍需联调。
 - frp 主隧道部署与 Caddy 多上游故障转移配置。
-- `waku-mobile-core` 与 Android 客户端。
+- 按第 8 节用真实 Android 手机验证内嵌网关的公网 WSS、中文/语音、拍照、网络切换、SSH/WSL 重连、双端同看和通知跳转。
 - 隧道自启动/保活（目前为手工 `ssh -R`，断线后公网返回 502）。

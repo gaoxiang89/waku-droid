@@ -97,6 +97,7 @@ fun SettingsScreen(
 
     val biometricAvailable = remember { BiometricGate.isAvailable(context) }
     var showAddMacroDialog by remember { mutableStateOf(false) }
+    var pendingRemoval by remember { mutableStateOf<PairedGateway?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -143,7 +144,7 @@ fun SettingsScreen(
                     GatewayRowCard(
                         gateway = gateway,
                         onSelect = { viewModel.switchGateway(gateway.gatewayId) },
-                        onDelete = { viewModel.removeGateway(gateway.gatewayId) },
+                        onDelete = { pendingRemoval = gateway },
                     )
                 }
             }
@@ -296,7 +297,7 @@ fun SettingsScreen(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         PreferenceToggleRow(
                             title = "Background Attention Monitor",
-                            subtitle = "Foreground service keeps gateway alive and posts clickable notifications when a CLI needs input",
+                            subtitle = "Notify when a CLI needs input. Android 15+ limits background sync to 6 hours per 24 hours.",
                             checked = preferences.monitorServiceEnabled,
                             onCheckedChange = { enabled ->
                                 if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -360,6 +361,21 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    pendingRemoval?.let { gateway ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoval = null },
+            title = { Text("Forget ${gateway.displayHost}?") },
+            text = { Text("This removes the local token. You will need to pair again to reconnect.") },
+            confirmButton = {
+                Button(onClick = {
+                    pendingRemoval = null
+                    viewModel.removeGateway(gateway.gatewayId)
+                }) { Text("Forget") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRemoval = null }) { Text("Cancel") } },
+        )
     }
 
     if (showAddMacroDialog) {

@@ -33,12 +33,16 @@ import uniffi.waku_mobile_core.GatewayHelloInfo
 import uniffi.waku_mobile_core.MobileHostSummary
 import uniffi.waku_mobile_core.MobileOpenedTerminal
 import uniffi.waku_mobile_core.MobileSessionSummary
+import uniffi.waku_mobile_core.PairingUri
+import uniffi.waku_mobile_core.parsePairingUri
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.charset.StandardCharsets
 
 data class PairingUiState(
     val isPairing: Boolean = false,
     val errorMessage: String? = null,
+    val pending: PairingUri? = null,
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -82,6 +86,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _pendingDeepLink.value = null
     }
 
+    suspend fun resolveSession(link: PendingDeepLink.OpenSession): MobileSessionSummary? {
+        fun find() = sessions.value.firstOrNull {
+            it.hostId == link.hostId && it.sessionId == link.sessionId
+        }
+        find()?.let { return it }
+        repository.refreshHostsAndSessions()
+        return find()
+    }
+
     fun isReadOnlyDevice(): Boolean = repository.isReadOnlyDevice()
 
     fun reconnectActiveGateway() {
@@ -111,26 +124,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearPairingError() {
-        _pairingState.value = _pairingState.value.copy(errorMessage = null)
+        if (!_pairingState.value.isPairing) _pairingState.value = PairingUiState()
     }
 
-    fun pairWithUri(uri: String, deviceName: String, onSuccess: () -> Unit) {
-        viewModelScope.launch {
-            _pairingState.value = PairingUiState(isPairing = true, errorMessage = null)
-            val result = repository.pairFromUri(uri, deviceName)
-            result.fold(
-                onSuccess = {
-                    _pairingState.value = PairingUiState(isPairing = false, errorMessage = null)
-                    onSuccess()
-                },
-                onFailure = { err ->
-                    _pairingState.value = PairingUiState(
-                        isPairing = false,
-                        errorMessage = GatewayRepository.formatException(err),
-                    )
-                },
-            )
+    fun previewPairing(uri: String) {
+        if (_pairingState.value.isPairing) return
+        _pairingState.value = try {
+            PairingUiState(pending = parsePairingUri(uri.trim()))
+        } catch (_: Exception) {
+            PairingUiState(errorMessage = "Invalid pairing code. Check the HTTPS address and code.")
         }
+    }
+
+    fun confirmPairing(deviceName: String, onSuccess: () -> Unit) {
+        val target = _pairingState.value.pending ?: return
+        pairManual(target.gatewayUrl, target.secret, deviceName, onSuccess)
     }
 
     fun pairManual(
@@ -139,8 +147,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         deviceName: String,
         onSuccess: () -> Unit,
     ) {
+        if (_pairingState.value.isPairing) return
+        _pairingState.value = PairingUiState(isPairing = true)
         viewModelScope.launch {
-            _pairingState.value = PairingUiState(isPairing = true, errorMessage = null)
             val result = repository.pairManual(gatewayUrl, secret, deviceName)
             result.fold(
                 onSuccess = {
@@ -249,7 +258,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val result = repository.closeTerminal(hostId, sessionId, runtimeId)
-            if (result.isSuccess) {
+            if (result.isSuccess && activeTerminal.value?.matches(hostId, sessionId, runtimeId) == true) {
                 onClosed()
             }
         }
@@ -260,12 +269,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         uri: Uri,
         hostId: String,
         sessionId: String,
+        capturedPhoto: File? = null,
     ) {
         viewModelScope.launch {
+            val gateway = activeGateway.value
             val prepared = withContext(Dispatchers.IO) {
-                readAndCompressAttachment(contentResolver, uri)
+                try {
+                    readAndCompressAttachment(contentResolver, uri)
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    capturedPhoto?.delete()
+                }
             }
+            if (gateway?.deviceId != activeGateway.value?.deviceId ||
+                gateway?.gatewayId != activeGateway.value?.gatewayId
+            ) return@launch
             if (prepared == null) {
+                repository.reportImageError()
                 return@launch
             }
             val (fileName, bytes) = prepared
@@ -330,29 +351,41 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun readAndCompressAttachment(
+    internal fun readAndCompressAttachment(
         resolver: ContentResolver,
         uri: Uri,
-    ): Pair<String, ByteArray>? {
-        return runCatching {
-            val rawName = queryDisplayName(resolver, uri) ?: "screenshot.jpg"
-            val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-
-            // Compress large images to stay well under the gateway 20 MiB single-file limit
-            if (rawBytes.size <= MAX_UNCOMPRESSED_BYTES) {
-                return sanitizeFileName(rawName) to rawBytes
+    ): Pair<String, ByteArray> {
+        val rawName = queryDisplayName(resolver, uri) ?: "screenshot.jpg"
+        fun open() = requireNotNull(resolver.openInputStream(uri))
+        val small = open().use { input ->
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (bytes.size() <= MAX_UNCOMPRESSED_BYTES) {
+                val count = input.read(buffer)
+                if (count < 0) return@use bytes.toByteArray()
+                bytes.write(buffer, 0, count)
             }
+            null
+        }
+        if (small != null) {
+            require(small.isNotEmpty())
+            return sanitizeFileName(rawName) to small
+        }
 
-            val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-            if (bitmap != null) {
-                val out = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                bitmap.recycle()
-                val compressedName = sanitizeFileName(rawName.substringBeforeLast('.') + ".jpg")
-                return compressedName to out.toByteArray()
-            }
-            sanitizeFileName(rawName) to rawBytes
-        }.getOrNull()
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        open().use { BitmapFactory.decodeStream(it, null, options) }
+        require(options.outWidth > 0 && options.outHeight > 0)
+        options.inSampleSize = imageSampleSize(options.outWidth, options.outHeight)
+        options.inJustDecodeBounds = false
+        val bitmap = open().use { requireNotNull(BitmapFactory.decodeStream(it, null, options)) }
+        try {
+            val out = ByteArrayOutputStream()
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out))
+            require(out.size() in 1..MAX_ATTACHMENT_BYTES)
+            return sanitizeFileName(rawName.substringBeforeLast('.') + ".jpg") to out.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
@@ -370,6 +403,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
         private const val MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 // 4 MiB threshold for JPEG compression
     }
+}
+
+internal fun imageSampleSize(width: Int, height: Int): Int {
+    var sample = 1
+    while (maxOf(width, height).toLong() > 2048L * sample) sample *= 2
+    return sample
 }

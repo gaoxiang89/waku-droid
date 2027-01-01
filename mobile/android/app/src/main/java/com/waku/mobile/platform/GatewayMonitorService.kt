@@ -41,13 +41,13 @@ class GatewayMonitorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
+        val app = application as WakuMobileApp
+        val repo = app.repository
+        if (intent?.action == ACTION_STOP || !repo.preferences.value.monitorServiceEnabled) {
+            stopMonitoring()
             return START_NOT_STICKY
         }
 
-        val app = application as WakuMobileApp
-        val repo = app.repository
         val initialNotification = buildMonitorNotification(
             gatewayLabel = repo.activeGateway.value?.displayHost ?: "No gateway",
             state = repo.connectionState.value,
@@ -77,7 +77,19 @@ class GatewayMonitorService : Service() {
             }
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopMonitoring()
+    }
+
+    private fun stopMonitoring() {
+        (application as WakuMobileApp).repository.updatePreferences {
+            it.copy(monitorServiceEnabled = false)
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -88,11 +100,7 @@ class GatewayMonitorService : Service() {
     }
 
     private fun updateMonitorNotification(gatewayLabel: String, state: ConnectionState) {
-        if (!hasNotificationPermission()) return
-        val notification = buildMonitorNotification(gatewayLabel, state)
-        runCatching {
-            NotificationManagerCompat.from(this).notify(MONITOR_NOTIFICATION_ID, notification)
-        }
+        postNotification(MONITOR_NOTIFICATION_ID, buildMonitorNotification(gatewayLabel, state))
     }
 
     private fun buildMonitorNotification(
@@ -131,6 +139,7 @@ class GatewayMonitorService : Service() {
         )
 
         return NotificationCompat.Builder(this, WakuMobileApp.CHANNEL_MONITOR)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
             .setContentTitle("Narel CLI Monitor")
             .setContentText(statusText)
@@ -143,8 +152,6 @@ class GatewayMonitorService : Service() {
     }
 
     private fun postAttentionNotification(event: AttentionNotificationEvent) {
-        if (!hasNotificationPermission()) return
-
         val kindLabel = when (event.kind) {
             MobileAttentionKind.BELL -> "Bell"
             MobileAttentionKind.NOTIFICATION -> "Needs Reply"
@@ -167,12 +174,14 @@ class GatewayMonitorService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val bodyText = event.summary?.takeIf { it.isNotBlank() }
+        val locked = (application as WakuMobileApp).repository.preferences.value.biometricLockEnabled
+        val bodyText = if (locked) "Unlock Narel Mobile to view this conversation." else event.summary?.takeIf { it.isNotBlank() }
             ?: "${event.hostName} · Tap to open CLI conversation"
 
         val notification = NotificationCompat.Builder(this, WakuMobileApp.CHANNEL_ATTENTION)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("[$kindLabel] ${event.sessionTitle}")
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setContentTitle(if (locked) "CLI needs attention" else "[$kindLabel] ${event.sessionTitle}")
             .setContentText(bodyText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -180,19 +189,18 @@ class GatewayMonitorService : Service() {
             .setContentIntent(pendingIntent)
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(this).notify(notificationId, notification)
-        }
+        postNotification(notificationId, notification)
     }
 
-    private fun hasNotificationPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            true
+    private fun postNotification(id: Int, notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        try {
+            NotificationManagerCompat.from(this).notify(id, notification)
+        } catch (_: SecurityException) {
+            // Permission can be revoked between the check and the binder call.
         }
     }
 
@@ -203,7 +211,13 @@ class GatewayMonitorService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context.applicationContext, GatewayMonitorService::class.java)
-            ContextCompat.startForegroundService(context.applicationContext, intent)
+            try {
+                ContextCompat.startForegroundService(context.applicationContext, intent)
+            } catch (_: IllegalStateException) {
+                (context.applicationContext as WakuMobileApp).repository.updatePreferences {
+                    it.copy(monitorServiceEnabled = false)
+                }
+            }
         }
 
         fun stop(context: Context) {
