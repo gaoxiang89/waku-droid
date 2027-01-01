@@ -3,7 +3,7 @@ use std::io;
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
@@ -24,6 +24,9 @@ const READ_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BUFFERED_EVENTS_PER_RUNTIME: usize = 4096;
 const MAX_BUFFERED_OPEN_WORKSPACES: usize = 64;
+/// Default bounded queue capacity for multicast session/runtime event
+/// subscriptions created with [`DaemonClient::subscribe_multicast`].
+pub const DEFAULT_SUBSCRIPTION_CAPACITY: usize = 256;
 /// A write that makes no progress for this long means the daemon stopped
 /// reading. Without a deadline, a full TCP buffer would block the socket
 /// thread — which owns reads as well — and stall the whole client.
@@ -86,10 +89,245 @@ impl std::fmt::Display for DaemonUnavailableError {
 
 impl std::error::Error for DaemonUnavailableError {}
 
+/// Unique identifier for an active session/runtime event subscription on a
+/// [`DaemonClient`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SubscriptionId(u64);
+
+/// Item delivered on a bounded multicast [`EventSubscription`].
+#[derive(Clone, Debug)]
+pub enum SubscriptionEvent {
+    /// A daemon event for the subscribed `(session_id, runtime_id)`.
+    Event(SequencedEvent),
+    /// One or more events were dropped because this subscriber's bounded queue
+    /// filled up. Consumers should resynchronize (for example, re-attach
+    /// terminal state).
+    Lagged { dropped: u64 },
+}
+
+/// Owned handle for a multicast event subscription on a [`DaemonClient`].
+///
+/// Dropping this handle automatically unregisters only this subscription
+/// without affecting any other subscribers for the same `(session_id, runtime_id)`.
+pub struct EventSubscription {
+    inner: Arc<ClientInner>,
+    id: SubscriptionId,
+    key: (Uuid, Uuid),
+    rx: Receiver<SubscriptionEvent>,
+    dropped_total: Arc<AtomicU64>,
+}
+
+impl EventSubscription {
+    pub fn id(&self) -> SubscriptionId {
+        self.id
+    }
+
+    pub fn session_id(&self) -> Uuid {
+        self.key.0
+    }
+
+    pub fn runtime_id(&self) -> Uuid {
+        self.key.1
+    }
+
+    /// Borrow the underlying channel receiver (for example, for use with
+    /// `crossbeam_channel::select!`).
+    pub fn receiver(&self) -> &Receiver<SubscriptionEvent> {
+        &self.rx
+    }
+
+    pub fn recv(&self) -> Result<SubscriptionEvent, crossbeam_channel::RecvError> {
+        self.rx.recv()
+    }
+
+    pub fn try_recv(&self) -> Result<SubscriptionEvent, crossbeam_channel::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<SubscriptionEvent, crossbeam_channel::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    /// Total number of events dropped for this subscriber due to backpressure.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_total.load(Ordering::Acquire)
+    }
+
+    /// Whether at least one event has been dropped for this subscriber due to
+    /// backpressure.
+    pub fn is_lagged(&self) -> bool {
+        self.dropped_events() > 0
+    }
+
+    /// Explicitly unregister this subscription immediately.
+    pub fn unsubscribe(self) {
+        drop(self);
+    }
+}
+
+impl std::fmt::Debug for EventSubscription {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventSubscription")
+            .field("id", &self.id)
+            .field("session_id", &self.key.0)
+            .field("runtime_id", &self.key.1)
+            .field("dropped_events", &self.dropped_events())
+            .finish()
+    }
+}
+
+impl Drop for EventSubscription {
+    fn drop(&mut self) {
+        self.inner.remove_subscription(self.key, self.id);
+    }
+}
+
+enum SubscriberChannel {
+    /// Legacy unbounded subscription created by [`DaemonClient::subscribe`].
+    Legacy(Sender<SequencedEvent>),
+    /// Bounded multicast subscription created by
+    /// [`DaemonClient::subscribe_multicast`] or [`DaemonClient::subscribe_bounded`].
+    Bounded {
+        tx: Sender<SubscriptionEvent>,
+        capacity: usize,
+        dropped_total: Arc<AtomicU64>,
+        dropped_pending: u64,
+        lag_sentinel_at_tail: bool,
+    },
+}
+
+struct Subscriber {
+    id: SubscriptionId,
+    channel: SubscriberChannel,
+}
+
+impl Subscriber {
+    /// Deliver `event` without blocking the socket read thread.
+    ///
+    /// Returns `Ok(())` while the subscriber is still connected (including when
+    /// a bounded subscriber drops the event due to backpressure), or
+    /// `Err(event)` when the receiver has disconnected.
+    fn deliver(&mut self, event: SequencedEvent) -> Result<(), SequencedEvent> {
+        match &mut self.channel {
+            SubscriberChannel::Legacy(tx) => match tx.send(event) {
+                Ok(()) => Ok(()),
+                Err(crossbeam_channel::SendError(event)) => Err(event),
+            },
+            SubscriberChannel::Bounded {
+                tx,
+                capacity,
+                dropped_total,
+                dropped_pending,
+                lag_sentinel_at_tail,
+            } => {
+                if tx.len() < *capacity {
+                    if *dropped_pending > 0 {
+                        let dropped = *dropped_pending;
+                        match tx.try_send(SubscriptionEvent::Lagged { dropped }) {
+                            Ok(()) => {
+                                *dropped_pending = 0;
+                                *lag_sentinel_at_tail = true;
+                            }
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                return Err(event);
+                            }
+                            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                dropped_total.fetch_add(1, Ordering::Release);
+                                *dropped_pending += 1;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    match tx.try_send(SubscriptionEvent::Event(event)) {
+                        Ok(()) => {
+                            *lag_sentinel_at_tail = false;
+                            Ok(())
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(
+                            SubscriptionEvent::Event(event),
+                        )) => Err(event),
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            unreachable!("sent SubscriptionEvent::Event")
+                        }
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            dropped_total.fetch_add(1, Ordering::Release);
+                            *dropped_pending += 1;
+                            Ok(())
+                        }
+                    }
+                } else if !*lag_sentinel_at_tail {
+                    match tx.try_send(SubscriptionEvent::Lagged { dropped: 1 }) {
+                        Ok(()) => {
+                            dropped_total.fetch_add(1, Ordering::Release);
+                            *lag_sentinel_at_tail = true;
+                            Ok(())
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => Err(event),
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            dropped_total.fetch_add(1, Ordering::Release);
+                            *dropped_pending += 1;
+                            Ok(())
+                        }
+                    }
+                } else {
+                    dropped_total.fetch_add(1, Ordering::Release);
+                    *dropped_pending += 1;
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// Deliver `event` to all live subscribers in `subscribers`, pruning any
+/// disconnected subscribers. Returns `Ok(())` if at least one subscriber is
+/// still alive, or `Err(event)` if no live subscribers remain.
+fn deliver_to_subscribers(
+    subscribers: &mut Vec<Subscriber>,
+    event: SequencedEvent,
+) -> Result<(), SequencedEvent> {
+    let mut any_alive = false;
+    let mut event = Some(event);
+    let mut i = 0;
+    while i < subscribers.len() {
+        let is_last = i + 1 == subscribers.len();
+        let ev = if is_last {
+            event.take().expect("event available for last subscriber")
+        } else {
+            event
+                .as_ref()
+                .expect("event available for subscriber")
+                .clone()
+        };
+        match subscribers[i].deliver(ev) {
+            Ok(()) => {
+                any_alive = true;
+                i += 1;
+            }
+            Err(returned) => {
+                subscribers.remove(i);
+                if is_last && !any_alive {
+                    event = Some(returned);
+                }
+            }
+        }
+    }
+    if any_alive {
+        Ok(())
+    } else {
+        Err(event.expect("unconsumed event when no subscriber is alive"))
+    }
+}
+
 struct ClientInner {
     outgoing: Sender<Outgoing>,
     pending: Mutex<HashMap<Uuid, Sender<Result<ResponsePayload, RpcError>>>>,
-    sessions: Mutex<HashMap<(Uuid, Uuid), Sender<SequencedEvent>>>,
+    sessions: Mutex<HashMap<(Uuid, Uuid), Vec<Subscriber>>>,
+    next_subscription_id: AtomicU64,
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
     projects_changed_subscribers: Mutex<Vec<Sender<u64>>>,
     open_workspace_subscribers: Mutex<Vec<Sender<OpenWorkspaceRequest>>>,
@@ -99,6 +337,22 @@ struct ClientInner {
     /// Why the current or most recent connection ended, for diagnostics.
     disconnect_reason: Mutex<Option<String>>,
     daemon_version: String,
+}
+
+impl ClientInner {
+    fn next_subscription_id(&self) -> SubscriptionId {
+        SubscriptionId(self.next_subscription_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn remove_subscription(&self, key: (Uuid, Uuid), id: SubscriptionId) {
+        let mut sessions = self.sessions.lock();
+        if let Some(subscribers) = sessions.get_mut(&key) {
+            subscribers.retain(|sub| sub.id != id);
+            if subscribers.is_empty() {
+                sessions.remove(&key);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +446,7 @@ impl DaemonClient {
             outgoing,
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            next_subscription_id: AtomicU64::new(1),
             pending_events: Mutex::new(HashMap::new()),
             projects_changed_subscribers: Mutex::new(Vec::new()),
             open_workspace_subscribers: Mutex::new(Vec::new()),
@@ -212,22 +467,91 @@ impl DaemonClient {
     pub fn subscribe(&self, session_id: Uuid, runtime_id: Uuid) -> Receiver<SequencedEvent> {
         let (events, receiver) = unbounded();
         let key = (session_id, runtime_id);
+        let id = self.inner.next_subscription_id();
         let mut sessions = self.inner.sessions.lock();
         // Disconnect cleanup takes the same lock after setting this flag, so
         // a subscription either joins a live client or is removed by cleanup.
         if self.inner.disconnected.load(Ordering::Acquire) {
             return receiver;
         }
-        sessions.insert(key, events.clone());
+        let mut subscriber = Subscriber {
+            id,
+            channel: SubscriberChannel::Legacy(events),
+        };
         // Keep the subscription lock while draining the pre-subscription
         // replay queue. The socket thread takes these locks in the same order,
         // so a new live event cannot overtake older replayed events here.
         if let Some(buffered) = self.inner.pending_events.lock().remove(&key) {
             for event in buffered {
-                let _ = events.send(event);
+                let _ = subscriber.deliver(event);
             }
         }
+        sessions.entry(key).or_default().push(subscriber);
         receiver
+    }
+
+    /// Subscribe to events for `(session_id, runtime_id)` with a bounded
+    /// multicast handle using [`DEFAULT_SUBSCRIPTION_CAPACITY`].
+    ///
+    /// Multiple subscribers may concurrently observe the same
+    /// `(session_id, runtime_id)`. Dropping the returned [`EventSubscription`]
+    /// unregisters only that subscriber, and a slow subscriber never blocks the
+    /// daemon reader thread or other subscribers.
+    pub fn subscribe_multicast(&self, session_id: Uuid, runtime_id: Uuid) -> EventSubscription {
+        self.subscribe_bounded(session_id, runtime_id, DEFAULT_SUBSCRIPTION_CAPACITY)
+    }
+
+    /// Subscribe to events for `(session_id, runtime_id)` with an explicitly
+    /// sized bounded multicast queue (`capacity` is clamped to at least `1`).
+    pub fn subscribe_bounded(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        capacity: usize,
+    ) -> EventSubscription {
+        let capacity = capacity.max(1);
+        let id = self.inner.next_subscription_id();
+        let dropped_total = Arc::new(AtomicU64::new(0));
+        // Reserve 2 extra slots beyond `capacity` so an in-band
+        // `SubscriptionEvent::Lagged` marker can always be enqueued without
+        // blocking even when `capacity == 1`.
+        let (tx, rx) = bounded(capacity.saturating_add(2));
+        let key = (session_id, runtime_id);
+        {
+            let mut sessions = self.inner.sessions.lock();
+            if self.inner.disconnected.load(Ordering::Acquire) {
+                return EventSubscription {
+                    inner: Arc::clone(&self.inner),
+                    id,
+                    key,
+                    rx,
+                    dropped_total,
+                };
+            }
+            let mut subscriber = Subscriber {
+                id,
+                channel: SubscriberChannel::Bounded {
+                    tx,
+                    capacity,
+                    dropped_total: Arc::clone(&dropped_total),
+                    dropped_pending: 0,
+                    lag_sentinel_at_tail: false,
+                },
+            };
+            if let Some(buffered) = self.inner.pending_events.lock().remove(&key) {
+                for event in buffered {
+                    let _ = subscriber.deliver(event);
+                }
+            }
+            sessions.entry(key).or_default().push(subscriber);
+        }
+        EventSubscription {
+            inner: Arc::clone(&self.inner),
+            id,
+            key,
+            rx,
+            dropped_total,
+        }
     }
 
     /// Whether two handles send through the same WebSocket connection.
@@ -254,8 +578,37 @@ impl DaemonClient {
         &self.inner.daemon_version
     }
 
+    /// Unregister legacy (unbounded) subscriptions created with
+    /// [`Self::subscribe`] for `(session_id, runtime_id)`.
+    ///
+    /// Multicast subscriptions created with [`Self::subscribe_multicast`] or
+    /// [`Self::subscribe_bounded`] are never removed by this method; drop their
+    /// [`EventSubscription`] handle (or call [`Self::unsubscribe_id`]) to
+    /// unregister them individually.
     pub fn unsubscribe(&self, session_id: Uuid, runtime_id: Uuid) {
-        self.inner.sessions.lock().remove(&(session_id, runtime_id));
+        let key = (session_id, runtime_id);
+        let mut sessions = self.inner.sessions.lock();
+        if let Some(subscribers) = sessions.get_mut(&key) {
+            subscribers.retain(|sub| !matches!(sub.channel, SubscriberChannel::Legacy(_)));
+            if subscribers.is_empty() {
+                sessions.remove(&key);
+            }
+        }
+    }
+
+    /// Unregister a single subscription by its [`SubscriptionId`].
+    pub fn unsubscribe_id(&self, session_id: Uuid, runtime_id: Uuid, id: SubscriptionId) {
+        self.inner.remove_subscription((session_id, runtime_id), id);
+    }
+
+    /// Number of active subscribers currently registered for
+    /// `(session_id, runtime_id)`.
+    pub fn subscriber_count(&self, session_id: Uuid, runtime_id: Uuid) -> usize {
+        self.inner
+            .sessions
+            .lock()
+            .get(&(session_id, runtime_id))
+            .map_or(0, Vec::len)
     }
 
     pub fn subscribe_projects_changed(&self) -> Receiver<u64> {
@@ -761,10 +1114,22 @@ fn run_client(
                                 };
                                 if should_deliver {
                                     let key = (event.session_id, event.runtime_id);
-                                    let sessions = inner.sessions.lock();
-                                    if let Some(events) = sessions.get(&key) {
-                                        let _ = events.send(event);
-                                    } else if event.event.kind != "terminalOutput" {
+                                    let mut sessions = inner.sessions.lock();
+                                    let undelivered =
+                                        if let Some(subscribers) = sessions.get_mut(&key) {
+                                            match deliver_to_subscribers(subscribers, event) {
+                                                Ok(()) => None,
+                                                Err(event) => {
+                                                    sessions.remove(&key);
+                                                    Some(event)
+                                                }
+                                            }
+                                        } else {
+                                            Some(event)
+                                        };
+                                    if let Some(event) = undelivered
+                                        && event.event.kind != "terminalOutput"
+                                    {
                                         let mut pending = inner.pending_events.lock();
                                         let buffered = pending.entry(key).or_default();
                                         buffered.push_back(event);
@@ -845,6 +1210,7 @@ fn run_client(
     // runtime still exists. Real provider exits arrive through the replayable
     // `processExited` event emitted by the daemon.
     drop(std::mem::take(&mut *inner.sessions.lock()));
+    inner.pending_events.lock().clear();
     inner.projects_changed_subscribers.lock().clear();
     inner.open_workspace_subscribers.lock().clear();
 }
@@ -969,6 +1335,7 @@ mod tests {
                 outgoing,
                 pending: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
+                next_subscription_id: AtomicU64::new(1),
                 pending_events: Mutex::new(HashMap::new()),
                 projects_changed_subscribers: Mutex::new(Vec::new()),
                 open_workspace_subscribers: Mutex::new(Vec::new()),
@@ -1321,5 +1688,551 @@ mod tests {
         client.disconnect();
         let _ = done_tx.send(());
         server.join().unwrap();
+    }
+
+    enum MockDaemonCommand {
+        Send(ServerMessage),
+        Close,
+    }
+
+    fn spawn_mock_daemon() -> (
+        String,
+        Sender<MockDaemonCommand>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (cmd_tx, cmd_rx) = unbounded::<MockDaemonCommand>();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                match ws.read() {
+                    Ok(Message::Text(_)) => break,
+                    Err(tungstenite::Error::Io(ref e)) if retryable_io(e) => continue,
+                    other => panic!("unexpected handshake read: {other:?}"),
+                }
+            }
+            write_json(
+                &mut ws,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: "test".into(),
+                },
+            )
+            .unwrap();
+            let _ = ws.flush();
+
+            loop {
+                let mut closed = false;
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(MockDaemonCommand::Send(msg)) => {
+                            if write_json(&mut ws, &msg).is_err() {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        Ok(MockDaemonCommand::Close)
+                        | Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            let _ = ws.close(None);
+                            closed = true;
+                            break;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    }
+                }
+                let _ = ws.flush();
+                if closed {
+                    break;
+                }
+                match ws.read() {
+                    Ok(Message::Close(_))
+                    | Err(
+                        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed,
+                    ) => break,
+                    Err(tungstenite::Error::Io(ref e)) if retryable_io(e) => {
+                        if is_windows_io_pending(e) {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    Ok(Message::Ping(_)) => {
+                        let _ = ws.flush();
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, cmd_tx, handle)
+    }
+
+    fn make_event(
+        session_id: Uuid,
+        runtime_id: Uuid,
+        epoch: Uuid,
+        sequence: u64,
+        kind: &str,
+    ) -> SequencedEvent {
+        SequencedEvent {
+            session_id,
+            runtime_id,
+            epoch,
+            sequence,
+            event: waku_protocol::WireEvent::new(kind, serde_json::json!({ "seq": sequence })),
+        }
+    }
+
+    #[test]
+    fn event_subscription_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<EventSubscription>();
+        assert_send_sync::<SubscriptionId>();
+        assert_send_sync::<SubscriptionEvent>();
+    }
+
+    #[test]
+    fn multicast_subscribers_all_receive_events_for_same_session_and_runtime() {
+        let (addr, cmd_tx, server) = spawn_mock_daemon();
+        let client = DaemonClient::connect(&addr, "tok".into()).unwrap();
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let other_session = Uuid::new_v4();
+        let other_runtime = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+
+        let legacy_rx = client.subscribe(session_id, runtime_id);
+        let sub_a = client.subscribe_multicast(session_id, runtime_id);
+        let sub_b = client.subscribe_bounded(session_id, runtime_id, 16);
+        let other_sub = client.subscribe_multicast(other_session, other_runtime);
+
+        assert_ne!(sub_a.id(), sub_b.id());
+        assert_eq!(sub_a.session_id(), session_id);
+        assert_eq!(sub_a.runtime_id(), runtime_id);
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 3);
+        assert_eq!(client.subscriber_count(other_session, other_runtime), 1);
+
+        for seq in 1..=5_u64 {
+            let kind = if seq % 2 == 0 {
+                "terminalOutput"
+            } else {
+                "textDelta"
+            };
+            cmd_tx
+                .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                    session_id, runtime_id, epoch, seq, kind,
+                ))))
+                .unwrap();
+        }
+        cmd_tx
+            .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                other_session,
+                other_runtime,
+                epoch,
+                1,
+                "terminalOutput",
+            ))))
+            .unwrap();
+
+        for expected_seq in 1..=5_u64 {
+            let legacy_ev = legacy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(legacy_ev.sequence, expected_seq);
+
+            match sub_a.recv_timeout(Duration::from_secs(2)).unwrap() {
+                SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, expected_seq),
+                other => panic!("unexpected event on sub_a: {other:?}"),
+            }
+            match sub_b.recv_timeout(Duration::from_secs(2)).unwrap() {
+                SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, expected_seq),
+                other => panic!("unexpected event on sub_b: {other:?}"),
+            }
+        }
+
+        match other_sub.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Event(ev) => {
+                assert_eq!(ev.session_id, other_session);
+                assert_eq!(ev.sequence, 1);
+            }
+            other => panic!("unexpected event on other_sub: {other:?}"),
+        }
+        assert!(matches!(
+            other_sub.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+
+        client.disconnect();
+        let _ = cmd_tx.send(MockDaemonCommand::Close);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn drop_and_legacy_unsubscribe_do_not_disrupt_other_subscribers() {
+        let (addr, cmd_tx, server) = spawn_mock_daemon();
+        let client = DaemonClient::connect(&addr, "tok".into()).unwrap();
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+
+        let legacy_rx = client.subscribe(session_id, runtime_id);
+        let sub_a = client.subscribe_multicast(session_id, runtime_id);
+        let sub_b = client.subscribe_multicast(session_id, runtime_id);
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 3);
+
+        // Dropping sub_a removes only sub_a.
+        drop(sub_a);
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 2);
+
+        cmd_tx
+            .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                session_id,
+                runtime_id,
+                epoch,
+                1,
+                "terminalOutput",
+            ))))
+            .unwrap();
+        assert_eq!(
+            legacy_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .sequence,
+            1
+        );
+        match sub_b.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 1),
+            other => panic!("unexpected event on sub_b: {other:?}"),
+        }
+
+        // Legacy unsubscribe removes only legacy subscribers, never sub_b.
+        client.unsubscribe(session_id, runtime_id);
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 1);
+        assert!(matches!(
+            legacy_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
+
+        cmd_tx
+            .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                session_id,
+                runtime_id,
+                epoch,
+                2,
+                "terminalOutput",
+            ))))
+            .unwrap();
+        match sub_b.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 2),
+            other => panic!("unexpected event on sub_b: {other:?}"),
+        }
+
+        // Explicit unsubscribe / drop removes the final subscriber and cleans up the key.
+        sub_b.unsubscribe();
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 0);
+
+        client.disconnect();
+        let _ = cmd_tx.send(MockDaemonCommand::Close);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn slow_bounded_subscriber_does_not_block_reader_or_healthy_subscribers() {
+        let (addr, cmd_tx, server) = spawn_mock_daemon();
+        let client = DaemonClient::connect(&addr, "tok".into()).unwrap();
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+
+        let healthy_legacy = client.subscribe(session_id, runtime_id);
+        let healthy_multicast = client.subscribe_bounded(session_id, runtime_id, 256);
+        let slow = client.subscribe_bounded(session_id, runtime_id, 2);
+
+        // Blast 100 events without reading anything from `slow`.
+        for seq in 1..=100_u64 {
+            cmd_tx
+                .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                    session_id,
+                    runtime_id,
+                    epoch,
+                    seq,
+                    "terminalOutput",
+                ))))
+                .unwrap();
+        }
+
+        // Both healthy subscribers must receive all 100 events promptly without drops.
+        for expected_seq in 1..=100_u64 {
+            let ev = healthy_legacy
+                .recv_timeout(Duration::from_secs(2))
+                .expect("healthy legacy subscriber should not stall");
+            assert_eq!(ev.sequence, expected_seq);
+
+            match healthy_multicast
+                .recv_timeout(Duration::from_secs(2))
+                .expect("healthy multicast subscriber should not stall")
+            {
+                SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, expected_seq),
+                other => panic!("healthy multicast subscriber should not lag: {other:?}"),
+            }
+        }
+        assert_eq!(healthy_multicast.dropped_events(), 0);
+        assert!(!healthy_multicast.is_lagged());
+
+        // `slow` should have queued 2 events, dropped 98, and placed an in-band Lagged marker.
+        assert!(slow.is_lagged());
+        assert_eq!(slow.dropped_events(), 98);
+
+        match slow.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 1),
+            other => panic!("expected event 1, got {other:?}"),
+        }
+        match slow.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 2),
+            other => panic!("expected event 2, got {other:?}"),
+        }
+        let first_lag = match slow.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Lagged { dropped } => dropped,
+            other => panic!("expected initial Lagged marker, got {other:?}"),
+        };
+        assert_eq!(first_lag, 1);
+
+        // Once drained, `slow` recovers cleanly on the next event and reports remaining drops.
+        cmd_tx
+            .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                session_id,
+                runtime_id,
+                epoch,
+                101,
+                "terminalOutput",
+            ))))
+            .unwrap();
+        let remaining_lag = match slow.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Lagged { dropped } => dropped,
+            other => panic!("expected remaining Lagged marker, got {other:?}"),
+        };
+        assert_eq!(first_lag + remaining_lag, 98);
+        match slow.recv_timeout(Duration::from_secs(2)).unwrap() {
+            SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 101),
+            other => panic!("expected event 101 after recovery, got {other:?}"),
+        }
+
+        client.disconnect();
+        let _ = cmd_tx.send(MockDaemonCommand::Close);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pre_subscription_pending_events_replay_to_first_subscriber_only() {
+        let (addr, cmd_tx, server) = spawn_mock_daemon();
+        let client = DaemonClient::connect(&addr, "tok".into()).unwrap();
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+
+        // Send 3 non-terminal events + 1 terminalOutput before any subscriber registers.
+        for seq in 1..=3_u64 {
+            cmd_tx
+                .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                    session_id,
+                    runtime_id,
+                    epoch,
+                    seq,
+                    "textDelta",
+                ))))
+                .unwrap();
+        }
+        cmd_tx
+            .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                session_id,
+                runtime_id,
+                epoch,
+                4,
+                "terminalOutput",
+            ))))
+            .unwrap();
+
+        // Wait until the reader thread has processed sequence 4.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if client.last_sequences().iter().any(|c| {
+                c.session_id == session_id && c.runtime_id == runtime_id && c.sequence >= 4
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let first = client.subscribe_multicast(session_id, runtime_id);
+        for expected_seq in 1..=3_u64 {
+            match first.recv_timeout(Duration::from_secs(2)).unwrap() {
+                SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, expected_seq),
+                other => panic!("expected replayed event {expected_seq}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            first.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+
+        // A second subscriber joining afterwards should not receive already-drained pending events.
+        let second = client.subscribe_multicast(session_id, runtime_id);
+        assert!(matches!(
+            second.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+
+        // Subsequent live events are delivered to both subscribers.
+        cmd_tx
+            .send(MockDaemonCommand::Send(ServerMessage::Event(make_event(
+                session_id,
+                runtime_id,
+                epoch,
+                5,
+                "terminalOutput",
+            ))))
+            .unwrap();
+        for sub in [&first, &second] {
+            match sub.recv_timeout(Duration::from_secs(2)).unwrap() {
+                SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 5),
+                other => panic!("expected live event 5, got {other:?}"),
+            }
+        }
+
+        client.disconnect();
+        let _ = cmd_tx.send(MockDaemonCommand::Close);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn disconnect_cleans_up_and_notifies_all_subscribers() {
+        let (addr, cmd_tx, server) = spawn_mock_daemon();
+        let client = DaemonClient::connect(&addr, "tok".into()).unwrap();
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+
+        let legacy = client.subscribe(session_id, runtime_id);
+        let sub_a = client.subscribe_multicast(session_id, runtime_id);
+        let sub_b = client.subscribe_bounded(session_id, runtime_id, 4);
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 3);
+
+        // Close the server side to trigger disconnect cleanup.
+        cmd_tx.send(MockDaemonCommand::Close).unwrap();
+
+        assert!(matches!(
+            legacy.recv_timeout(Duration::from_secs(2)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        assert!(matches!(
+            sub_a.recv_timeout(Duration::from_secs(2)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        assert!(matches!(
+            sub_b.recv_timeout(Duration::from_secs(2)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        assert!(client.is_disconnected());
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 0);
+
+        // Subscribing after disconnect returns an immediately disconnected handle.
+        let late = client.subscribe_multicast(session_id, runtime_id);
+        assert!(matches!(
+            late.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
+        assert_eq!(client.subscriber_count(session_id, runtime_id), 0);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn bounded_subscription_capacity_one_clamping_and_lag_accounting() {
+        let (outgoing, _outgoing_rx) = unbounded();
+        let client = DaemonClient {
+            inner: Arc::new(ClientInner {
+                outgoing,
+                pending: Mutex::new(HashMap::new()),
+                sessions: Mutex::new(HashMap::new()),
+                next_subscription_id: AtomicU64::new(1),
+                pending_events: Mutex::new(HashMap::new()),
+                projects_changed_subscribers: Mutex::new(Vec::new()),
+                open_workspace_subscribers: Mutex::new(Vec::new()),
+                pending_open_workspaces: Mutex::new(VecDeque::new()),
+                last_sequences: Mutex::new(HashMap::new()),
+                disconnected: AtomicBool::new(false),
+                disconnect_reason: Mutex::new(None),
+                daemon_version: "test".into(),
+            }),
+        };
+
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+
+        // capacity 0 clamps to 1.
+        let sub = client.subscribe_bounded(session_id, runtime_id, 0);
+        {
+            let mut sessions = client.inner.sessions.lock();
+            let subs = sessions.get_mut(&(session_id, runtime_id)).unwrap();
+            for seq in 1..=5_u64 {
+                deliver_to_subscribers(
+                    subs,
+                    make_event(session_id, runtime_id, epoch, seq, "terminalOutput"),
+                )
+                .unwrap();
+            }
+        }
+
+        assert_eq!(sub.dropped_events(), 4);
+        match sub.try_recv().unwrap() {
+            SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 1),
+            other => panic!("expected event 1, got {other:?}"),
+        }
+        let lag1 = match sub.try_recv().unwrap() {
+            SubscriptionEvent::Lagged { dropped } => dropped,
+            other => panic!("expected Lagged, got {other:?}"),
+        };
+        assert_eq!(lag1, 1);
+        assert!(matches!(
+            sub.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+
+        // Next delivery flushes remaining 3 drops, delivers seq 6, and handles immediate seq 7 drop.
+        {
+            let mut sessions = client.inner.sessions.lock();
+            let subs = sessions.get_mut(&(session_id, runtime_id)).unwrap();
+            deliver_to_subscribers(
+                subs,
+                make_event(session_id, runtime_id, epoch, 6, "terminalOutput"),
+            )
+            .unwrap();
+            deliver_to_subscribers(
+                subs,
+                make_event(session_id, runtime_id, epoch, 7, "terminalOutput"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(sub.dropped_events(), 5);
+        let lag2 = match sub.try_recv().unwrap() {
+            SubscriptionEvent::Lagged { dropped } => dropped,
+            other => panic!("expected Lagged(3), got {other:?}"),
+        };
+        assert_eq!(lag2, 3);
+        match sub.try_recv().unwrap() {
+            SubscriptionEvent::Event(ev) => assert_eq!(ev.sequence, 6),
+            other => panic!("expected event 6, got {other:?}"),
+        }
+        let lag3 = match sub.try_recv().unwrap() {
+            SubscriptionEvent::Lagged { dropped } => dropped,
+            other => panic!("expected Lagged(1) after event 6, got {other:?}"),
+        };
+        assert_eq!(lag3, 1);
+        assert_eq!(lag1 + lag2 + lag3, sub.dropped_events());
     }
 }
