@@ -199,6 +199,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
     private var renderer: TerminalRenderer? = null
     private var emulator: TerminalEmulator? = null
     private var lastRevision = -1L
+    private var lastGrid: Triple<Int, Int, Boolean>? = null
     private var cellWidth = 1f
     private var lineHeight = 1
     private var inset = 0
@@ -257,7 +258,7 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
 
         override fun onLongPress(e: MotionEvent) {
             selectionStart = cellAt(e)
-            selectionEnd = selectionStart
+            selectionEnd = cellAt(e)
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             invalidate()
         }
@@ -347,15 +348,23 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
         override fun onDestroyActionMode(mode: ActionMode) = clearSelection()
 
         override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
-            val first = selectionStart ?: return false
-            val last = selectionEnd ?: return false
-            val (a, b) = if (reversed(first, last)) last to first else first to last
-            val text = emulator?.getSelectedText(a.x, a.y, b.x, b.y) ?: return false
+            val text = selectedText() ?: return false
             context.getSystemService(ClipboardManager::class.java)
                 ?.setPrimaryClip(ClipData.newPlainText("Terminal", text))
             mode.finish()
             return true
         }
+    }
+
+    internal fun selectedText(): String? {
+        val first = selectionStart ?: return null
+        val last = selectionEnd ?: return null
+        val (a, b) = if (reversed(first, last)) last to first else first to last
+        return emulator?.getSelectedText(a.x, a.y, b.x, b.y)
+    }
+
+    internal fun topLine(): String? = emulator?.let { term ->
+        topRow(term).let { term.getSelectedText(0, it, term.mColumns - 1, it) }
     }
 
     private fun reversed(a: Point, b: Point) = a.y > b.y || (a.y == b.y && a.x > b.x)
@@ -383,17 +392,42 @@ internal class RemoteTerminalCanvas(context: Context) : View(context) {
             fit = mobileFit
             reportGrid()
         }
+        val grid = Triple(term.mColumns, term.mRows, term.isAlternateBufferActive)
+        val sameGrid = emulator === term && lastGrid == grid
         if (emulator !== term) {
             emulator = term
             xOffset = 0f
             manualRowsBack = null
         }
-        if (lastRevision != revision || metricsChanged) {
-            actionMode?.finish()
-            clearSelection()
+        lastGrid = grid
+        if (!sameGrid || metricsChanged) endSelection()
+        if (lastRevision != revision) {
             lastRevision = revision
+            if (sameGrid) followContent(term, term.scrollCounter)
             term.clearScrollCounter()
         }
+        invalidate()
+    }
+
+    /** Keep the selection and a scrolled-back view on the same text as output arrives. */
+    private fun followContent(term: TerminalEmulator, scrolled: Int) {
+        val history = term.screen.activeTranscriptRows
+        val back = manualRowsBack
+        // Zero means the bottom, which should keep showing new output. The
+        // alternate screen has no history for a scrolled row to move into.
+        if (back != null && back > 0f && !term.isAlternateBufferActive) {
+            manualRowsBack = (back + scrolled).coerceAtMost((overflowRows(term) + history).toFloat())
+        }
+        val start = selectionStart ?: return
+        val end = selectionEnd ?: return
+        start.y -= scrolled
+        end.y -= scrolled
+        if (minOf(start.y, end.y) < -history) endSelection()
+    }
+
+    private fun endSelection() {
+        actionMode?.finish()
+        clearSelection()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = reportGrid()

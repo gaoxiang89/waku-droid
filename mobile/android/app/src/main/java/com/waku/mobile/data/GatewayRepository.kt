@@ -93,6 +93,7 @@ class GatewayRepository(
 
     private val gatewayLock = Mutex()
     private val terminalIO = Dispatchers.IO.limitedParallelism(1)
+    private val terminalInput = TerminalInputQueue(scope)
 
     @Volatile
     private var client: MobileClient? = null
@@ -143,15 +144,8 @@ class GatewayRepository(
             val active = _activeTerminal.value ?: return@RemoteTerminalBridge
             val current = client ?: return@RemoteTerminalBridge
             if (!isReadOnlyDevice() && _connectionState.value is ConnectionState.Online && !active.exited) {
-                scope.launch {
-                    runCatching {
-                        current.writeTerminal(
-                            active.hostId,
-                            active.sessionId,
-                            active.runtimeId,
-                            replyBytes,
-                        )
-                    }
+                scope.launch(Dispatchers.Main.immediate) {
+                    terminalInput.write(current, active.hostId, active.sessionId, active.runtimeId, replyBytes)
                 }
             }
         },
@@ -455,8 +449,8 @@ class GatewayRepository(
         if (_connectionState.value !is ConnectionState.Online) {
             return rejected("Connection unavailable — draft preserved")
         }
-        return request("Send failed (draft preserved)") {
-            it.sendComposerMessage(hostId, sessionId, runtimeId, text, bracketedPaste)
+        return sendInput("Send failed (draft preserved)", reportDropped = true) {
+            terminalInput.sendMessage(it, hostId, sessionId, runtimeId, text, bracketedPaste)
         }.onSuccess {
             val key = sessionKey(hostId, sessionId)
             _composerDrafts.update { drafts ->
@@ -474,7 +468,24 @@ class GatewayRepository(
     ): Result<Unit> {
         if (isReadOnlyDevice()) return rejected("Read-only device cannot send terminal input")
         if (_connectionState.value !is ConnectionState.Online) return rejected("Reconnecting — input paused")
-        return request("Input not sent") { it.writeTerminal(hostId, sessionId, runtimeId, bytes) }
+        // One failure drops every key typed after it; report it once.
+        return sendInput("Input not sent", reportDropped = false) {
+            terminalInput.write(it, hostId, sessionId, runtimeId, bytes)
+        }
+    }
+
+    @MainThread
+    private suspend fun sendInput(
+        error: String,
+        reportDropped: Boolean,
+        send: suspend (MobileClient) -> Result<Unit>,
+    ): Result<Unit> {
+        val current = client ?: return Result.failure(IllegalStateException("No gateway connected"))
+        val result = send(current)
+        if (client !== current) return Result.failure(IllegalStateException("Gateway changed"))
+        return result.onFailure {
+            if (reportDropped || it !is InputDroppedException) emitError("$error: ${formatException(it)}")
+        }
     }
 
     suspend fun resizeActiveTerminal(

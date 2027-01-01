@@ -70,6 +70,9 @@ const MAX_DEVICE_NAME_LEN: usize = 128;
 /// Bounded capacity of each WebSocket connection's priority control channel.
 const WS_CONTROL_CHANNEL_CAPACITY: usize = 256;
 
+/// Largest terminal write assembled from keystrokes queued behind a slow host.
+const MAX_MERGED_WRITE_BYTES: usize = 64 * 1024;
+
 /// Timeout for per-host `ListTerminals` fan-out during `ListSessions`.
 const LIST_TERMINALS_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -140,6 +143,9 @@ struct GatewayShared {
     active_connections: RwLock<HashMap<u64, Arc<ActiveConnection>>>,
     next_conn_id: AtomicU64,
     mobile_opened_sessions: Mutex<HashMap<(String, Uuid), MobileOpenedSessionMeta>>,
+    /// Desktop terminals whose PTY currently has a phone's grid, and the device
+    /// that set it. The desktop keeps its own grid, so it never notices.
+    mobile_sized: Mutex<HashMap<(String, Uuid), Uuid>>,
     control_tx: Sender<GatewayControlCommand>,
     control_rx: Receiver<GatewayControlCommand>,
     running: AtomicBool,
@@ -277,6 +283,7 @@ impl GatewayServer {
             active_connections: RwLock::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
             mobile_opened_sessions: Mutex::new(HashMap::new()),
+            mobile_sized: Mutex::new(HashMap::new()),
             control_tx,
             control_rx,
             running: AtomicBool::new(true),
@@ -390,6 +397,11 @@ impl GatewayHandle {
         rows: u16,
         controlled_by: ResizeController,
     ) {
+        // The desktop just applied its own grid to the PTY.
+        self.shared
+            .mobile_sized
+            .lock()
+            .remove(&(host_id.clone(), session_id));
         self.shared.broadcast_to_host_authorized(
             &host_id,
             GatewayEvent::TerminalResized {
@@ -431,6 +443,10 @@ impl GatewayHandle {
 
     /// Push a `SessionRemoved` event to authorized connected mobile clients.
     pub fn notify_session_removed(&self, host_id: String, session_id: Uuid) {
+        self.shared
+            .mobile_sized
+            .lock()
+            .remove(&(host_id.clone(), session_id));
         self.shared
             .mobile_opened_sessions
             .lock()
@@ -1343,6 +1359,7 @@ async fn handle_ws_connection(
 
     // Main inbound reader loop enforcing the 75s inbound idle timeout.
     let idle_timeout = shared.options.ws_idle_timeout;
+    let mut ordered_tails = OrderedTails::new();
     let disconnect_reason = loop {
         let idle_sleep = tokio::time::sleep(idle_timeout);
         tokio::pin!(idle_sleep);
@@ -1375,9 +1392,22 @@ async fn handle_ws_connection(
                             Ok(ClientMessage::Request(req)) => {
                                 let shared_clone = Arc::clone(&shared);
                                 let conn_clone = Arc::clone(&active_conn);
-                                tokio::spawn(async move {
-                                    handle_rpc_request(shared_clone, conn_clone, req).await;
-                                });
+                                if let Some(session_id) = ordered_session_id(&req.command) {
+                                    spawn_ordered_request(
+                                        shared_clone,
+                                        conn_clone,
+                                        &mut ordered_tails,
+                                        session_id,
+                                        req,
+                                    );
+                                } else {
+                                    tokio::spawn(handle_rpc_request(
+                                        shared_clone,
+                                        conn_clone,
+                                        req,
+                                        Vec::new(),
+                                    ));
+                                }
                             }
                             Ok(ClientMessage::Hello { .. }) => {
                                 // Duplicate Hello after auth: ignore.
@@ -1432,10 +1462,12 @@ fn cleanup_connection(
     });
 }
 
+/// `merged_ids` are further requests folded into `req` that share its outcome.
 async fn handle_rpc_request(
     shared: Arc<GatewayShared>,
     conn: Arc<ActiveConnection>,
     req: GatewayRequest,
+    merged_ids: Vec<Uuid>,
 ) {
     let request_id = req.request_id;
     let command_name = command_audit_name(&req.command);
@@ -1469,14 +1501,16 @@ async fn handle_rpc_request(
             host_id: command_host_id(&req.command).map(str::to_owned),
             reason: "read_only_tier".into(),
         });
-        let _ = conn
-            .control_tx
-            .send(error_response(
-                request_id,
-                ERR_READ_ONLY,
-                "command requires full permission tier",
-            ))
-            .await;
+        for request_id in std::iter::once(request_id).chain(merged_ids) {
+            let _ = conn
+                .control_tx
+                .send(error_response(
+                    request_id,
+                    ERR_READ_ONLY,
+                    "command requires full permission tier",
+                ))
+                .await;
+        }
         return;
     }
 
@@ -1497,14 +1531,110 @@ async fn handle_rpc_request(
         }
         other => {
             let outcome = dispatch_standard_command(&shared, &conn, &policy, other).await;
-            let _ = conn
-                .control_tx
-                .send(ServerMessage::Response {
-                    request_id,
-                    outcome,
-                })
-                .await;
+            for request_id in std::iter::once(request_id).chain(merged_ids) {
+                let _ = conn
+                    .control_tx
+                    .send(ServerMessage::Response {
+                        request_id,
+                        outcome: outcome.clone(),
+                    })
+                    .await;
+            }
         }
+    }
+}
+
+/// An ordered request waiting for its predecessor. Writes arriving meanwhile join
+/// it, so a slow host costs one round trip per burst rather than per keystroke.
+struct OrderedRequest {
+    request: GatewayRequest,
+    merged_ids: Vec<Uuid>,
+}
+
+impl OrderedRequest {
+    fn merge(&mut self, next: &GatewayRequest) -> bool {
+        let GatewayCommand::WriteTerminal {
+            host_id,
+            runtime_id,
+            data,
+            ..
+        } = &mut self.request.command
+        else {
+            return false;
+        };
+        match &next.command {
+            GatewayCommand::WriteTerminal {
+                host_id: next_host,
+                runtime_id: next_runtime,
+                data: next_data,
+                ..
+            } if next_host == host_id
+                && next_runtime == runtime_id
+                && data.len() + next_data.len() <= MAX_MERGED_WRITE_BYTES =>
+            {
+                data.extend_from_slice(next_data);
+                self.merged_ids.push(next.request_id);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Last ordered request of each session on one connection.
+type OrderedTails = HashMap<
+    Uuid,
+    (
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Option<OrderedRequest>>>,
+    ),
+>;
+
+fn spawn_ordered_request(
+    shared: Arc<GatewayShared>,
+    conn: Arc<ActiveConnection>,
+    tails: &mut OrderedTails,
+    session_id: Uuid,
+    request: GatewayRequest,
+) {
+    tails.retain(|_, (task, _)| !task.is_finished());
+    if let Some((_, waiting)) = tails.get(&session_id)
+        && let Some(waiting) = waiting.lock().as_mut()
+        && waiting.merge(&request)
+    {
+        return;
+    }
+    let previous = tails.remove(&session_id).map(|(task, _)| task);
+    let waiting = Arc::new(Mutex::new(Some(OrderedRequest {
+        request,
+        merged_ids: Vec::new(),
+    })));
+    let slot = Arc::clone(&waiting);
+    let task = tokio::spawn(async move {
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        // Never run a backlog for a closed or revoked client, which has already
+        // been told its input was not sent.
+        if *conn.shutdown_tx.borrow() {
+            return;
+        }
+        let ready = slot.lock().take();
+        if let Some(ready) = ready {
+            handle_rpc_request(shared, conn, ready.request, ready.merged_ids).await;
+        }
+    });
+    tails.insert(session_id, (task, waiting));
+}
+
+/// Commands whose effect depends on arrival order within one terminal: keystrokes
+/// must not be transposed, and a detach must observe any resize before it.
+fn ordered_session_id(cmd: &GatewayCommand) -> Option<Uuid> {
+    match cmd {
+        GatewayCommand::WriteTerminal { session_id, .. }
+        | GatewayCommand::ResizeTerminal { session_id, .. }
+        | GatewayCommand::DetachTerminal { session_id, .. } => Some(*session_id),
+        _ => None,
     }
 }
 
@@ -1627,6 +1757,52 @@ async fn daemon_request(
             format!("daemon request task failed: {join_err}"),
         )),
     }
+}
+
+/// Give a phone-sized PTY its desktop grid back. Returns whether it was resized.
+async fn restore_desktop_size(
+    shared: &GatewayShared,
+    host_id: &str,
+    session_id: Uuid,
+) -> Result<bool, ResponseOutcome> {
+    let key = (host_id.to_string(), session_id);
+    if !shared.mobile_sized.lock().contains_key(&key) {
+        return Ok(false);
+    }
+    let meta = shared
+        .catalog
+        .read()
+        .find_terminal(host_id, session_id)
+        .cloned();
+    let Some(meta) = meta.filter(|meta| !meta.remote_desktop_locked) else {
+        return Ok(false);
+    };
+    daemon_request(
+        lookup_host_client(shared, host_id)?,
+        session_id,
+        meta.runtime_id,
+        waku_protocol::Command::ResizeTerminal {
+            cols: meta.cols,
+            rows: meta.rows,
+        },
+    )
+    .await?;
+    shared.mobile_sized.lock().remove(&key);
+    shared.broadcast_to_host_authorized(
+        host_id,
+        GatewayEvent::TerminalResized {
+            host_id: host_id.to_string(),
+            session_id,
+            cols: meta.cols,
+            rows: meta.rows,
+            controlled_by: if meta.desktop_viewing {
+                ResizeController::Desktop
+            } else {
+                ResizeController::Uncontrolled
+            },
+        },
+    );
+    Ok(true)
 }
 
 async fn dispatch_standard_command(
@@ -1881,8 +2057,14 @@ async fn dispatch_standard_command(
             {
                 return err;
             }
-            if let Some(mut handle) = conn.attached.lock().remove(&(host_id, session_id)) {
+            let key = (host_id, session_id);
+            if let Some(mut handle) = conn.attached.lock().remove(&key) {
                 handle.stop();
+            }
+            let sized_here = shared.mobile_sized.lock().get(&key) == Some(&conn.device_id);
+            if sized_here {
+                // Best effort: the phone is leaving either way.
+                let _ = restore_desktop_size(shared, &key.0, session_id).await;
             }
             ok_outcome(ResponsePayload::Ack)
         }
@@ -1951,6 +2133,10 @@ async fn dispatch_standard_command(
                 .mobile_opened_sessions
                 .lock()
                 .remove(&(host_id.clone(), session_id));
+            shared
+                .mobile_sized
+                .lock()
+                .remove(&(host_id.clone(), session_id));
             shared.broadcast_to_host_authorized(
                 &host_id,
                 GatewayEvent::SessionRemoved {
@@ -1984,7 +2170,7 @@ async fn dispatch_standard_command(
                 .find_terminal(&host_id, session_id)
                 .cloned();
 
-            if let Some(meta) = desktop_meta {
+            if let Some(meta) = &desktop_meta {
                 if meta.remote_desktop_locked {
                     conn.send_event(GatewayEvent::TerminalResized {
                         host_id,
@@ -1996,13 +2182,17 @@ async fn dispatch_standard_command(
                     return ok_outcome(ResponsePayload::Ack);
                 }
                 if meta.desktop_viewing && !takeover {
-                    conn.send_event(GatewayEvent::TerminalResized {
-                        host_id,
-                        session_id,
-                        cols: meta.cols,
-                        rows: meta.rows,
-                        controlled_by: ResizeController::Desktop,
-                    });
+                    match restore_desktop_size(shared, &host_id, session_id).await {
+                        Ok(true) => {}
+                        Ok(false) => conn.send_event(GatewayEvent::TerminalResized {
+                            host_id,
+                            session_id,
+                            cols: meta.cols,
+                            rows: meta.rows,
+                            controlled_by: ResizeController::Desktop,
+                        }),
+                        Err(err) => return err,
+                    }
                     return ok_outcome(ResponsePayload::Ack);
                 }
             }
@@ -2020,6 +2210,14 @@ async fn dispatch_standard_command(
             .await
             {
                 return err;
+            }
+            if let Some(meta) = &desktop_meta {
+                let key = (host_id.clone(), session_id);
+                if (meta.cols, meta.rows) == (cols, rows) {
+                    shared.mobile_sized.lock().remove(&key);
+                } else {
+                    shared.mobile_sized.lock().insert(key, conn.device_id);
+                }
             }
             shared.broadcast_to_host_authorized(
                 &host_id,

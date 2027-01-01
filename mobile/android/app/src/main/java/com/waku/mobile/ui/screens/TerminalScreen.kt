@@ -89,6 +89,7 @@ import com.waku.mobile.terminal.TerminalCanvasView
 import com.waku.mobile.ui.AppViewModel
 import com.waku.mobile.ui.theme.WakuStatusColors
 import uniffi.waku_mobile_core.ConnectionState
+import uniffi.waku_mobile_core.MobileHostConnectionState
 import uniffi.waku_mobile_core.MobilePermissionTier
 import uniffi.waku_mobile_core.MobileResizeController
 import java.io.File
@@ -138,7 +139,9 @@ fun TerminalScreen(
 
     BackHandler(onBack = onBack)
     val isOnline = connectionState is ConnectionState.Online
-    LaunchedEffect(hostId, sessionId, runtimeId, isOnline) {
+    val isHostConnected = hosts.any { it.id == hostId && it.state == MobileHostConnectionState.CONNECTED }
+    // A failed attach leaves no active terminal, so either link returning retries it.
+    LaunchedEffect(hostId, sessionId, runtimeId, isOnline, isHostConnected) {
         if (!isOnline || activeTerminal != null) return@LaunchedEffect
         lastRequestedFitGrid = null
         viewModel.attachToSession(hostId, sessionId, runtimeId)

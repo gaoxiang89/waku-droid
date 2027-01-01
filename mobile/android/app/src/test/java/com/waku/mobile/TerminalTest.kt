@@ -1,10 +1,15 @@
 package com.waku.mobile
 
+import android.app.Activity
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import androidx.test.core.app.ApplicationProvider
 import com.waku.mobile.data.ActiveTerminalState
@@ -13,6 +18,7 @@ import com.waku.mobile.terminal.DirectPtyInputSinkView
 import com.waku.mobile.terminal.RemoteTerminalBridge
 import com.waku.mobile.terminal.RemoteTerminalCanvas
 import com.waku.mobile.ui.imageSampleSize
+import java.time.Duration
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -22,7 +28,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -61,6 +69,63 @@ class TerminalTest {
         assertTrue("initial prompt is visible", hasText())
         bridge.appendOutput("\u001b[40;1Hlast row".toByteArray())
         assertTrue("last row is visible", hasText())
+    }
+
+    @Test
+    fun outputMovesSelectionAndScrolledViewWithTheirText() {
+        val bridge = RemoteTerminalBridge()
+        // An activity is needed for the floating copy toolbar.
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val view = RemoteTerminalCanvas(activity)
+        activity.setContentView(view)
+        fun update() = view.update(bridge.emulator, bridge.revision.value, 14, false)
+        fun output(range: IntRange) {
+            bridge.appendOutput(range.joinToString("") { "\r\nline$it" }.toByteArray())
+            update()
+        }
+        fun touch(action: Int) {
+            val now = SystemClock.uptimeMillis()
+            MotionEvent.obtain(now, now, action, 0f, 1f, 0).let { view.onTouchEvent(it); it.recycle() }
+        }
+        fun selectTopLeftCell() {
+            touch(MotionEvent.ACTION_DOWN)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+            touch(MotionEvent.ACTION_UP)
+        }
+
+        view.layout(0, 0, 720, 1200)
+        bridge.applySnapshot(true, 40, 6, "line0".toByteArray())
+        update()
+        output(1..20)
+        assertEquals("line15", view.topLine())
+
+        // At the bottom the view follows output.
+        output(21..21)
+        assertEquals("line16", view.topLine())
+
+        val coordinates = MotionEvent.PointerCoords().apply { setAxisValue(MotionEvent.AXIS_VSCROLL, 2f) }
+        val pointer = MotionEvent.PointerProperties()
+        val wheel = MotionEvent.obtain(
+            0, 0, MotionEvent.ACTION_SCROLL, 1, arrayOf(pointer), arrayOf(coordinates),
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0,
+        )
+        view.onGenericMotionEvent(wheel)
+        assertEquals("line10", view.topLine())
+        output(22..30)
+        assertEquals("line10", view.topLine())
+
+        selectTopLeftCell()
+        assertEquals("l", view.selectedText())
+        bridge.appendOutput("\r\nX".toByteArray())
+        update()
+        output(31..40)
+        assertEquals("line10", view.topLine())
+        assertEquals("l", view.selectedText())
+
+        // A reflow or another screen leaves nothing to keep the selection on.
+        bridge.appendOutput("\u001b[?1049h".toByteArray())
+        update()
+        assertEquals(null, view.selectedText())
     }
 
     @Test

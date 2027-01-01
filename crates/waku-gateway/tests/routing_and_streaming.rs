@@ -3,7 +3,7 @@ mod common;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use futures_util::StreamExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 use tokio_tungstenite::tungstenite::Message as TokioWsMsg;
 use uuid::Uuid;
 use waku_gateway::{
@@ -11,9 +11,9 @@ use waku_gateway::{
     HostConnectionState, HostKind, PermissionTier, ProjectCatalogEntry, ResizeController,
 };
 use waku_gateway_protocol::{
-    BinaryFrame, ERR_HOST_NOT_ALLOWED, ERR_PROJECT_NOT_FOUND, ERR_QUOTA_EXCEEDED, ERR_READ_ONLY,
-    ERR_UNSUPPORTED_COMMAND, GatewayCommand, GatewayEvent, ResponseOutcome, ResponsePayload,
-    ServerMessage, decode_binary_frame,
+    BinaryFrame, ClientMessage, ERR_HOST_NOT_ALLOWED, ERR_PROJECT_NOT_FOUND, ERR_QUOTA_EXCEEDED,
+    ERR_READ_ONLY, ERR_UNSUPPORTED_COMMAND, GatewayCommand, GatewayEvent, GatewayRequest,
+    ResponseOutcome, ResponsePayload, ServerMessage, decode_binary_frame,
 };
 
 use common::{
@@ -776,6 +776,146 @@ async fn end_to_end_streaming_coalescing_resize_coordination_and_list_sessions_m
         .await,
     );
     assert!(!daemon.state.lock().terminals.contains_key(&mobile_sid));
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn pipelined_writes_reach_the_daemon_in_arrival_order() {
+    let temp = TempGatewayDir::new("write-order");
+    let daemon = MockDaemon::start();
+    let (session_id, runtime_id) = daemon.add_terminal(PathBuf::from("/work"), 80, 24, b"");
+    let server = start_test_gateway(&temp, |_| {});
+    let handle = server.handle().clone();
+    handle.update_catalog(catalog_with_host(
+        "local",
+        Some(daemon.connect_client()),
+        Vec::new(),
+    ));
+    let (_pair, mut ws) = pair_and_connect(&handle, "Android", None, PermissionTier::Full).await;
+
+    // Queue every frame before flushing so the gateway reads them back to back,
+    // as it does when a stalled link delivers a burst of keystrokes.
+    let expected: Vec<Vec<u8>> = (0..200u8).map(|n| vec![n]).collect();
+    for data in &expected {
+        let request = ClientMessage::Request(GatewayRequest {
+            request_id: Uuid::new_v4(),
+            command: GatewayCommand::WriteTerminal {
+                host_id: "local".into(),
+                session_id,
+                runtime_id,
+                data: data.clone(),
+            },
+        });
+        ws.feed(TokioWsMsg::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    }
+    ws.flush().await.unwrap();
+    for _ in &expected {
+        match recv_server_msg(&mut ws, Duration::from_secs(10)).await {
+            ServerMessage::Response { outcome, .. } => {
+                unwrap_ok_payload(outcome);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // Every request is acknowledged, but queued keystrokes share daemon writes.
+    let writes = daemon.state.lock().terminals[&session_id].writes.clone();
+    assert_eq!(writes.concat(), expected.concat());
+    assert!(writes.len() < expected.len() / 2, "{} writes", writes.len());
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn releasing_a_takeover_restores_the_desktop_grid() {
+    let temp = TempGatewayDir::new("restore-grid");
+    let daemon = MockDaemon::start();
+    let (session_id, runtime_id) = daemon.add_terminal(PathBuf::from("/work"), 120, 40, b"");
+    let server = start_test_gateway(&temp, |_| {});
+    let handle = server.handle().clone();
+    let set_viewing = |desktop_viewing: bool| {
+        let mut catalog = handle.catalog().read().clone();
+        catalog.terminals[0].desktop_viewing = desktop_viewing;
+        handle.update_catalog(catalog);
+    };
+    let mut catalog = catalog_with_host("local", Some(daemon.connect_client()), Vec::new());
+    catalog.terminals.push(DesktopTerminalMeta {
+        host_id: "local".into(),
+        project_id: None,
+        session_id,
+        runtime_id,
+        cwd_display: "work".into(),
+        title: None,
+        group_label: None,
+        needs_attention: false,
+        failed_exit_code: None,
+        last_activity_at: None,
+        last_output_preview: None,
+        desktop_viewing: true,
+        cols: 120,
+        rows: 40,
+        remote_desktop_locked: false,
+    });
+    handle.update_catalog(catalog);
+
+    let (_pair, mut ws) = pair_and_connect(&handle, "Phone", None, PermissionTier::Full).await;
+    let (_other_pair, mut other) =
+        pair_and_connect(&handle, "Tablet", None, PermissionTier::Full).await;
+    let resize = |cols, rows, takeover| GatewayCommand::ResizeTerminal {
+        host_id: "local".into(),
+        session_id,
+        runtime_id,
+        cols,
+        rows,
+        takeover,
+    };
+    let detach = || GatewayCommand::DetachTerminal {
+        host_id: "local".into(),
+        session_id,
+    };
+    let resizes = || daemon.state.lock().terminals[&session_id].resizes.clone();
+
+    // Back to Follow Desktop: the PTY returns to the desktop grid, not the one
+    // the phone remembered.
+    unwrap_ok_payload(rpc_call(&mut ws, resize(52, 22, true)).await);
+    let (outcome, mut events) = rpc_call_with_events(&mut ws, resize(80, 24, false)).await;
+    unwrap_ok_payload(outcome);
+    assert_eq!(resizes(), [(52, 22), (120, 40)]);
+    wait_for_event(
+        &mut ws,
+        &mut events,
+        |event| {
+            matches!(
+                event,
+                GatewayEvent::TerminalResized {
+                    cols: 120,
+                    rows: 40,
+                    controlled_by: ResizeController::Desktop,
+                    ..
+                }
+            )
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Already released, so neither command touches the PTY again.
+    unwrap_ok_payload(rpc_call(&mut ws, resize(80, 24, false)).await);
+    unwrap_ok_payload(rpc_call(&mut ws, detach()).await);
+    assert_eq!(resizes().len(), 2);
+
+    // Leaving while fitted restores the grid even if the pane is in the
+    // background, but only when the device that fitted it leaves.
+    set_viewing(false);
+    unwrap_ok_payload(rpc_call(&mut ws, resize(50, 20, true)).await);
+    unwrap_ok_payload(rpc_call(&mut other, detach()).await);
+    assert_eq!(resizes().len(), 3);
+    unwrap_ok_payload(rpc_call(&mut ws, detach()).await);
+    assert_eq!(resizes()[2..], [(50, 20), (120, 40)]);
 
     handle.shutdown();
 }
