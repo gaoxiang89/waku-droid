@@ -6,10 +6,10 @@ on:
       build_type:
         description: "Android APK build variant"
         type: choice
-        default: debug
+        default: release
         options:
-          - debug
           - release
+          - debug
   push:
     branches:
       - main
@@ -101,43 +101,69 @@ jobs:
       - name: Test Android client
         run: bash mobile/android/gradlew -p mobile/android testDebugUnitTest lintDebug --no-daemon
 
-      - name: Decode optional release signing keystore
-        if: ${{ inputs.build_type == 'release' }}
+      - name: Configure APK build variant and signing keystore
+        id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          INPUT_BUILD_TYPE: ${{ inputs.build_type }}
         run: |
           set -euo pipefail
+          HAS_SIGNING="false"
           if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            HAS_SIGNING="true"
+          fi
+
+          # Default to signed release on main pushes (and release dispatch) whenever secrets exist;
+          # fall back to debug on PRs or explicit debug dispatch.
+          if [[ "${INPUT_BUILD_TYPE}" == "debug" ]]; then
+            VARIANT="debug"
+          elif [[ "${INPUT_BUILD_TYPE}" == "release" || "${HAS_SIGNING}" == "true" ]]; then
+            VARIANT="release"
+          else
+            VARIANT="debug"
+          fi
+
+          echo "variant=${VARIANT}" >> "${GITHUB_OUTPUT}"
+          echo "has_signing=${HAS_SIGNING}" >> "${GITHUB_OUTPUT}"
+
+          if [[ "${VARIANT}" == "release" && "${HAS_SIGNING}" == "true" ]]; then
             KEYSTORE_PATH="${RUNNER_TEMP}/waku-mobile-release.keystore"
             printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
             chmod 600 "${KEYSTORE_PATH}"
             echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
             echo "Release signing keystore configured."
-          else
+          elif [[ "${VARIANT}" == "release" ]]; then
             echo "::notice::Release signing secrets not configured; building an unsigned release APK."
           fi
 
       - name: Assemble Debug APK
-        if: ${{ inputs.build_type != 'release' }}
+        if: ${{ steps.signing.outputs.variant == 'debug' }}
         run: bash mobile/android/gradlew -p mobile/android assembleDebug --no-daemon
 
       - name: Assemble Release APK
-        if: ${{ inputs.build_type == 'release' }}
+        if: ${{ steps.signing.outputs.variant == 'release' }}
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: bash mobile/android/gradlew -p mobile/android assembleRelease --no-daemon
+        run: |
+          set -euo pipefail
+          bash mobile/android/gradlew -p mobile/android assembleRelease --no-daemon
+          if [[ "${{ steps.signing.outputs.has_signing }}" == "true" ]]; then
+            APK="mobile/android/app/build/outputs/apk/release/app-release.apk"
+            test -f "${APK}"
+            "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose "${APK}"
+          fi
 
       - name: Clean up temporary release keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/waku-mobile-release.keystore"
 
       - name: Upload Debug APK artifact
-        if: ${{ inputs.build_type != 'release' }}
+        if: ${{ steps.signing.outputs.variant == 'debug' }}
         uses: actions/upload-artifact@v4
         with:
           name: narel-mobile-android-debug
@@ -145,7 +171,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Release APK artifact
-        if: ${{ inputs.build_type == 'release' }}
+        if: ${{ steps.signing.outputs.variant == 'release' }}
         uses: actions/upload-artifact@v4
         with:
           name: narel-mobile-android-release

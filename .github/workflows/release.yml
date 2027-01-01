@@ -201,9 +201,110 @@ jobs:
             target/release/Narel-${{ needs.version.outputs.version }}-x86_64-Setup.exe
           if-no-files-found: error
 
+  android-apk:
+    name: Android Release APK
+    needs: version
+    if: needs.version.outputs.published != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust 1.97.0 with Android targets
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup default 1.97.0
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            crates/waku-mobile-core/target
+          key: ubuntu-android-rust-1.97.0-cargo-${{ hashFiles('Cargo.lock', 'crates/waku-mobile-core/Cargo.toml', 'crates/waku-gateway-protocol/Cargo.toml') }}
+          restore-keys: |
+            ubuntu-android-rust-1.97.0-cargo-
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK 35 and NDK are installed
+        run: |
+          set -euo pipefail
+          NDK_VERSION="27.2.12479018"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Build native libraries
+        run: bash mobile/android/scripts/build-rust.sh
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64}" || -z "${ANDROID_KEYSTORE_PASSWORD}" || -z "${ANDROID_KEY_ALIAS}" || -z "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "::error::Missing Android release signing secrets"
+            exit 1
+          fi
+          KEYSTORE_PATH="${RUNNER_TEMP}/waku-mobile-release.keystore"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+          echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Assemble and verify signed Release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash mobile/android/gradlew -p mobile/android assembleRelease --no-daemon
+          APK="mobile/android/app/build/outputs/apk/release/app-release.apk"
+          test -f "${APK}"
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose "${APK}"
+          mkdir -p android-dist
+          cp "${APK}" "android-dist/narel-mobile-${VERSION}-android-release.apk"
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/waku-mobile-release.keystore"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-release-apk
+          path: android-dist/narel-mobile-${{ needs.version.outputs.version }}-android-release.apk
+          if-no-files-found: error
+
   draft-release:
     name: Draft GitHub release
-    needs: [version, windows-x86_64]
+    needs: [version, windows-x86_64, android-apk]
     if: needs.version.outputs.published != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -286,5 +387,6 @@ jobs:
             --notes-file release-notes.md \
             artifacts/*.zip \
             artifacts/*.exe \
+            artifacts/*.apk \
             artifacts/appcast-windows-*.xml \
             artifacts/latest-windows.txt
